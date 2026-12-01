@@ -1,0 +1,179 @@
+# KABOOM Suite – Rest Well & Wake Up
+
+A lightweight, safety-first pair of standalone Windows utilities for ending and resuming your workday with a single Desktop shortcut double-click:
+
+- **KABOOM – Rest Well (`KABOOM-RestWell.exe`):** Captures a sanitized workspace snapshot, gracefully closes running user applications with unsaved-work safeguards, cleans safe temporary files, and initiates a 5-second ESC-cancellable Windows shutdown.
+- **KABOOM – Wake Up (`KABOOM-WakeUp.exe`):** Reads the latest valid workspace snapshot after Windows starts, checks for already-running apps to avoid duplicates, restores eligible desktop applications and native browser sessions (Chrome, Edge, Firefox), and logs results cleanly.
+
+Neither utility requires Python to be installed, neither runs background services, and neither modifies Windows startup entries.
+
+---
+
+## 1. KABOOM – Rest Well
+
+### Workflow
+1. **Workspace Snapshot Capture (Pre-Close):**
+   - Inspects running user applications *before* sending close signals.
+   - Records executable paths, sanitized safe launch arguments, working directories, native browser restoration metadata, and ISO-8601 timestamp.
+   - Validates and writes atomically (temp file + `fsync` + `os.replace`, retaining `.prev.json` backup) to:
+     `%LOCALAPPDATA%\KABOOM\snapshots\workspace_snapshot.json`
+   - **Privacy & Security:** Never stores passwords, API keys, auth tokens, JWTs, `.env`/`.pem`/credential files, cookies, browser profile contents, or URLs.
+2. **Safe Application Management:**
+   - Detects visible top-level user windows via Win32 `EnumWindows` (filtering hidden, tool, and DWM-cloaked overlays) paired with `psutil`.
+   - Sends non-blocking `WM_CLOSE` first so browsers flush sessions cleanly and apps save state normally.
+   - Multi-layer OS protection never terminates kernel/Session `0` processes, `SYSTEM`/`LOCAL SERVICE`/`NETWORK SERVICE` accounts, active Windows Services (`psutil.win_service_iter()`), essential Windows/shell/security/driver processes, `System32`/`Windows Defender` binaries, or KABOOM's own console/Windows Terminal host.
+   - **Unsaved-Work Safeguards:** Never force-kills document editors/IDEs/creative apps, apps with dirty title markers (`*`, `●`, `[Modified]`, etc.), browsers that remain open, or any app that opens a modal save/confirmation dialog (or disables its main window) after `WM_CLOSE`.
+   - Atomically updates the snapshot after closing with which apps were **closed** versus **skipped**.
+3. **Safe Temporary File Cleanup:**
+   - Cleans verified **Current User Temp** (`%TEMP%`) and **Windows Temp** (`%SystemRoot%\Temp`).
+   - Skips locked files and inaccessible directories cleanly.
+   - Never deletes personal folders or browser profiles, never follows symlinks or NTFS junctions (`FILE_ATTRIBUTE_REPARSE_POINT`), and protects KABOOM's own PyInstaller `_MEI*` runtime folder, logs, and snapshots.
+4. **5-Second Shutdown Countdown:**
+   - Live 5-second countdown with instant **`ESC`** cancellation.
+   - Initiates clean, planned Windows shutdown via Win32 `ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF)` with `SeShutdownPrivilege` (falling back to `shutdown.exe /s /t 0`, without `/f`, so Windows continues respecting open unsaved-work prompts).
+
+---
+
+## 2. KABOOM – Wake Up
+
+### Workflow
+1. **Snapshot Validation:** Loads and strictly validates `%LOCALAPPDATA%\KABOOM\snapshots\workspace_snapshot.json`. If missing or corrupted, reports a clear message and exits safely without launching anything.
+2. **Duplicate Instance Prevention:** Inspects active processes and visible windows in the current Windows user session so applications and open browsers are not duplicated.
+3. **Native Browser Session Restoration:**
+   - **Google Chrome & Microsoft Edge (plus Brave/Vivaldi/Opera/Arc):** Launches with native `--restore-last-session` plus any captured safe profile selection flags (`--profile-directory=...`, `--user-data-dir=...`). Never modifies browser profile files and never blindly appends URLs.
+   - **Mozilla Firefox:** Preserves safe profile flags (`-P <name>` or `--profile <path>`) without modifying `prefs.js` or `sessionstore.jsonlz4` and without appending URLs. Performs a read-only check of `browser.startup.page` so Wake Up can inform you if Firefox's native auto-restore option is disabled.
+4. **Resilient Desktop App Restoration:** Re-validates executable existence, safe arguments (omitting any file paths deleted since shutdown), and working directories (falling back to the executable folder if moved). Each app launch is isolated so one failure never stops remaining apps from restoring.
+5. **Lightweight Logging:** Writes rotating logs (`256 KB` × 3 backups) to `%LOCALAPPDATA%\KABOOM\logs\wake_up.log` (and Rest Well writes to `%LOCALAPPDATA%\KABOOM\logs\rest_well.log`).
+
+---
+
+## Known Limitations (Honest Assessment)
+
+No external utility can guarantee 100% lossless restoration for every Windows app without invasive hooks or profile edits. By design, KABOOM prioritizes safety and profile integrity:
+
+- **Mozilla Firefox Session Restore:** Firefox does not provide a command-line `--restore-last-session` flag, and KABOOM intentionally never edits `prefs.js` or `sessionstore.jsonlz4`. For automatic tab restoration on Wake Up, enable **Settings → General → Startup → "Open previous windows and tabs"** in Firefox (otherwise click **History → Restore Previous Session** after Firefox opens).
+- **Chrome / Edge Background Helpers & Startup Boost:** If Microsoft Edge *Startup Boost* or Chrome *"Continue running background apps"* keeps a background singleton process alive after Windows login, Chromium's IPC handoff may ignore `--restore-last-session` and open a new window unless *"Continue where you left off"* / *"Open tabs from the previous session"* is enabled in browser settings. Wake Up detects background-only browser helpers and logs a clear note when this occurs.
+- **Private / Incognito Windows & In-Page Form State:** Browsers intentionally discard Incognito/InPrivate windows on close; those sessions cannot and should not be restored.
+- **Packaged Windows Store / UWP Apps:** Store apps residing directly under `C:\Program Files\WindowsApps\` often block direct `CreateProcess` launches via ACLs. Known safe accessories with App Execution Aliases (`notepad.exe`, `mspaint.exe`, `calc.exe`, `wt.exe`) are mapped automatically; other Store/UWP binaries are honestly marked non-restorable rather than failing with access errors.
+- **Transient Interpreters & Elevated Apps:** Script runners/interpreters (`cmd.exe`, `powershell.exe`, `python.exe`, `node.exe`, `java.exe`) and installers are excluded from auto-restore for security. Elevated (Administrator) apps launched by standard non-elevated Wake Up may trigger a UAC prompt or fail to launch (logged cleanly while other apps continue restoring).
+- **Window Positions & Internal App State:** KABOOM relaunches applications with safe file/workspace arguments where applicable; multi-monitor window coordinates and unsaved in-memory app state remain managed by each application itself.
+
+---
+
+## Installation & Quick Usage
+
+### Option A: Prebuilt Standalone Executables (No Python Required)
+1. Download `KABOOM-RestWell.exe` and `KABOOM-WakeUp.exe` from the repository's **Releases** page (or build them locally into `dist/` using `build.ps1`).
+2. Run `powershell -ExecutionPolicy Bypass -File .\create_shortcuts.ps1` (or create shortcuts manually) to place both shortcuts on your Desktop.
+
+### Option B: Run or Build From Source
+See [Building From Source](#building-from-source) below.
+
+### Desktop Shortcuts (Default)
+- Double-click **`KABOOM – Rest Well`** (glowing red power icon) to snapshot, clean up, and shut down Windows.
+- Double-click **`KABOOM – Wake Up`** (glowing green power/restore icon) after booting Windows to restore your previous workspace.
+
+### Command-Line Options
+
+```powershell
+# --- KABOOM Rest Well ---
+.\dist\KABOOM-RestWell.exe --dry-run          # Simulate safely (no snapshot overwrite, no close, no delete, no shutdown)
+.\dist\KABOOM-RestWell.exe --no-shutdown      # Capture snapshot, close apps, clean temp, skip shutdown
+.\dist\KABOOM-RestWell.exe --countdown 10     # Custom countdown seconds (default: 5)
+.\dist\KABOOM-RestWell.exe --no-snapshot      # Skip workspace snapshot capture
+.\dist\KABOOM-RestWell.exe --help
+
+# --- KABOOM Wake Up ---
+.\dist\KABOOM-WakeUp.exe --dry-run            # Validate snapshot and preview launch plan without launching apps
+.\dist\KABOOM-WakeUp.exe --snapshot PATH      # Restore from a specific snapshot file
+.\dist\KABOOM-WakeUp.exe --delay 0.5          # Stagger delay between app launches (default: 0.35s)
+.\dist\KABOOM-WakeUp.exe --help
+```
+
+---
+
+## Project Structure
+
+```text
+KABOOM/
+├── src/kaboom/
+│   ├── __init__.py               # Suite version & metadata
+│   ├── __main__.py               # `python -m kaboom` (Rest Well)
+│   ├── main.py                   # KABOOM Rest Well CLI & orchestrator
+│   ├── app_manager.py            # User app detection, OS protection, unsaved-work safeguards
+│   ├── temp_cleaner.py           # Safe User Temp & Windows Temp cleanup
+│   ├── shutdown.py               # 5-second ESC-cancellable countdown & Windows shutdown
+│   ├── winapi.py                 # Pure ctypes Win32 bindings (shared)
+│   ├── logger.py                 # Lightweight rotating logger (shared)
+│   ├── shared/
+│   │   ├── paths.py              # Shared %LOCALAPPDATA%\KABOOM paths
+│   │   ├── console.py            # Shared ANSI console & exit pause helpers
+│   │   ├── browser.py            # Chrome/Edge/Firefox native restore planning & profile check
+│   │   └── snapshot.py           # Snapshot schema, arg sanitization, validation, atomic I/O
+│   └── wakeup/
+│       ├── __main__.py           # `python -m kaboom.wakeup`
+│       ├── restorer.py           # Duplicate detection, native browser restore, resilient launcher
+│       └── main.py               # KABOOM Wake Up CLI & orchestrator
+├── assets/
+│   ├── generate_icons.py         # Generates matching multi-res icons (16..256px)
+│   ├── rest_well.ico             # Dark tile + glowing crimson-red power icon
+│   ├── wake_up.ico               # Dark tile + glowing emerald-green power/restore icon
+│   └── kaboom.ico                # Shared KABOOM suite icon
+├── specs/
+│   ├── rest_well.spec            # PyInstaller spec -> dist/KABOOM-RestWell.exe
+│   ├── wake_up.spec              # PyInstaller spec -> dist/KABOOM-WakeUp.exe
+│   ├── version_rest_well.txt     # Windows EXE version info (Rest Well)
+│   └── version_wake_up.txt       # Windows EXE version info (Wake Up)
+├── tests/
+│   ├── test_kaboom.py            # Rest Well safety, Win32, temp cleanup, countdown tests
+│   └── test_wakeup.py            # Snapshot, sanitization, browser, duplicate, resilience tests
+├── dist/                         # Generated locally by build.ps1 (git-ignored)
+│   ├── KABOOM-RestWell.exe       # Standalone Rest Well executable
+│   └── KABOOM-WakeUp.exe         # Standalone Wake Up executable
+├── build.ps1                     # Builds both standalone executables
+├── create_shortcuts.ps1          # Creates both Desktop shortcuts
+└── requirements.txt              # Minimal dependencies (psutil, pyinstaller)
+```
+
+---
+
+## Building From Source
+
+### Prerequisites
+- Windows 10 or Windows 11
+- Python 3.10+ (build time only — **not** required to run the standalone `.exe` files)
+- Core build dependencies (`requirements.txt`): `psutil>=6.0.0`, `pyinstaller>=6.0.0`
+- Optional: `pillow` (only required if you choose to regenerate `.ico` files with `assets\generate_icons.py`; pre-generated multi-resolution icons are already included in `assets/`)
+
+### 1. Install Dependencies
+```powershell
+pip install -r requirements.txt
+```
+
+### 2. Regenerate Icons (Optional, Requires Pillow)
+```powershell
+pip install pillow
+python assets\generate_icons.py
+```
+
+### 3. Build Both Standalone Executables (and Desktop Shortcuts)
+```powershell
+# Build both KABOOM-RestWell.exe and KABOOM-WakeUp.exe
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+# Build both executables AND create/refresh both Desktop shortcuts
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -CreateShortcuts
+
+# Build only one target if desired
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Target WakeUp
+```
+
+### 4. Create or Refresh Desktop Shortcuts Separately
+```powershell
+powershell -ExecutionPolicy Bypass -File .\create_shortcuts.ps1
+```
+
+### 5. Run Full Automated Test Suite
+```powershell
+python -m unittest discover -s tests -v
+```

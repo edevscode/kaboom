@@ -1,0 +1,495 @@
+"""Win32 API bindings via ctypes for safe window, process, console, and shutdown control."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import os
+import subprocess
+from typing import Optional
+
+
+# --- Win32 Constants ---
+WM_CLOSE = 0x0010
+
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+
+GW_OWNER = 4
+
+DWMWA_CLOAKED = 14
+
+VK_ESCAPE = 0x1B
+
+STD_OUTPUT_HANDLE = -11
+ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+
+FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+
+TOKEN_ADJUST_PRIVILEGES = 0x0020
+TOKEN_QUERY = 0x0008
+SE_PRIVILEGE_ENABLED = 0x00000002
+SE_SHUTDOWN_NAME = "SeShutdownPrivilege"
+
+EWX_SHUTDOWN = 0x00000001
+EWX_POWEROFF = 0x00000008
+SHTDN_REASON_MAJOR_OTHER = 0x00000000
+SHTDN_REASON_MINOR_OTHER = 0x00000000
+SHTDN_REASON_FLAG_PLANNED = 0x80000000
+
+
+# --- Win32 Structures ---
+class LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class LUID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+
+class TOKEN_PRIVILEGES(ctypes.Structure):
+    _fields_ = [
+        ("PrivilegeCount", wintypes.DWORD),
+        ("Privileges", LUID_AND_ATTRIBUTES * 1),
+    ]
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    """Metadata describing a Win32 window."""
+
+    hwnd: int
+    pid: int
+    title: str
+    class_name: str
+    is_visible: bool
+    is_enabled: bool
+    owner_hwnd: int
+    is_cloaked: bool
+    ex_style: int
+
+
+# --- DLL Bindings ---
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+try:
+    dwmapi: Optional[ctypes.WinDLL] = ctypes.WinDLL("dwmapi", use_last_error=True)
+except OSError:
+    dwmapi = None
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+# Configure key function signatures for 64-bit Windows safety
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
+
+user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+user32.EnumChildWindows.restype = wintypes.BOOL
+
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+
+user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+user32.IsWindowEnabled.restype = wintypes.BOOL
+
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+
+user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+user32.IsHungAppWindow.restype = wintypes.BOOL
+
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+
+# Use GetWindowLongPtrW on 64-bit Windows, fallback to GetWindowLongW on 32-bit
+if hasattr(user32, "GetWindowLongPtrW"):
+    _get_window_long_ptr = user32.GetWindowLongPtrW
+    _get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+    _get_window_long_ptr.restype = ctypes.c_ssize_t
+else:
+    _get_window_long_ptr = user32.GetWindowLongW
+    _get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+    _get_window_long_ptr.restype = ctypes.c_long
+
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+
+user32.ExitWindowsEx.argtypes = [wintypes.UINT, wintypes.DWORD]
+user32.ExitWindowsEx.restype = wintypes.BOOL
+
+kernel32.GetConsoleWindow.argtypes = []
+kernel32.GetConsoleWindow.restype = wintypes.HWND
+
+kernel32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+kernel32.GetConsoleProcessList.restype = wintypes.DWORD
+
+kernel32.SetConsoleTitleW.argtypes = [wintypes.LPCWSTR]
+kernel32.SetConsoleTitleW.restype = wintypes.BOOL
+
+kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+kernel32.GetStdHandle.restype = wintypes.HANDLE
+
+kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetConsoleMode.restype = wintypes.BOOL
+
+kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetConsoleMode.restype = wintypes.BOOL
+
+kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+advapi32.OpenProcessToken.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.HANDLE),
+]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+
+advapi32.LookupPrivilegeValueW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    ctypes.POINTER(LUID),
+]
+advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+
+advapi32.AdjustTokenPrivileges.argtypes = [
+    wintypes.HANDLE,
+    wintypes.BOOL,
+    ctypes.POINTER(TOKEN_PRIVILEGES),
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+]
+advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+
+if dwmapi is not None:
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+
+# --- Helper Functions ---
+def enable_ansi_console() -> bool:
+    """Enable ANSI escape sequences in the Windows console."""
+    handle = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        return False
+    mode = wintypes.DWORD()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return False
+    new_mode = mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    return bool(kernel32.SetConsoleMode(handle, new_mode))
+
+
+def set_console_title(title: str) -> None:
+    """Set the Windows console window title."""
+    try:
+        kernel32.SetConsoleTitleW(title)
+    except Exception:
+        pass
+
+
+def get_console_hwnd() -> int:
+    """Return the HWND of our own console window, or 0 if none."""
+    return int(kernel32.GetConsoleWindow() or 0)
+
+
+def get_console_process_pids() -> set[int]:
+    """Return all PIDs attached to the current console session."""
+    capacity = 64
+    buf = (wintypes.DWORD * capacity)()
+    count = int(kernel32.GetConsoleProcessList(buf, capacity))
+    if count > capacity:
+        buf = (wintypes.DWORD * count)()
+        count = int(kernel32.GetConsoleProcessList(buf, count))
+    return {int(buf[i]) for i in range(min(count, len(buf))) if buf[i]}
+
+
+def is_conpty_hosted() -> bool:
+    """Return True if our console is hosted inside a ConPTY terminal (e.g., Windows Terminal)."""
+    if os.environ.get("WT_SESSION"):
+        return True
+    hwnd = get_console_hwnd()
+    if hwnd and get_window_class(hwnd) == "PseudoConsoleWindow":
+        return True
+    return False
+
+
+def get_session_id(pid: int) -> Optional[int]:
+    """Return the Windows session ID for a PID, or None if unavailable."""
+    session_id = wintypes.DWORD()
+    if kernel32.ProcessIdToSessionId(pid, ctypes.byref(session_id)):
+        return int(session_id.value)
+    return None
+
+
+def get_window_text(hwnd: int) -> str:
+    """Return a window's title text safely."""
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value.strip()
+
+
+def get_window_class(hwnd: int) -> str:
+    """Return a window's Win32 class name safely."""
+    buf = ctypes.create_unicode_buffer(256)
+    length = user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value[:length] if length > 0 else ""
+
+
+def is_window_cloaked(hwnd: int) -> bool:
+    """Return True if a window is DWM-cloaked (e.g., suspended UWP / virtual desktop)."""
+    if dwmapi is None:
+        return False
+    cloaked = wintypes.DWORD(0)
+    hr = dwmapi.DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        ctypes.byref(cloaked),
+        ctypes.sizeof(cloaked),
+    )
+    return hr == 0 and cloaked.value != 0
+
+
+def enumerate_windows(include_hidden: bool = False) -> list[WindowInfo]:
+    """Enumerate top-level Windows desktop windows with full metadata."""
+    windows: list[WindowInfo] = []
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        visible = bool(user32.IsWindowVisible(hwnd))
+        if not include_hidden and not visible:
+            return True
+
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == 0:
+            return True
+
+        title = get_window_text(hwnd)
+        class_name = get_window_class(hwnd)
+        enabled = bool(user32.IsWindowEnabled(hwnd))
+        owner = int(user32.GetWindow(hwnd, GW_OWNER) or 0)
+        ex_style = int(_get_window_long_ptr(hwnd, GWL_EXSTYLE))
+        cloaked = is_window_cloaked(hwnd) if visible else False
+
+        windows.append(
+            WindowInfo(
+                hwnd=int(hwnd),
+                pid=int(pid.value),
+                title=title,
+                class_name=class_name,
+                is_visible=visible,
+                is_enabled=enabled,
+                owner_hwnd=owner,
+                is_cloaked=cloaked,
+                ex_style=ex_style,
+            )
+        )
+        return True
+
+    callback_ptr = WNDENUMPROC(_callback)
+    user32.EnumWindows(callback_ptr, 0)
+    return windows
+
+
+def get_uwp_child_pids(frame_hwnd: int, frame_pid: int) -> set[int]:
+    """Find real UWP child process PIDs hosted inside ApplicationFrameHost."""
+    child_pids: set[int] = set()
+
+    def _child_cb(child_hwnd: int, _lparam: int) -> bool:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(child_hwnd, ctypes.byref(pid))
+        if pid.value and int(pid.value) != frame_pid:
+            child_pids.add(int(pid.value))
+        return True
+
+    callback_ptr = WNDENUMPROC(_child_cb)
+    user32.EnumChildWindows(frame_hwnd, callback_ptr, 0)
+    return child_pids
+
+
+def is_user_app_window(win: WindowInfo) -> bool:
+    """Return True if a top-level window represents a normal user application window."""
+    if not win.is_visible or win.is_cloaked:
+        return False
+    if not win.title:
+        return False
+    # Ignore tool windows unless explicitly marked as an app window
+    is_tool = bool(win.ex_style & WS_EX_TOOLWINDOW)
+    is_app = bool(win.ex_style & WS_EX_APPWINDOW)
+    if is_tool and not is_app:
+        return False
+    # Ignore owned popups/dialogs when building the primary app window list
+    if win.owner_hwnd != 0 and not is_app:
+        return False
+    # Ignore Windows shell desktop/taskbar classes
+    if win.class_name in {
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "ForegroundStaging",
+    }:
+        return False
+    return True
+
+
+def post_close(hwnd: int) -> bool:
+    """Send a non-blocking WM_CLOSE message to a window."""
+    if not user32.IsWindow(hwnd):
+        return False
+    return bool(user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+
+
+def is_window_alive(hwnd: int) -> bool:
+    """Check if an HWND still exists."""
+    return bool(user32.IsWindow(hwnd))
+
+
+def is_window_enabled(hwnd: int) -> bool:
+    """Check if an HWND is enabled (False often indicates an active modal dialog)."""
+    if not user32.IsWindow(hwnd):
+        return True
+    return bool(user32.IsWindowEnabled(hwnd))
+
+
+def is_window_hung(hwnd: int) -> bool:
+    """Return True if Windows considers the application window unresponsive."""
+    if not user32.IsWindow(hwnd):
+        return False
+    return bool(user32.IsHungAppWindow(hwnd))
+
+
+def get_child_texts(hwnd: int) -> list[str]:
+    """Collect visible text from child controls (useful for inspecting save dialogs)."""
+    texts: list[str] = []
+
+    def _child_cb(child_hwnd: int, _lparam: int) -> bool:
+        text = get_window_text(child_hwnd)
+        if text:
+            texts.append(text)
+        return True
+
+    callback_ptr = WNDENUMPROC(_child_cb)
+    user32.EnumChildWindows(hwnd, callback_ptr, 0)
+    return texts
+
+
+def clear_escape_key_state() -> None:
+    """Flush stale VK_ESCAPE state prior to starting countdown polling."""
+    user32.GetAsyncKeyState(VK_ESCAPE)
+
+
+def is_escape_key_pressed() -> bool:
+    """Return True if the ESC key is currently held down."""
+    return bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+
+
+def _enable_shutdown_privilege() -> bool:
+    """Enable SeShutdownPrivilege on the current process token."""
+    token = wintypes.HANDLE()
+    current_proc = kernel32.GetCurrentProcess()
+    if not advapi32.OpenProcessToken(
+        current_proc,
+        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+        ctypes.byref(token),
+    ):
+        return False
+
+    try:
+        luid = LUID()
+        if not advapi32.LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, ctypes.byref(luid)):
+            return False
+
+        tp = TOKEN_PRIVILEGES()
+        tp.PrivilegeCount = 1
+        tp.Privileges[0].Luid = luid
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+
+        ctypes.set_last_error(0)
+        if not advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(tp), 0, None, None):
+            return False
+        return ctypes.get_last_error() == 0
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def initiate_windows_shutdown() -> tuple[bool, str]:
+    """Initiate a clean, planned Windows shutdown without force-killing unsaved apps.
+
+    Uses Win32 ExitWindowsEx with SeShutdownPrivilege first, then falls back to
+    `shutdown.exe /s /t 0` (without `/f`) so Windows still respects unsaved prompts.
+    """
+    if _enable_shutdown_privilege():
+        flags = EWX_SHUTDOWN | EWX_POWEROFF
+        reason = (
+            SHTDN_REASON_MAJOR_OTHER
+            | SHTDN_REASON_MINOR_OTHER
+            | SHTDN_REASON_FLAG_PLANNED
+        )
+        if user32.ExitWindowsEx(flags, reason):
+            return True, "Win32 ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF)"
+
+    # Fallback to Windows shutdown.exe without /f (/t 0 does NOT imply /f)
+    shutdown_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "shutdown.exe",
+    )
+    try:
+        result = subprocess.run(
+            [
+                shutdown_exe,
+                "/s",
+                "/t",
+                "0",
+                "/d",
+                "p:0:0",
+                "/c",
+                "KABOOM - Ultimate Shutdown",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            return True, "shutdown.exe /s /t 0"
+        err = (result.stderr or result.stdout or f"exit code {result.returncode}").strip()
+        return False, f"shutdown.exe failed: {err}"
+    except Exception as exc:
+        return False, f"shutdown invocation failed: {exc}"

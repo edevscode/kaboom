@@ -1,0 +1,40 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PyInstaller build and release artifacts (publish EXEs via GitHub Releases)
+build/
+dist/
+*.exe
+*.lnk
+
+# Local logs, snapshots, and user data
+*.log
+*.log.*
+snapshots/
+*snapshot*.json
+
+# Secrets and environment files
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
