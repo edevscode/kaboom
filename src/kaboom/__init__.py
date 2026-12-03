@@ -3,4 +3,4 @@
 __app_name__ = "KABOOM - Rest Well"
 __rest_well_name__ = "KABOOM - Rest Well"
 __wake_up_name__ = "KABOOM - Wake Up"
-__version__ = "1.1.0"
+__version__ = "1.2.0"

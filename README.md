@@ -14,16 +14,16 @@ Neither utility requires Python to be installed, neither runs background service
 ### Workflow
 1. **Workspace Snapshot Capture (Pre-Close):**
    - Inspects running user applications *before* sending close signals.
-   - Records executable paths, sanitized safe launch arguments, working directories, native browser restoration metadata, and ISO-8601 timestamp.
-   - Validates and writes atomically (temp file + `fsync` + `os.replace`, retaining `.prev.json` backup) to:
-     `%LOCALAPPDATA%\KABOOM\snapshots\workspace_snapshot.json`
+   - Records a stable per-run UUID `snapshot_id`, captured PIDs, executable paths, sanitized safe launch arguments, working directories, native browser restoration metadata, and ISO-8601 timestamp.
+   - Validates and writes atomically (nonce temp file + `fsync` + `os.replace`) to `%LOCALAPPDATA%\KABOOM\snapshots\workspace_snapshot.json`, rotating the previous valid snapshot to `.prev.json` (durable `fsync`ed copy) only on the first successful write of each run so post-close updates preserve the prior run's backup and failed writes never corrupt primary or `.prev.json`.
    - **Privacy & Security:** Never stores passwords, API keys, auth tokens, JWTs, `.env`/`.pem`/credential files, cookies, browser profile contents, or URLs.
 2. **Safe Application Management:**
-   - Detects visible top-level user windows via Win32 `EnumWindows` (filtering hidden, tool, and DWM-cloaked overlays) paired with `psutil`.
+   - Detects visible top-level user windows via Win32 `EnumWindows` paired with `psutil`, including Win32/browser windows on inactive Windows 10/11 Virtual Desktops (exact `DWM_CLOAKED_SHELL` bitmask `0x2`) while still filtering hidden, tool, `DWM_CLOAKED_APP`, `DWM_CLOAKED_INHERITED`, combined-cloak, and Shell/UWP host windows.
    - Sends non-blocking `WM_CLOSE` first so browsers flush sessions cleanly and apps save state normally.
+   - Tracks original process identity (`PID` + `create_time`) through the full grace timeout to guard against PID reuse, distinguishes real process exit from windows closing while a background browser process stays alive (`windows_closed_process_alive`) or becomes `inaccessible`, never force-terminates lingering browser processes, and re-verifies `create_time` before terminating non-editor/non-browser apps.
    - Multi-layer OS protection never terminates kernel/Session `0` processes, `SYSTEM`/`LOCAL SERVICE`/`NETWORK SERVICE` accounts, active Windows Services (`psutil.win_service_iter()`), essential Windows/shell/security/driver processes, `System32`/`Windows Defender` binaries, or KABOOM's own console/Windows Terminal host.
    - **Unsaved-Work Safeguards:** Never force-kills document editors/IDEs/creative apps, apps with dirty title markers (`*`, `●`, `[Modified]`, etc.), browsers that remain open, or any app that opens a modal save/confirmation dialog (or disables its main window) after `WM_CLOSE`.
-   - Atomically updates the snapshot after closing with which apps were **closed** versus **skipped**.
+   - Atomically updates the snapshot after closing using deterministic multi-pass correlation (exact PID → unambiguous executable path → strict name fallback, marking unresolved duplicates `"ambiguous"` rather than guessing) without replacing `.prev.json`.
 3. **Safe Temporary File Cleanup:**
    - Cleans verified **Current User Temp** (`%TEMP%`) and **Windows Temp** (`%SystemRoot%\Temp`).
    - Skips locked files and inaccessible directories cleanly.
@@ -37,13 +37,14 @@ Neither utility requires Python to be installed, neither runs background service
 ## 2. KABOOM – Wake Up
 
 ### Workflow
-1. **Snapshot Validation:** Loads and strictly validates `%LOCALAPPDATA%\KABOOM\snapshots\workspace_snapshot.json`. If missing or corrupted, reports a clear message and exits safely without launching anything.
-2. **Duplicate Instance Prevention:** Inspects active processes and visible windows in the current Windows user session so applications and open browsers are not duplicated.
-3. **Native Browser Session Restoration:**
+1. **Snapshot Validation:** Loads and strictly validates `%LOCALAPPDATA%\KABOOM\snapshots\workspace_snapshot.json` (backward-compatible with legacy schema v1 snapshots without `snapshot_id`). If missing or corrupted, reports a clear message and exits safely without launching anything.
+2. **Duplicate Execution & Rapid-Repeat Protection:** Acquires a Windows kernel-managed Named Mutex (`Local\KABOOM_WakeUp_<hash>`) paired with a token-verified `.wake_up.lock` file so simultaneous double-clicks cannot launch apps twice (automatically recovering dead/corrupt locks without expiring verified live restores), plus a 10-second rapid-repeat cooldown (`.wake_up.last.json`) backed by monotonic system uptime (`GetTickCount64`) so backward clock adjustments don't bypass it and Windows reboots clear it.
+3. **Duplicate Instance Prevention & Safe Browser Diagnostics:** Inspects active processes and visible windows in the current Windows user session (matching visible Chromium browsers per `--user-data-dir`, with a conservative fallback when a visible browser's command line is inaccessible) and logs allowlisted, non-sensitive background browser diagnostics (redacting custom profile/user-data paths and never logging URLs, cookies, or tokens).
+4. **Native Browser Session Restoration:**
    - **Google Chrome & Microsoft Edge (plus Brave/Vivaldi/Opera/Arc):** Launches with native `--restore-last-session` plus any captured safe profile selection flags (`--profile-directory=...`, `--user-data-dir=...`). Never modifies browser profile files and never blindly appends URLs.
    - **Mozilla Firefox:** Preserves safe profile flags (`-P <name>` or `--profile <path>`) without modifying `prefs.js` or `sessionstore.jsonlz4` and without appending URLs. Performs a read-only check of `browser.startup.page` so Wake Up can inform you if Firefox's native auto-restore option is disabled.
-4. **Resilient Desktop App Restoration:** Re-validates executable existence, safe arguments (omitting any file paths deleted since shutdown), and working directories (falling back to the executable folder if moved). Each app launch is isolated so one failure never stops remaining apps from restoring.
-5. **Lightweight Logging:** Writes rotating logs (`256 KB` × 3 backups) to `%LOCALAPPDATA%\KABOOM\logs\wake_up.log` (and Rest Well writes to `%LOCALAPPDATA%\KABOOM\logs\rest_well.log`).
+5. **Resilient Desktop App Restoration:** Re-validates executable existence, safe arguments (omitting any file paths deleted since shutdown), and working directories (falling back to the executable folder if moved). Each app launch is isolated so one failure never stops remaining apps from restoring.
+6. **Lightweight Logging:** Writes rotating logs (`256 KB` × 3 backups) to `%LOCALAPPDATA%\KABOOM\logs\wake_up.log` (and Rest Well writes to `%LOCALAPPDATA%\KABOOM\logs\rest_well.log`).
 
 ---
 
@@ -52,7 +53,8 @@ Neither utility requires Python to be installed, neither runs background service
 No external utility can guarantee 100% lossless restoration for every Windows app without invasive hooks or profile edits. By design, KABOOM prioritizes safety and profile integrity:
 
 - **Mozilla Firefox Session Restore:** Firefox does not provide a command-line `--restore-last-session` flag, and KABOOM intentionally never edits `prefs.js` or `sessionstore.jsonlz4`. For automatic tab restoration on Wake Up, enable **Settings → General → Startup → "Open previous windows and tabs"** in Firefox (otherwise click **History → Restore Previous Session** after Firefox opens).
-- **Chrome / Edge Background Helpers & Startup Boost:** If Microsoft Edge *Startup Boost* or Chrome *"Continue running background apps"* keeps a background singleton process alive after Windows login, Chromium's IPC handoff may ignore `--restore-last-session` and open a new window unless *"Continue where you left off"* / *"Open tabs from the previous session"* is enabled in browser settings. Wake Up detects background-only browser helpers and logs a clear note when this occurs.
+- **Chrome / Edge Background Helpers & Startup Boost:** If Microsoft Edge *Startup Boost* or Chrome *"Continue running background apps when Google Chrome is closed"* keeps a background singleton process alive after closing or after Windows login, Chromium's IPC handoff may ignore `--restore-last-session` unless *"Continue where you left off"* / *"Open tabs from the previous session"* is enabled in browser settings. Rest Well honestly logs `windows_closed_process_alive` when a browser process stays open after its windows close, and Wake Up detects background-only browser helpers and logs safe per-PID diagnostics. For the most reliable tab restoration across long delays, disable **Chrome → Settings → System → "Continue running background apps when Google Chrome is closed"** (or Edge **Startup Boost**) and optionally enable **"Continue where you left off"**.
+- **Virtual Desktops (UWP Apps):** Win32 and browser windows on inactive Windows 10/11 Virtual Desktops are discovered via exact `DWM_CLOAKED_SHELL (0x2)`. Packaged UWP apps hosted inside `ApplicationFrameWindow` on inactive Virtual Desktops are conservatively skipped so suspended Windows Store hosts are never targeted.
 - **Private / Incognito Windows & In-Page Form State:** Browsers intentionally discard Incognito/InPrivate windows on close; those sessions cannot and should not be restored.
 - **Packaged Windows Store / UWP Apps:** Store apps residing directly under `C:\Program Files\WindowsApps\` often block direct `CreateProcess` launches via ACLs. Known safe accessories with App Execution Aliases (`notepad.exe`, `mspaint.exe`, `calc.exe`, `wt.exe`) are mapped automatically; other Store/UWP binaries are honestly marked non-restorable rather than failing with access errors.
 - **Transient Interpreters & Elevated Apps:** Script runners/interpreters (`cmd.exe`, `powershell.exe`, `python.exe`, `node.exe`, `java.exe`) and installers are excluded from auto-restore for security. Elevated (Administrator) apps launched by standard non-elevated Wake Up may trigger a UAC prompt or fail to launch (logged cleanly while other apps continue restoring).
@@ -62,12 +64,11 @@ No external utility can guarantee 100% lossless restoration for every Windows ap
 
 ## Installation & Quick Usage
 
-### Option A: Prebuilt Standalone Executables (No Python Required)
-1. Download `KABOOM-RestWell.exe` and `KABOOM-WakeUp.exe` from the repository's **Releases** page (or build them locally into `dist/` using `build.ps1`).
-2. Run `powershell -ExecutionPolicy Bypass -File .\create_shortcuts.ps1` (or create shortcuts manually) to place both shortcuts on your Desktop.
+### Build Locally From Source
+1. Install dependencies and build `dist\KABOOM-RestWell.exe` and `dist\KABOOM-WakeUp.exe` using `build.ps1` (see [Building From Source](#building-from-source) below).
+2. Run `powershell -ExecutionPolicy Bypass -File .\create_shortcuts.ps1` (or pass `-CreateShortcuts` to `build.ps1`) to place both shortcuts on your Desktop.
 
-### Option B: Run or Build From Source
-See [Building From Source](#building-from-source) below.
+*(You can also run either utility directly from source with `python -m kaboom` or `python -m kaboom.wakeup` after setting `PYTHONPATH=src`.)*
 
 ### Desktop Shortcuts (Default)
 - Double-click **`KABOOM – Rest Well`** (glowing red power icon) to snapshot, clean up, and shut down Windows.
@@ -96,6 +97,8 @@ See [Building From Source](#building-from-source) below.
 
 ```text
 KABOOM/
+├── .github/workflows/
+│   └── ci.yml                    # Windows CI workflow running the automated test suite
 ├── src/kaboom/
 │   ├── __init__.py               # Suite version & metadata
 │   ├── __main__.py               # `python -m kaboom` (Rest Well)
@@ -126,7 +129,8 @@ KABOOM/
 │   └── version_wake_up.txt       # Windows EXE version info (Wake Up)
 ├── tests/
 │   ├── test_kaboom.py            # Rest Well safety, Win32, temp cleanup, countdown tests
-│   └── test_wakeup.py            # Snapshot, sanitization, browser, duplicate, resilience tests
+│   ├── test_wakeup.py            # Snapshot, sanitization, browser, duplicate, resilience tests
+│   └── test_stage_ab.py          # Browser exit, Virtual Desktop, backup, correlation & lock tests
 ├── dist/                         # Generated locally by build.ps1 (git-ignored)
 │   ├── KABOOM-RestWell.exe       # Standalone Rest Well executable
 │   └── KABOOM-WakeUp.exe         # Standalone Wake Up executable
