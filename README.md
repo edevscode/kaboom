@@ -97,8 +97,6 @@ No external utility can guarantee 100% lossless restoration for every Windows ap
 
 ```text
 KABOOM/
-├── .github/workflows/
-│   └── ci.yml                    # Windows CI workflow running the automated test suite
 ├── src/kaboom/
 │   ├── __init__.py               # Suite version & metadata
 │   ├── __main__.py               # `python -m kaboom` (Rest Well)
