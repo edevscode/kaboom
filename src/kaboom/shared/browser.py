@@ -7,7 +7,7 @@ browsers without modifying browser profile files or blindly appending URLs.
 from __future__ import annotations
 
 import configparser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -39,6 +39,8 @@ CHROMIUM_BACKGROUND_FLAGS: frozenset[str] = frozenset(
     {
         "--no-startup-window",
         "--win-session-start",
+        "--background-mode",
+        "--headless",
         "--type=renderer",
         "--type=gpu-process",
         "--type=utility",
@@ -47,6 +49,47 @@ CHROMIUM_BACKGROUND_FLAGS: frozenset[str] = frozenset(
         "--type=zygote",
     }
 )
+
+# Exact non-sensitive flags allowed to appear in background diagnostic logs
+SAFE_DIAGNOSTIC_EXACT_FLAGS: frozenset[str] = frozenset(
+    {
+        "--no-startup-window",
+        "--win-session-start",
+        "--background-mode",
+        "--restore-last-session",
+        "--headless",
+        "--silent-launch",
+        "--no-first-run",
+        "--enable-background-mode",
+        "--no-default-browser-check",
+    }
+)
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_STANDARD_PROFILE_DIR_RE = re.compile(r"^(Default|Guest Profile|System Profile|Profile \d+)$", re.IGNORECASE)
+_DIAG_SENSITIVE_TERMS: tuple[str, ...] = (
+    "pass",
+    "token",
+    "secret",
+    "auth",
+    "cookie",
+    "key",
+    "cred",
+    "session",
+    "://",
+)
+
+
+@dataclass(frozen=True)
+class BackgroundBrowserProcess:
+    """Safe, non-sensitive diagnostic record for a background-only browser process."""
+
+    name: str
+    pid: int
+    exe_path: str = ""
+    safe_flags: list[str] = field(default_factory=list)
+    user_data_dir: Optional[str] = None
+    cmdline_inaccessible: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +124,90 @@ def _is_safe_profile_value(value: str) -> bool:
     if any(ch in value for ch in ("\x00", "\r", "\n")):
         return False
     return True
+
+
+def extract_user_data_dir(args: list[str]) -> Optional[str]:
+    """Extract normalized --user-data-dir from a command line or profile_args list."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        arg_l = arg.lower()
+        if arg_l.startswith("--user-data-dir="):
+            val = arg.split("=", 1)[1].strip().strip('"')
+            if _is_safe_profile_value(val):
+                return os.path.normcase(os.path.abspath(val))
+        elif arg_l == "--user-data-dir" and i + 1 < len(args):
+            val = args[i + 1].strip().strip('"')
+            if _is_safe_profile_value(val):
+                return os.path.normcase(os.path.abspath(val))
+            i += 1
+        i += 1
+    return None
+
+
+def extract_safe_diagnostic_flags(cmdline: list[str]) -> list[str]:
+    """Return ONLY allowlisted, non-sensitive diagnostic flags from a browser cmdline.
+
+    Never returns URLs, file paths with credentials, cookies, tokens, or arbitrary values.
+    """
+    args = cmdline[1:] if len(cmdline) > 1 else []
+    safe: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        arg_l = arg.lower()
+
+        if arg_l in SAFE_DIAGNOSTIC_EXACT_FLAGS:
+            safe.append(arg)
+            i += 1
+            continue
+
+        if arg_l.startswith("--type="):
+            val = arg.split("=", 1)[1].strip()
+            if _SAFE_TOKEN_RE.match(val):
+                safe.append(f"--type={val}")
+            i += 1
+            continue
+
+        if arg_l.startswith("--utility-sub-type="):
+            val = arg.split("=", 1)[1].strip()
+            if _SAFE_TOKEN_RE.match(val) and not any(t in val.lower() for t in _DIAG_SENSITIVE_TERMS):
+                safe.append(f"--utility-sub-type={val}")
+            i += 1
+            continue
+
+        if arg_l.startswith("--profile-directory="):
+            val = arg.split("=", 1)[1].strip().strip('"')
+            if _STANDARD_PROFILE_DIR_RE.match(val):
+                safe.append(f"--profile-directory={val}")
+            else:
+                safe.append("--profile-directory=<custom>")
+            i += 1
+            continue
+
+        if arg_l == "--profile-directory" and i + 1 < len(args):
+            val = args[i + 1].strip().strip('"')
+            if _STANDARD_PROFILE_DIR_RE.match(val):
+                safe.append(f"--profile-directory={val}")
+            else:
+                safe.append("--profile-directory=<custom>")
+            i += 2
+            continue
+
+        if arg_l.startswith("--user-data-dir=") or (arg_l == "--user-data-dir" and i + 1 < len(args)):
+            # Log only the leaf directory name rather than leaking arbitrary user paths
+            raw_val = arg.split("=", 1)[1] if "=" in arg else args[i + 1]
+            leaf = Path(raw_val.strip().strip('"')).name
+            if leaf and _SAFE_TOKEN_RE.match(leaf) and not any(t in leaf.lower() for t in _DIAG_SENSITIVE_TERMS):
+                safe.append(f"--user-data-dir=<{leaf}>")
+            else:
+                safe.append("--user-data-dir=<custom>")
+            i += 1 if "=" in arg else 2
+            continue
+
+        i += 1
+
+    return safe
 
 
 def extract_safe_browser_profile_args(process_name: str, cmdline: list[str]) -> tuple[list[str], str]:

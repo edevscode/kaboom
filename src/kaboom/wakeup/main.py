@@ -111,6 +111,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 1
 
         print(f"  Snapshot:  {resolved_path}")
+        if snapshot.snapshot_id:
+            print(f"  ID:        {snapshot.snapshot_id}")
         print(f"  Captured:  {snapshot.created_at}")
         print(
             f"  Recorded:  {len(snapshot.applications)} app(s) "
@@ -135,12 +137,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             progress_cb=print,
         )
 
-        verb = "planned" if args.dry_run else "restored"
-        summary_color = c.green if not report.failed else c.yellow
-        print(
-            f"\n  {summary_color}Done:{c.reset} {len(report.restored)} {verb}, "
-            f"{len(report.skipped)} skipped, {len(report.failed)} failed."
-        )
+        if report.blocked_by_lock:
+            print(f"\n  {c.yellow}Skipped:{c.reset} {report.block_reason}")
+        else:
+            verb = "planned" if args.dry_run else "restored"
+            summary_color = c.green if not report.failed else c.yellow
+            print(
+                f"\n  {summary_color}Done:{c.reset} {len(report.restored)} {verb}, "
+                f"{len(report.skipped)} skipped, {len(report.failed)} failed."
+            )
         print(f"  {c.dim}Log file: {log_path}{c.reset}")
         pause_before_exit(args.no_pause)
         return 0

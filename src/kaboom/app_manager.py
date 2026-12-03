@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 import logging
 import os
 from pathlib import Path
@@ -283,6 +284,27 @@ PROTECTED_ACCOUNTS: tuple[str, ...] = (
 )
 
 
+class CloseOutcome(str, Enum):
+    """Explicit classification of a graceful close wait outcome."""
+
+    EXITED = "exited"
+    WINDOWS_CLOSED_PROCESS_ALIVE = "windows_closed_process_alive"
+    WINDOWS_OPEN = "windows_open"
+    INACCESSIBLE = "inaccessible"
+    NOT_POSTED = "not_posted"
+
+
+@dataclass(frozen=True)
+class WaitExitResult:
+    """Structured result describing window and process exit state after WM_CLOSE."""
+
+    outcome: CloseOutcome
+    process_exited: bool
+    windows_closed: bool
+    remaining_hwnds: list[int] = field(default_factory=list)
+    detail: str = ""
+
+
 @dataclass
 class AppTarget:
     """A discovered running user application with its top-level windows."""
@@ -298,16 +320,22 @@ class AppTarget:
     dirty_titles: list[str] = field(default_factory=list)
     cmdline: list[str] = field(default_factory=list)
     working_dir: Optional[str] = None
+    create_time: Optional[float] = None
 
 
 @dataclass
 class ClosedAppRecord:
-    """Record of an application closed by KABOOM."""
+    """Record of an application closed (or whose windows closed) by KABOOM."""
 
     name: str
     pid: int
     titles: list[str]
     method: str  # e.g. "graceful (WM_CLOSE)", "terminated (after graceful timeout)"
+    exe_path: str = ""
+    process_exited: bool = True
+    outcome: str = CloseOutcome.EXITED.value
+    windows_targeted: int = 0
+    windows_remaining: int = 0
 
 
 @dataclass
@@ -319,6 +347,10 @@ class SkippedProcessRecord:
     reason: str
     unsaved_work: bool = False
     titles: list[str] = field(default_factory=list)
+    exe_path: str = ""
+    outcome: str = "skipped"
+    windows_targeted: int = 0
+    windows_remaining: int = 0
 
 
 @dataclass
@@ -630,6 +662,11 @@ def discover_user_applications(
         except (psutil.Error, OSError):
             username = ""
 
+        try:
+            create_time: Optional[float] = proc.create_time()
+        except (psutil.Error, OSError):
+            create_time = None
+
         session_id = winapi.get_session_id(pid)
         prot_reason = is_protected_process(
             pid=pid,
@@ -649,6 +686,9 @@ def discover_user_applications(
                     pid=pid,
                     reason=prot_reason,
                     titles=[w.title for w in wins],
+                    exe_path=exe_path,
+                    windows_targeted=len(wins),
+                    windows_remaining=len(wins),
                 )
             )
             continue
@@ -665,6 +705,7 @@ def discover_user_applications(
                 dirty_titles=dirty_titles,
                 cmdline=cmdline,
                 working_dir=working_dir,
+                create_time=create_time,
             )
         )
 
@@ -679,6 +720,18 @@ def discover_user_applications(
     # Close browsers first so profiles flush cleanly, then regular apps, then sensitive editors
     targets.sort(key=lambda t: (t.is_unsaved_sensitive, not t.is_browser, t.name.lower()))
 
+    for target in targets:
+        if target.is_browser:
+            vd_count = sum(1 for w in target.windows if w.cloaked_flags == winapi.DWM_CLOAKED_SHELL)
+            logger.info(
+                "DISCOVERED BROWSER: %s (PID %d) | windows=%d (virtual_desktop=%d) | hwnds=%s",
+                target.name,
+                target.pid,
+                len(target.windows),
+                vd_count,
+                [hex(w.hwnd) for w in target.windows],
+            )
+
     logger.info(
         "App discovery: %d user app(s) targeted, %d visible process(es) skipped, "
         "%d background/system process(es) untouched.",
@@ -689,43 +742,141 @@ def discover_user_applications(
     return targets, skipped, protected_bg_count
 
 
+def _check_original_process_state(
+    pid: int,
+    expected_create_time: Optional[float] = None,
+) -> str:
+    """Return 'exited', 'alive', or 'inaccessible' while guarding against PID reuse."""
+    try:
+        proc = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return "exited"
+    except psutil.AccessDenied:
+        return "inaccessible"
+    except (psutil.Error, OSError):
+        return "exited" if not psutil.pid_exists(pid) else "inaccessible"
+
+    try:
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return "exited"
+    except psutil.NoSuchProcess:
+        return "exited"
+    except psutil.AccessDenied:
+        return "inaccessible"
+    except (psutil.Error, OSError):
+        return "inaccessible"
+
+    if expected_create_time is not None:
+        try:
+            actual_create_time = proc.create_time()
+            if abs(actual_create_time - expected_create_time) > 0.5:
+                # PID was recycled by the OS after the original process exited
+                return "exited"
+        except psutil.NoSuchProcess:
+            return "exited"
+        except psutil.AccessDenied:
+            return "inaccessible"
+        except (psutil.Error, OSError):
+            return "inaccessible"
+
+    return "alive"
+
+
 def _wait_for_exit(
     target: AppTarget,
     timeout: float,
     poll_interval: float = 0.2,
-) -> bool:
-    """Wait up to timeout seconds for a target process (or UWP window) to close."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if target.is_uwp_frame:
-            if not any(winapi.is_window_alive(w.hwnd) for w in target.windows):
-                return True
-        else:
-            if not psutil.pid_exists(target.pid):
-                return True
-            try:
-                if psutil.Process(target.pid).status() == psutil.STATUS_ZOMBIE:
-                    return True
-            except psutil.NoSuchProcess:
-                return True
-            except (psutil.Error, OSError):
-                pass
-            # Also check if all windows are closed for browsers with tray helpers
-            if target.is_browser and not any(
-                winapi.is_window_alive(w.hwnd) for w in target.windows
-            ):
-                # Give browser 1.5s extra to finish flushing profile before declaring closed
-                flush_end = min(deadline, time.monotonic() + 1.5)
-                while time.monotonic() < flush_end:
-                    if not psutil.pid_exists(target.pid):
-                        return True
-                    time.sleep(poll_interval)
-                return True
-        time.sleep(poll_interval)
+) -> WaitExitResult:
+    """Wait up to timeout seconds for a target process (or UWP window) to exit cleanly.
+
+    Distinguishes full original-process exit from windows closing while a background
+    process remains alive, windows remaining open, or inaccessible process state.
+    Respects the full configured timeout rather than declaring early process exit
+    when browser HWNDs disappear.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
 
     if target.is_uwp_frame:
-        return not any(winapi.is_window_alive(w.hwnd) for w in target.windows)
-    return not psutil.pid_exists(target.pid)
+        while True:
+            remaining = [w.hwnd for w in target.windows if winapi.is_window_alive(w.hwnd)]
+            if not remaining:
+                return WaitExitResult(
+                    outcome=CloseOutcome.EXITED,
+                    process_exited=False,
+                    windows_closed=True,
+                    remaining_hwnds=[],
+                    detail="UWP window(s) closed",
+                )
+            if time.monotonic() >= deadline:
+                return WaitExitResult(
+                    outcome=CloseOutcome.WINDOWS_OPEN,
+                    process_exited=False,
+                    windows_closed=False,
+                    remaining_hwnds=remaining,
+                    detail=f"{len(remaining)} UWP window(s) remained open after {timeout:.1f}s",
+                )
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+
+    expected_create_time = target.create_time
+
+    while True:
+        proc_state = _check_original_process_state(target.pid, expected_create_time)
+        remaining = [w.hwnd for w in target.windows if winapi.is_window_alive(w.hwnd)]
+
+        if proc_state == "exited":
+            return WaitExitResult(
+                outcome=CloseOutcome.EXITED,
+                process_exited=True,
+                windows_closed=(len(remaining) == 0),
+                remaining_hwnds=remaining,
+                detail="original process exited cleanly",
+            )
+
+        if time.monotonic() >= deadline:
+            if proc_state == "inaccessible":
+                if not remaining:
+                    return WaitExitResult(
+                        outcome=CloseOutcome.INACCESSIBLE,
+                        process_exited=False,
+                        windows_closed=True,
+                        remaining_hwnds=[],
+                        detail=(
+                            f"window(s) closed, but original PID {target.pid} state became "
+                            f"inaccessible after {timeout:.1f}s"
+                        ),
+                    )
+                return WaitExitResult(
+                    outcome=CloseOutcome.INACCESSIBLE,
+                    process_exited=False,
+                    windows_closed=False,
+                    remaining_hwnds=remaining,
+                    detail=(
+                        f"{len(remaining)} window(s) remained open and PID {target.pid} "
+                        f"is inaccessible after {timeout:.1f}s"
+                    ),
+                )
+
+            if not remaining:
+                return WaitExitResult(
+                    outcome=CloseOutcome.WINDOWS_CLOSED_PROCESS_ALIVE,
+                    process_exited=False,
+                    windows_closed=True,
+                    remaining_hwnds=[],
+                    detail=(
+                        f"all {len(target.windows)} window(s) closed, but original PID "
+                        f"{target.pid} remained alive after {timeout:.1f}s"
+                    ),
+                )
+
+            return WaitExitResult(
+                outcome=CloseOutcome.WINDOWS_OPEN,
+                process_exited=False,
+                windows_closed=False,
+                remaining_hwnds=remaining,
+                detail=f"{len(remaining)} of {len(target.windows)} window(s) remained open after {timeout:.1f}s",
+            )
+
+        time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
 
 
 def close_user_applications(
@@ -770,6 +921,9 @@ def close_user_applications(
                         reason=reason,
                         unsaved_work=True,
                         titles=titles,
+                        exe_path=target.exe_path,
+                        windows_targeted=len(target.windows),
+                        windows_remaining=len(target.windows),
                     )
                 )
                 logger.info("SKIPPED (dry-run unsaved): %s (PID %d) - %s", target.name, target.pid, reason)
@@ -783,6 +937,9 @@ def close_user_applications(
                         pid=target.pid,
                         titles=titles,
                         method=method,
+                        exe_path=target.exe_path,
+                        windows_targeted=len(target.windows),
+                        windows_remaining=len(target.windows),
                     )
                 )
                 logger.info("DRY-RUN would close: %s (PID %d) ['%s']", target.name, target.pid, display_title)
@@ -790,23 +947,47 @@ def close_user_applications(
                     progress_cb(f"  [PLAN]  {target.name} (PID {target.pid}) - {display_title}")
             continue
 
-        # Record pre-close window state for modal-dialog detection
+        # Record pre-close window state and process identity BEFORE posting WM_CLOSE
         initial_hwnds = {w.hwnd for w in target.windows}
         initially_enabled = {w.hwnd: winapi.is_window_enabled(w.hwnd) for w in target.windows}
+        if target.create_time is None and not target.is_uwp_frame:
+            try:
+                target.create_time = psutil.Process(target.pid).create_time()
+            except (psutil.Error, OSError):
+                target.create_time = None
 
         # Stage 1: Graceful close via non-blocking WM_CLOSE
         if progress_cb:
             progress_cb(f"  [CLOSE] {target.name} (PID {target.pid}) - {display_title}")
 
-        posted = False
+        attempted_hwnds: list[int] = []
         for win in target.windows:
             if winapi.post_close(win.hwnd):
-                posted = True
+                attempted_hwnds.append(win.hwnd)
+
+        if target.is_browser:
+            logger.info(
+                "CLOSING BROWSER: %s (PID %d) | posted WM_CLOSE to %d/%d window(s): %s",
+                target.name,
+                target.pid,
+                len(attempted_hwnds),
+                len(target.windows),
+                [hex(h) for h in attempted_hwnds],
+            )
 
         timeout = browser_grace_timeout if target.is_browser else grace_timeout
-        closed_gracefully = _wait_for_exit(target, timeout=timeout) if posted else False
+        if attempted_hwnds:
+            wait_res = _wait_for_exit(target, timeout=timeout)
+        else:
+            wait_res = WaitExitResult(
+                outcome=CloseOutcome.NOT_POSTED,
+                process_exited=False,
+                windows_closed=False,
+                remaining_hwnds=[w.hwnd for w in target.windows if winapi.is_window_alive(w.hwnd)],
+                detail="WM_CLOSE could not be posted to any target window",
+            )
 
-        if closed_gracefully:
+        if wait_res.outcome == CloseOutcome.EXITED:
             method = (
                 "graceful (WM_CLOSE, UWP window)"
                 if target.is_uwp_frame
@@ -818,9 +999,64 @@ def close_user_applications(
                     pid=target.pid,
                     titles=titles,
                     method=method,
+                    exe_path=target.exe_path,
+                    process_exited=wait_res.process_exited,
+                    outcome=wait_res.outcome.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=len(wait_res.remaining_hwnds),
                 )
             )
-            logger.info("CLOSED: %s (PID %d) via %s", target.name, target.pid, method)
+            logger.info(
+                "CLOSED: %s (PID %d) via %s | outcome=%s | process_exited=%s | windows=%d->%d",
+                target.name,
+                target.pid,
+                method,
+                wait_res.outcome.value,
+                wait_res.process_exited,
+                len(target.windows),
+                len(wait_res.remaining_hwnds),
+            )
+            continue
+
+        # Honest reporting when all browser windows closed but background process stayed alive
+        # (or its state became inaccessible) — NEVER force-kill background browser processes.
+        if target.is_browser and wait_res.windows_closed and wait_res.outcome in (
+            CloseOutcome.WINDOWS_CLOSED_PROCESS_ALIVE,
+            CloseOutcome.INACCESSIBLE,
+        ):
+            method = (
+                "windows closed (WM_CLOSE); background process remained alive"
+                if wait_res.outcome == CloseOutcome.WINDOWS_CLOSED_PROCESS_ALIVE
+                else "windows closed (WM_CLOSE); process exit unverified (access denied)"
+            )
+            report.closed.append(
+                ClosedAppRecord(
+                    name=target.name,
+                    pid=target.pid,
+                    titles=titles,
+                    method=method,
+                    exe_path=target.exe_path,
+                    process_exited=False,
+                    outcome=wait_res.outcome.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=0,
+                )
+            )
+            logger.warning(
+                "CLOSED (PROCESS NOT EXITED): %s (PID %d) | outcome=%s | windows=%d->0 | %s (not force-terminated)",
+                target.name,
+                target.pid,
+                wait_res.outcome.value,
+                len(target.windows),
+                wait_res.detail,
+            )
+            if progress_cb:
+                status_msg = (
+                    "process exit unverified (access denied; left untouched)"
+                    if wait_res.outcome == CloseOutcome.INACCESSIBLE
+                    else "background process remained alive (left untouched)"
+                )
+                progress_cb(f"  [WARN]  {target.name} (PID {target.pid}) - windows closed, {status_msg}")
             continue
 
         # Process/window resisted WM_CLOSE -> Run Unsaved-Work Safeguards BEFORE any force action!
@@ -833,6 +1069,10 @@ def close_user_applications(
                     reason=reason,
                     unsaved_work=target.is_unsaved_sensitive or bool(target.dirty_titles),
                     titles=titles,
+                    exe_path=target.exe_path,
+                    outcome=wait_res.outcome.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=len(wait_res.remaining_hwnds),
                 )
             )
             logger.warning("SKIPPED: %s (PID %d) - %s", target.name, target.pid, reason)
@@ -849,6 +1089,10 @@ def close_user_applications(
                     reason=dialog_reason,
                     unsaved_work=True,
                     titles=titles,
+                    exe_path=target.exe_path,
+                    outcome="blocked",
+                    windows_targeted=len(target.windows),
+                    windows_remaining=len(wait_res.remaining_hwnds),
                 )
             )
             logger.warning("SKIPPED (unsaved safeguard): %s (PID %d) - %s", target.name, target.pid, dialog_reason)
@@ -869,6 +1113,10 @@ def close_user_applications(
                     reason=reason,
                     unsaved_work=True,
                     titles=titles,
+                    exe_path=target.exe_path,
+                    outcome=wait_res.outcome.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=len(wait_res.remaining_hwnds),
                 )
             )
             logger.warning("SKIPPED (unsaved safeguard): %s (PID %d) - %s", target.name, target.pid, reason)
@@ -879,7 +1127,10 @@ def close_user_applications(
         if target.is_browser:
             # Never hard-kill a browser whose window stayed open (e.g., beforeunload prompt
             # or active profile flush) to avoid corrupting browser profiles.
-            reason = "browser did not close cleanly within grace period; skipped force-kill to protect profile/tabs"
+            reason = (
+                f"browser did not close cleanly within grace period ({wait_res.detail}); "
+                "skipped force-kill to protect profile/tabs"
+            )
             report.skipped.append(
                 SkippedProcessRecord(
                     name=target.name,
@@ -887,9 +1138,21 @@ def close_user_applications(
                     reason=reason,
                     unsaved_work=True,
                     titles=titles,
+                    exe_path=target.exe_path,
+                    outcome=wait_res.outcome.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=len(wait_res.remaining_hwnds),
                 )
             )
-            logger.warning("SKIPPED (browser safeguard): %s (PID %d) - %s", target.name, target.pid, reason)
+            logger.warning(
+                "SKIPPED (browser safeguard): %s (PID %d) | outcome=%s | windows=%d->%d | %s",
+                target.name,
+                target.pid,
+                wait_res.outcome.value,
+                len(target.windows),
+                len(wait_res.remaining_hwnds),
+                reason,
+            )
             if progress_cb:
                 progress_cb(f"  [SAFE]  {target.name} (PID {target.pid}) - left open to protect tabs/profile")
             continue
@@ -898,6 +1161,11 @@ def close_user_applications(
         # that showed no modal/save prompt after graceful WM_CLOSE timed out.
         try:
             proc = psutil.Process(target.pid)
+            # Re-verify process creation time immediately before terminating to guard against PID reuse
+            if target.create_time is not None:
+                actual_ct = proc.create_time()
+                if abs(actual_ct - target.create_time) > 0.5:
+                    raise psutil.NoSuchProcess(target.pid)
             proc.terminate()
             try:
                 proc.wait(timeout=2.0)
@@ -913,6 +1181,11 @@ def close_user_applications(
                     pid=target.pid,
                     titles=titles,
                     method=method,
+                    exe_path=target.exe_path,
+                    process_exited=True,
+                    outcome=CloseOutcome.EXITED.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=0,
                 )
             )
             logger.info("CLOSED: %s (PID %d) via %s", target.name, target.pid, method)
@@ -923,6 +1196,11 @@ def close_user_applications(
                     pid=target.pid,
                     titles=titles,
                     method="graceful (exited during cleanup)",
+                    exe_path=target.exe_path,
+                    process_exited=True,
+                    outcome=CloseOutcome.EXITED.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=0,
                 )
             )
             logger.info("CLOSED: %s (PID %d) exited before force termination", target.name, target.pid)
@@ -934,6 +1212,10 @@ def close_user_applications(
                     pid=target.pid,
                     reason=reason,
                     titles=titles,
+                    exe_path=target.exe_path,
+                    outcome=CloseOutcome.INACCESSIBLE.value,
+                    windows_targeted=len(target.windows),
+                    windows_remaining=len(wait_res.remaining_hwnds),
                 )
             )
             logger.warning("SKIPPED: %s (PID %d) - %s", target.name, target.pid, reason)

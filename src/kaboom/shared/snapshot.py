@@ -13,7 +13,9 @@ import re
 import shutil
 import socket
 import tempfile
+import time
 from typing import Any, Optional
+import uuid
 
 from kaboom.shared.browser import (
     ALL_SUPPORTED_BROWSERS,
@@ -170,8 +172,10 @@ class AppSnapshotEntry:
     restorable: bool = True
     unrestorable_reason: Optional[str] = None
     window_count: int = 1
-    close_status: str = "captured"  # "captured" | "closed" | "skipped"
+    close_status: str = "captured"  # "captured" | "closed" | "skipped" | "ambiguous"
     close_detail: str = ""
+    captured_pids: list[int] = field(default_factory=list)
+    process_exited: Optional[bool] = None
 
 
 @dataclass
@@ -183,6 +187,8 @@ class ClosureOutcomeEntry:
     exe_path: str = ""
     detail: str = ""
     unsaved_work: bool = False
+    process_exited: Optional[bool] = None
+    outcome: str = ""
 
 
 @dataclass
@@ -190,6 +196,7 @@ class WorkspaceSnapshot:
     """Full validated workspace snapshot written by Rest Well and read by Wake Up."""
 
     schema_version: int = SNAPSHOT_SCHEMA_VERSION
+    snapshot_id: str = ""
     created_at: str = ""
     updated_at: str = ""
     source: str = "KABOOM - Rest Well"
@@ -398,6 +405,7 @@ def build_snapshot_from_targets(
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     snapshot = WorkspaceSnapshot(
         schema_version=SNAPSHOT_SCHEMA_VERSION,
+        snapshot_id=str(uuid.uuid4()),
         created_at=now_iso,
         updated_at=now_iso,
         source="KABOOM - Rest Well",
@@ -408,6 +416,7 @@ def build_snapshot_from_targets(
     seen_keys: dict[tuple[str, str], AppSnapshotEntry] = {}
 
     for target in targets:
+        pid = int(getattr(target, "pid", 0) or 0)
         name = getattr(target, "name", "") or ""
         raw_exe = getattr(target, "exe_path", "") or ""
         raw_cmd = list(getattr(target, "cmdline", []) or [])
@@ -443,6 +452,8 @@ def build_snapshot_from_targets(
         if key in seen_keys:
             existing = seen_keys[key]
             existing.window_count += win_count
+            if pid > 0 and pid not in existing.captured_pids:
+                existing.captured_pids.append(pid)
             # Merge any additional unique safe file/folder args for non-browsers
             if not is_browser:
                 for arg in safe_args:
@@ -461,6 +472,7 @@ def build_snapshot_from_targets(
             unrestorable_reason=reason,
             window_count=win_count,
             close_status="captured",
+            captured_pids=[pid] if pid > 0 else [],
         )
         seen_keys[key] = entry
         snapshot.applications.append(entry)
@@ -471,55 +483,193 @@ def build_snapshot_from_targets(
                 ClosureOutcomeEntry(
                     name=rec.name,
                     pid=rec.pid,
+                    exe_path=str(getattr(rec, "exe_path", "") or ""),
                     detail=rec.reason,
                     unsaved_work=bool(getattr(rec, "unsaved_work", False)),
+                    outcome=str(getattr(rec, "outcome", "skipped") or "skipped"),
                 )
             )
 
     return snapshot
 
 
+def _norm_exe_key(exe_path: str) -> str:
+    if not exe_path:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(exe_path))
+    except OSError:
+        return os.path.normcase(exe_path)
+
+
+def _apply_matched_outcomes(
+    app: AppSnapshotEntry,
+    matches: list[tuple[str, ClosureOutcomeEntry]],
+) -> None:
+    """Apply unambiguous matched closure records onto an AppSnapshotEntry."""
+    statuses = {kind for kind, _ in matches}
+    if len(statuses) == 1:
+        kind = next(iter(statuses))
+        app.close_status = kind
+        details = [entry.detail for _, entry in matches if entry.detail]
+        app.close_detail = "; ".join(dict.fromkeys(details))
+        exited_vals = [entry.process_exited for _, entry in matches if entry.process_exited is not None]
+        if exited_vals:
+            app.process_exited = all(exited_vals)
+    else:
+        app.close_status = "partial"
+        parts = [f"{kind} (PID {entry.pid}: {entry.detail})" for kind, entry in matches]
+        app.close_detail = "; ".join(parts)
+        app.process_exited = False
+
+
 def update_snapshot_with_closure_report(
     snapshot: WorkspaceSnapshot,
     app_report: Any,
+    logger: Optional[logging.Logger] = None,
 ) -> WorkspaceSnapshot:
-    """Record closed vs skipped application outcomes onto an existing snapshot."""
+    """Record closed vs skipped application outcomes onto an existing snapshot.
+
+    Correlates outcomes using:
+    1. Exact PID match against app.captured_pids (highest reliability).
+    2. Unambiguous normalized executable path match when PID is unavailable.
+    3. Unambiguous name fallback ONLY when both PID and exe_path are unavailable.
+
+    Refuses to guess when multiple snapshot instances or records are ambiguous.
+    """
     snapshot.updated_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
-    closed_by_name: dict[str, str] = {}
+    outcomes: list[tuple[str, ClosureOutcomeEntry]] = []
     snapshot.closed_apps = []
     for rec in getattr(app_report, "closed", []):
-        snapshot.closed_apps.append(
-            ClosureOutcomeEntry(
-                name=rec.name,
-                pid=rec.pid,
-                detail=rec.method,
-                unsaved_work=False,
-            )
+        entry = ClosureOutcomeEntry(
+            name=rec.name,
+            pid=int(getattr(rec, "pid", 0) or 0),
+            exe_path=str(getattr(rec, "exe_path", "") or ""),
+            detail=rec.method,
+            unsaved_work=False,
+            process_exited=getattr(rec, "process_exited", True),
+            outcome=str(getattr(rec, "outcome", "exited") or "exited"),
         )
-        closed_by_name[rec.name.lower()] = rec.method
+        snapshot.closed_apps.append(entry)
+        outcomes.append(("closed", entry))
 
-    skipped_by_name: dict[str, str] = {}
     snapshot.skipped_apps = []
     for rec in getattr(app_report, "skipped", []):
-        snapshot.skipped_apps.append(
-            ClosureOutcomeEntry(
-                name=rec.name,
-                pid=rec.pid,
-                detail=rec.reason,
-                unsaved_work=bool(rec.unsaved_work),
-            )
+        entry = ClosureOutcomeEntry(
+            name=rec.name,
+            pid=int(getattr(rec, "pid", 0) or 0),
+            exe_path=str(getattr(rec, "exe_path", "") or ""),
+            detail=rec.reason,
+            unsaved_work=bool(rec.unsaved_work),
+            process_exited=False,
+            outcome=str(getattr(rec, "outcome", "skipped") or "skipped"),
         )
-        skipped_by_name[rec.name.lower()] = rec.reason
+        snapshot.skipped_apps.append(entry)
+        outcomes.append(("skipped", entry))
 
+    outcomes_by_pid: dict[int, list[tuple[str, ClosureOutcomeEntry]]] = {}
+    outcomes_by_exe: dict[str, list[tuple[str, ClosureOutcomeEntry]]] = {}
+    outcomes_by_name: dict[str, list[tuple[str, ClosureOutcomeEntry]]] = {}
+    for kind, entry in outcomes:
+        if entry.pid > 0:
+            outcomes_by_pid.setdefault(entry.pid, []).append((kind, entry))
+        ek = _norm_exe_key(entry.exe_path)
+        if ek:
+            outcomes_by_exe.setdefault(ek, []).append((kind, entry))
+        outcomes_by_name.setdefault(entry.name.lower(), []).append((kind, entry))
+
+    claimed_outcome_ids: set[int] = set()
+
+    # Pass 1: Exact PID correlation
+    unmatched_apps: list[AppSnapshotEntry] = []
     for app in snapshot.applications:
-        low = app.name.lower()
-        if low in closed_by_name:
-            app.close_status = "closed"
-            app.close_detail = closed_by_name[low]
-        elif low in skipped_by_name:
-            app.close_status = "skipped"
-            app.close_detail = skipped_by_name[low]
+        pid_matches: list[tuple[str, ClosureOutcomeEntry]] = []
+        for pid in app.captured_pids:
+            for item in outcomes_by_pid.get(pid, []):
+                pid_matches.append(item)
+                claimed_outcome_ids.add(id(item[1]))
+        if pid_matches:
+            _apply_matched_outcomes(app, pid_matches)
+        else:
+            unmatched_apps.append(app)
+
+    # Pass 2: Unambiguous executable path correlation (only for apps/outcomes without PID match)
+    remaining_by_exe: dict[str, int] = {}
+    for app in unmatched_apps:
+        ek = _norm_exe_key(app.exe_path)
+        if ek:
+            remaining_by_exe[ek] = remaining_by_exe.get(ek, 0) + 1
+
+    still_unmatched: list[AppSnapshotEntry] = []
+    for app in unmatched_apps:
+        ek = _norm_exe_key(app.exe_path)
+        if not ek:
+            still_unmatched.append(app)
+            continue
+
+        # If this entry had explicit captured_pids that didn't match any outcome record,
+        # avoid wrongly assigning an outcome belonging to a different PID.
+        unclaimed_exe_matches = [
+            item
+            for item in outcomes_by_exe.get(ek, [])
+            if id(item[1]) not in claimed_outcome_ids
+            and (not app.captured_pids or item[1].pid == 0)
+        ]
+
+        if not unclaimed_exe_matches:
+            still_unmatched.append(app)
+            continue
+
+        distinct_pids = {entry.pid for _, entry in unclaimed_exe_matches if entry.pid > 0}
+        if remaining_by_exe.get(ek, 0) == 1 and len(distinct_pids) <= 1:
+            _apply_matched_outcomes(app, unclaimed_exe_matches)
+            for _, entry in unclaimed_exe_matches:
+                claimed_outcome_ids.add(id(entry))
+        else:
+            # Multiple unmatched apps or distinct outcome PIDs share exe_path without disambiguation
+            app.close_status = "ambiguous"
+            app.close_detail = "ambiguous closure correlation (multiple instances with same executable path)"
+            if logger:
+                logger.warning(
+                    "Ambiguous closure correlation for %s (%s); refused heuristic match.",
+                    app.name,
+                    app.exe_path,
+                )
+
+    # Pass 3: Unambiguous name-only fallback ONLY for entries lacking both PID and exe_path
+    remaining_by_name: dict[str, int] = {}
+    for app in still_unmatched:
+        if not app.captured_pids and not _norm_exe_key(app.exe_path):
+            nk = app.name.lower()
+            remaining_by_name[nk] = remaining_by_name.get(nk, 0) + 1
+
+    for app in still_unmatched:
+        if app.captured_pids or _norm_exe_key(app.exe_path):
+            continue
+        nk = app.name.lower()
+        unclaimed_name_matches = [
+            item
+            for item in outcomes_by_name.get(nk, [])
+            if id(item[1]) not in claimed_outcome_ids
+            and not _norm_exe_key(item[1].exe_path)
+        ]
+        if not unclaimed_name_matches:
+            continue
+
+        distinct_pids = {entry.pid for _, entry in unclaimed_name_matches if entry.pid > 0}
+        if remaining_by_name.get(nk, 0) == 1 and len(distinct_pids) <= 1:
+            _apply_matched_outcomes(app, unclaimed_name_matches)
+            for _, entry in unclaimed_name_matches:
+                claimed_outcome_ids.add(id(entry))
+        else:
+            app.close_status = "ambiguous"
+            app.close_detail = "ambiguous closure correlation (multiple instances with same name)"
+            if logger:
+                logger.warning(
+                    "Ambiguous closure correlation for %s; refused name-only heuristic match.",
+                    app.name,
+                )
 
     return snapshot
 
@@ -537,6 +687,14 @@ def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
         raise SnapshotValidationError(
             f"Unsupported or invalid schema_version: {version!r} (expected {SNAPSHOT_SCHEMA_VERSION})."
         )
+
+    raw_snapshot_id = data.get("snapshot_id", "")
+    if raw_snapshot_id is None:
+        snapshot_id = ""
+    elif isinstance(raw_snapshot_id, str):
+        snapshot_id = raw_snapshot_id.strip()
+    else:
+        raise SnapshotValidationError("Field 'snapshot_id' must be a string when present.")
 
     created_at = data.get("created_at")
     if not isinstance(created_at, str) or not created_at.strip():
@@ -590,6 +748,15 @@ def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
         close_status = str(item.get("close_status", "captured"))
         close_detail = str(item.get("close_detail", ""))
 
+        raw_pids = item.get("captured_pids", [])
+        if not isinstance(raw_pids, list) or not all(isinstance(p, int) and not isinstance(p, bool) for p in raw_pids):
+            raise SnapshotValidationError(f"applications[{idx}].captured_pids must be a list of integers.")
+        captured_pids = [p for p in raw_pids if p > 0]
+
+        raw_proc_exited = item.get("process_exited")
+        if raw_proc_exited is not None and not isinstance(raw_proc_exited, bool):
+            raise SnapshotValidationError(f"applications[{idx}].process_exited must be a boolean or null.")
+
         browser_obj: Optional[BrowserSnapshotInfo] = None
         raw_browser = item.get("browser")
         if raw_browser is not None:
@@ -623,6 +790,8 @@ def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
                 window_count=window_count,
                 close_status=close_status,
                 close_detail=close_detail,
+                captured_pids=captured_pids,
+                process_exited=raw_proc_exited,
             )
         )
 
@@ -634,6 +803,8 @@ def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
         for entry in raw:
             if not isinstance(entry, dict):
                 continue
+            raw_exited = entry.get("process_exited")
+            proc_exited = raw_exited if isinstance(raw_exited, bool) else None
             out.append(
                 ClosureOutcomeEntry(
                     name=str(entry.get("name", "")),
@@ -641,12 +812,15 @@ def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
                     exe_path=str(entry.get("exe_path", "")),
                     detail=str(entry.get("detail", "")),
                     unsaved_work=bool(entry.get("unsaved_work", False)),
+                    process_exited=proc_exited,
+                    outcome=str(entry.get("outcome", "")),
                 )
             )
         return out
 
     return WorkspaceSnapshot(
         schema_version=version,
+        snapshot_id=snapshot_id,
         created_at=created_at,
         updated_at=updated_at,
         source=str(data.get("source", "KABOOM - Rest Well")),
@@ -658,12 +832,31 @@ def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
     )
 
 
+def _is_valid_snapshot_file(path: Path) -> bool:
+    """Return True if path currently holds a readable, schema-valid snapshot."""
+    try:
+        load_snapshot(snapshot_path=path)
+        return True
+    except (FileNotFoundError, SnapshotValidationError, OSError):
+        return False
+
+
 def save_snapshot_atomic(
     snapshot: WorkspaceSnapshot,
     snapshot_path: Optional[Path] = None,
     logger: Optional[logging.Logger] = None,
+    preserve_backup: bool = True,
 ) -> Path:
-    """Validate and atomically write a workspace snapshot to disk."""
+    """Validate and atomically write a workspace snapshot to disk.
+
+    When preserve_backup=True (default, used for pre-close writes), an existing valid
+    primary snapshot is backed up atomically to `.prev.json` ONLY AFTER the new temp
+    file has been validated, written, and fsynced — ensuring failed writes or corrupted
+    primary files never destroy the last valid backup.
+
+    Pass preserve_backup=False for post-close updates within the same run so `.prev.json`
+    continues pointing to the previous completed run.
+    """
     target = Path(snapshot_path) if snapshot_path else get_default_snapshot_path()
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -672,33 +865,91 @@ def save_snapshot_atomic(
     validate_snapshot_dict(payload)
     encoded = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
-    # Preserve last-known-good snapshot as .prev.json before replacing
-    if target.is_file():
-        backup_path = target.with_suffix(".prev.json")
-        try:
-            shutil.copy2(target, backup_path)
-        except OSError:
-            pass
-
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    nonce = uuid.uuid4().hex[:8]
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{nonce}.tmp"
+    backup_tmp_path: Optional[Path] = None
+    backup_rotated = False
     try:
         with open(tmp_path, "wb") as f:
             f.write(encoded)
             f.flush()
             os.fsync(f.fileno())
+
+        # Stage valid backup copy into a durable fsynced temp file BEFORE replacing target,
+        # and only commit `.prev.json` AFTER `os.replace(tmp_path, target)` succeeds.
+        backup_path = target.with_suffix(".prev.json")
+        if preserve_backup and target.is_file() and _is_valid_snapshot_file(target):
+            backup_tmp_path = target.parent / f".{backup_path.name}.{os.getpid()}.{nonce}.tmp"
+            try:
+                prev_bytes = target.read_bytes()
+                with open(backup_tmp_path, "wb") as bf:
+                    bf.write(prev_bytes)
+                    bf.flush()
+                    os.fsync(bf.fileno())
+            except OSError as exc:
+                if logger:
+                    logger.warning(
+                        "Could not stage previous snapshot backup for %s: %s",
+                        backup_path,
+                        exc,
+                    )
+                if backup_tmp_path.exists():
+                    try:
+                        backup_tmp_path.unlink()
+                    except OSError:
+                        pass
+                backup_tmp_path = None
+
         os.replace(tmp_path, target)
+
+        if backup_tmp_path is not None:
+            for retry_idx in range(2):
+                try:
+                    os.replace(backup_tmp_path, backup_path)
+                    backup_rotated = True
+                    break
+                except PermissionError as exc:
+                    if retry_idx == 0:
+                        time.sleep(0.05)
+                        continue
+                    if logger:
+                        logger.warning(
+                            "Primary snapshot saved, but failed to rotate backup %s: %s",
+                            backup_path,
+                            exc,
+                        )
+                except OSError as exc:
+                    if logger:
+                        logger.warning(
+                            "Primary snapshot saved, but failed to rotate backup %s: %s",
+                            backup_path,
+                            exc,
+                        )
+                    break
+            if not backup_rotated:
+                try:
+                    if backup_tmp_path.exists():
+                        backup_tmp_path.unlink()
+                except OSError:
+                    pass
+            backup_tmp_path = None
     except Exception:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        for leftover in (tmp_path, backup_tmp_path):
+            if leftover is not None:
+                try:
+                    if leftover.exists():
+                        leftover.unlink()
+                except OSError:
+                    pass
         raise
 
     if logger:
         logger.info(
-            "Workspace snapshot saved atomically to %s (%d app(s), %d closed, %d skipped).",
+            "Workspace snapshot saved atomically to %s (snapshot_id=%s, backup_rotated=%s, "
+            "%d app(s), %d closed, %d skipped).",
             target,
+            snapshot.snapshot_id or "<legacy>",
+            backup_rotated,
             len(snapshot.applications),
             len(snapshot.closed_apps),
             len(snapshot.skipped_apps),
@@ -739,8 +990,9 @@ def load_snapshot(
     snapshot = validate_snapshot_dict(parsed)
     if logger:
         logger.info(
-            "Loaded valid workspace snapshot from %s (created %s, %d app(s)).",
+            "Loaded valid workspace snapshot from %s (snapshot_id=%s, created %s, %d app(s)).",
             target,
+            snapshot.snapshot_id or "<legacy>",
             snapshot.created_at,
             len(snapshot.applications),
         )

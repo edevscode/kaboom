@@ -22,6 +22,38 @@ WS_EX_APPWINDOW = 0x00040000
 GW_OWNER = 4
 
 DWMWA_CLOAKED = 14
+DWM_CLOAKED_APP = 0x00000001
+DWM_CLOAKED_SHELL = 0x00000002
+DWM_CLOAKED_INHERITED = 0x00000004
+
+# Windows Shell window classes always excluded from user-app discovery
+SHELL_WINDOW_EXCLUDED_CLASSES: frozenset[str] = frozenset(
+    {
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "ForegroundStaging",
+    }
+)
+
+# Window classes that are Windows Shell/UWP hosts and MUST remain filtered
+# even when cloaked exclusively with DWM_CLOAKED_SHELL (0x2).
+SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES: frozenset[str] = SHELL_WINDOW_EXCLUDED_CLASSES | frozenset(
+    {
+        "ApplicationFrameWindow",
+        "TaskListThumbnailWnd",
+        "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "NotifyIconOverflowWindow",
+    }
+)
+
+WAIT_OBJECT_0 = 0x00000000
+WAIT_ABANDONED = 0x00000080
+WAIT_TIMEOUT = 0x00000102
+WAIT_FAILED = 0xFFFFFFFF
 
 VK_ESCAPE = 0x1B
 
@@ -71,6 +103,7 @@ class WindowInfo:
     owner_hwnd: int
     is_cloaked: bool
     ex_style: int
+    cloaked_flags: int = 0
 
 
 # --- DLL Bindings ---
@@ -164,6 +197,18 @@ kernel32.GetCurrentProcess.restype = wintypes.HANDLE
 
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
+
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+kernel32.ReleaseMutex.restype = wintypes.BOOL
+
+kernel32.GetTickCount64.argtypes = []
+kernel32.GetTickCount64.restype = ctypes.c_uint64
 
 advapi32.OpenProcessToken.argtypes = [
     wintypes.HANDLE,
@@ -271,10 +316,10 @@ def get_window_class(hwnd: int) -> str:
     return buf.value[:length] if length > 0 else ""
 
 
-def is_window_cloaked(hwnd: int) -> bool:
-    """Return True if a window is DWM-cloaked (e.g., suspended UWP / virtual desktop)."""
+def get_window_cloaked_flags(hwnd: int) -> int:
+    """Return the raw DWMWA_CLOAKED bitmask for a window (0 if uncloaked or unavailable)."""
     if dwmapi is None:
-        return False
+        return 0
     cloaked = wintypes.DWORD(0)
     hr = dwmapi.DwmGetWindowAttribute(
         hwnd,
@@ -282,7 +327,12 @@ def is_window_cloaked(hwnd: int) -> bool:
         ctypes.byref(cloaked),
         ctypes.sizeof(cloaked),
     )
-    return hr == 0 and cloaked.value != 0
+    return int(cloaked.value) if hr == 0 else 0
+
+
+def is_window_cloaked(hwnd: int) -> bool:
+    """Return True if a window has any DWMWA_CLOAKED bit set."""
+    return get_window_cloaked_flags(hwnd) != 0
 
 
 def enumerate_windows(include_hidden: bool = False) -> list[WindowInfo]:
@@ -304,7 +354,8 @@ def enumerate_windows(include_hidden: bool = False) -> list[WindowInfo]:
         enabled = bool(user32.IsWindowEnabled(hwnd))
         owner = int(user32.GetWindow(hwnd, GW_OWNER) or 0)
         ex_style = int(_get_window_long_ptr(hwnd, GWL_EXSTYLE))
-        cloaked = is_window_cloaked(hwnd) if visible else False
+        cloaked_flags = get_window_cloaked_flags(hwnd) if visible else 0
+        cloaked = cloaked_flags != 0
 
         windows.append(
             WindowInfo(
@@ -317,6 +368,7 @@ def enumerate_windows(include_hidden: bool = False) -> list[WindowInfo]:
                 owner_hwnd=owner,
                 is_cloaked=cloaked,
                 ex_style=ex_style,
+                cloaked_flags=cloaked_flags,
             )
         )
         return True
@@ -342,10 +394,28 @@ def get_uwp_child_pids(frame_hwnd: int, frame_pid: int) -> set[int]:
     return child_pids
 
 
+def is_virtual_desktop_cloaked_window(win: WindowInfo) -> bool:
+    """Return True if a cloaked window matches a Win32/desktop app on another Virtual Desktop.
+
+    Windows 10/11 applies DWM_CLOAKED_SHELL (0x2) to windows on inactive Virtual Desktops,
+    but also occasionally to suspended UWP ApplicationFrameWindow/CoreWindow hosts.
+    We therefore accept ONLY an exact DWM_CLOAKED_SHELL bitmask (rejecting DWM_CLOAKED_APP,
+    DWM_CLOAKED_INHERITED, and combined masks) and conservatively exclude Shell/UWP host classes.
+    """
+    if win.cloaked_flags != DWM_CLOAKED_SHELL:
+        return False
+    if win.class_name in SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES:
+        return False
+    return True
+
+
 def is_user_app_window(win: WindowInfo) -> bool:
     """Return True if a top-level window represents a normal user application window."""
-    if not win.is_visible or win.is_cloaked:
+    if not win.is_visible:
         return False
+    if win.is_cloaked or win.cloaked_flags != 0:
+        if not is_virtual_desktop_cloaked_window(win):
+            return False
     if not win.title:
         return False
     # Ignore tool windows unless explicitly marked as an app window
@@ -357,14 +427,7 @@ def is_user_app_window(win: WindowInfo) -> bool:
     if win.owner_hwnd != 0 and not is_app:
         return False
     # Ignore Windows shell desktop/taskbar classes
-    if win.class_name in {
-        "Progman",
-        "WorkerW",
-        "Shell_TrayWnd",
-        "Shell_SecondaryTrayWnd",
-        "Windows.UI.Core.CoreWindow",
-        "ForegroundStaging",
-    }:
+    if win.class_name in SHELL_WINDOW_EXCLUDED_CLASSES:
         return False
     return True
 
@@ -493,3 +556,39 @@ def initiate_windows_shutdown() -> tuple[bool, str]:
         return False, f"shutdown.exe failed: {err}"
     except Exception as exc:
         return False, f"shutdown invocation failed: {exc}"
+
+
+def acquire_named_mutex(name: str) -> tuple[Optional[int], str]:
+    """Non-blocking acquisition of a Windows Named Mutex.
+
+    Returns (handle, status) where status is:
+    - "acquired": mutex is owned by the calling thread/process (must release via release_named_mutex)
+    - "busy": another thread/process currently owns the mutex
+    - "error": mutex could not be created/queried
+    """
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return None, "error"
+    rc = int(kernel32.WaitForSingleObject(handle, 0))
+    if rc in (WAIT_OBJECT_0, WAIT_ABANDONED):
+        return int(handle), "acquired"
+    kernel32.CloseHandle(handle)
+    if rc == WAIT_TIMEOUT:
+        return None, "busy"
+    return None, "error"
+
+
+def release_named_mutex(handle: Optional[int]) -> None:
+    """Release and close a Windows Named Mutex handle acquired via acquire_named_mutex."""
+    if not handle:
+        return
+    try:
+        kernel32.ReleaseMutex(wintypes.HANDLE(handle))
+    finally:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def get_tick_count64() -> int:
+    """Return monotonic milliseconds since Windows startup (immune to wall-clock/NTP jumps)."""
+    return int(kernel32.GetTickCount64())

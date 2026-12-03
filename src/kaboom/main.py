@@ -119,6 +119,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         discovered = discover_user_applications(logger=logger)
         targets, initial_skipped, _ = discovered
         snapshot: Optional[WorkspaceSnapshot] = None
+        pre_close_saved = False
 
         print(f"{c.bold}[1/4] Capturing workspace snapshot...{c.reset}")
         if args.no_snapshot:
@@ -141,7 +142,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
             else:
                 try:
-                    saved_to = save_snapshot_atomic(snapshot, snapshot_path=snapshot_path, logger=logger)
+                    saved_to = save_snapshot_atomic(
+                        snapshot,
+                        snapshot_path=snapshot_path,
+                        logger=logger,
+                        preserve_backup=True,
+                    )
+                    pre_close_saved = True
                     print(
                         f"  {c.green}Saved:{c.reset} {len(snapshot.applications)} app(s) "
                         f"({restorable_count} restorable, {browser_count} browser(s)) -> {saved_to}\n"
@@ -167,10 +174,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
         # Record closed vs skipped application outcomes in the workspace snapshot
+        # without replacing the previous run's `.prev.json` backup.
         if snapshot is not None and not args.dry_run:
             try:
-                update_snapshot_with_closure_report(snapshot, app_report)
-                save_snapshot_atomic(snapshot, snapshot_path=snapshot_path, logger=logger)
+                update_snapshot_with_closure_report(snapshot, app_report, logger=logger)
+                save_snapshot_atomic(
+                    snapshot,
+                    snapshot_path=snapshot_path,
+                    logger=logger,
+                    preserve_backup=(not pre_close_saved),
+                )
             except Exception as snap_exc:
                 logger.error("Failed to update workspace snapshot with closure outcomes: %s", snap_exc)
 
