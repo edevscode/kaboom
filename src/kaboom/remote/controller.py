@@ -56,8 +56,8 @@ def build_dry_run_menu_keyboard() -> dict[str, Any]:
     return {
         "inline_keyboard": [
             [
-                {"text": "🧪 Preview Rest Well", "callback_data": "run_dry_run_rest_well"},
-                {"text": "🧪 Preview Wake Up", "callback_data": "run_dry_run_wake_up"},
+                {"text": "🌙 Preview Rest Well", "callback_data": "run_dry_run_rest_well"},
+                {"text": "☀️ Preview Wake Up", "callback_data": "run_dry_run_wake_up"},
             ],
             [
                 {"text": "⬅️ Back", "callback_data": "back_to_menu"},
@@ -257,7 +257,7 @@ class KaboomRemoteController:
                 )
                 return
 
-            header = "🧪 KABOOM Dry Run Preview" if dry_run else "🟢 KABOOM - Wake Up complete!"
+            header = "☀️ KABOOM Wake Up Dry Run Preview" if dry_run else "🟢 KABOOM - Wake Up complete!"
             verb = "Planned" if dry_run else "Restored"
             lines = [
                 header,
@@ -304,7 +304,7 @@ class KaboomRemoteController:
             )
 
             lines = [
-                f"🧪 KABOOM Rest Well Dry Run Preview ({self.hostname})",
+                f"🌙 KABOOM Rest Well Dry Run Preview ({self.hostname})",
                 f"• Would close: {len(app_report.closed)} | Deferred/Protected: {len(app_report.skipped)}",
                 f"• Temp would free: {format_bytes(temp_report.total_bytes_freed)} "
                 f"({temp_report.total_files_deleted} file(s), {temp_report.total_dirs_deleted} folder(s))",
