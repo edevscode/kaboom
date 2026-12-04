@@ -94,6 +94,7 @@ class KaboomRemoteController:
         shutdown_fn: Optional[Callable[[], tuple[bool, str]]] = None,
         use_global_escape: bool = True,
         hostname: Optional[str] = None,
+        background_mode: bool = False,
     ) -> None:
         self.config = config
         self.client = client
@@ -103,6 +104,7 @@ class KaboomRemoteController:
         self._shutdown_fn = shutdown_fn
         self._use_global_escape = use_global_escape
         self.hostname = hostname or socket.gethostname()
+        self._background_mode = background_mode
 
         self._state_lock = threading.Lock()
         self._busy_action: Optional[str] = None
@@ -206,6 +208,8 @@ class KaboomRemoteController:
 
     def _run_wake_up_worker(self, message_id: Optional[int], dry_run: bool) -> None:
         label = "Dry Run (Wake Up preview)" if dry_run else "Wake Up"
+        if self._background_mode:
+            winapi.set_efficiency_mode(False)
         try:
             try:
                 snap, resolved_path = load_snapshot(snapshot_path=self.snapshot_path, logger=self.logger)
@@ -263,8 +267,13 @@ class KaboomRemoteController:
         finally:
             with self._state_lock:
                 self._busy_action = None
+            if self._background_mode:
+                winapi.set_efficiency_mode(True)
+                winapi.trim_working_set()
 
     def _run_rest_well_worker(self, message_id: Optional[int]) -> None:
+        if self._background_mode:
+            winapi.set_efficiency_mode(False)
         try:
             self._safe_edit(
                 message_id,
@@ -403,6 +412,9 @@ class KaboomRemoteController:
             self._cancel_shutdown_event.clear()
             with self._state_lock:
                 self._busy_action = None
+            if self._background_mode:
+                winapi.set_efficiency_mode(True)
+                winapi.trim_working_set()
 
     # --- Update Dispatch ---
 
@@ -618,6 +630,8 @@ class KaboomRemoteController:
                     pass
                 self.send_startup_notification()
                 connected = True
+                if self._background_mode:
+                    winapi.trim_working_set()
                 self.logger.info("KABOOM Remote connected and polling Telegram.")
             except TelegramAPIError as exc:
                 self.logger.warning(

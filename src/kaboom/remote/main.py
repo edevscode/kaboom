@@ -23,7 +23,10 @@ if not getattr(sys, "frozen", False):
 from kaboom import __remote_name__, __version__, winapi
 from kaboom.logger import close_logger, setup_logger
 from kaboom.remote.autostart import (
-    get_autostart_command,
+    AutostartStatus,
+    DEFAULT_STARTUP_DELAY_SECONDS,
+    clamp_startup_delay,
+    get_autostart_status,
     install_autostart,
     uninstall_autostart,
 )
@@ -291,12 +294,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--install-autostart",
         action="store_true",
-        help="Register KABOOM Remote to start automatically on Windows login and exit.",
+        help="Register delayed KABOOM Remote startup via Windows Task Scheduler (default 45s logon delay) and exit.",
+    )
+    parser.add_argument(
+        "--startup-delay",
+        type=int,
+        default=None,
+        help="Seconds to delay startup after Windows login (default: 45s for --install-autostart/--setup, 0s otherwise).",
     )
     parser.add_argument(
         "--uninstall-autostart",
         action="store_true",
-        help="Remove KABOOM Remote from Windows login auto-start and exit.",
+        help="Remove KABOOM Remote from Windows login auto-start (Task Scheduler & Registry) and exit.",
     )
     parser.add_argument(
         "--status-autostart",
@@ -334,39 +343,55 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _format_autostart_summary(status: AutostartStatus) -> str:
+    if not status.enabled:
+        return "Auto-start is DISABLED."
+    method_label = (
+        "Windows Task Scheduler"
+        if status.method == "task_scheduler"
+        else "Windows Registry Run (fallback)"
+    )
+    delay_label = f"{status.delay_seconds}s logon delay" if status.delay_seconds > 0 else "no delay"
+    return (
+        f"Auto-start is ENABLED via {method_label} ({delay_label}, low-priority background):\n"
+        f"  {status.command}"
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     config_path = Path(args.config) if args.config else get_default_remote_config_path()
     snapshot_path = Path(args.snapshot) if args.snapshot else get_default_snapshot_path()
+    install_delay = clamp_startup_delay(
+        DEFAULT_STARTUP_DELAY_SECONDS if args.startup_delay is None else args.startup_delay
+    )
+    runtime_delay = clamp_startup_delay(0 if args.startup_delay is None else args.startup_delay)
 
     # Management flags exit quickly without starting the poller
     if args.install_autostart:
-        cmd = install_autostart(config_path=args.config)
-        print(f"Auto-start enabled on Windows login:\n  {cmd}")
+        status = install_autostart(config_path=args.config, delay_seconds=install_delay)
+        print(_format_autostart_summary(status))
         pause_before_exit(args.no_pause)
         return 0
 
     if args.uninstall_autostart:
         removed = uninstall_autostart()
         if removed:
-            print("Auto-start removed from Windows login.")
+            print("Auto-start removed from Windows login (Task Scheduler & Registry).")
         else:
             print("Auto-start was not enabled.")
         pause_before_exit(args.no_pause)
         return 0
 
     if args.status_autostart:
-        cmd = get_autostart_command()
-        if cmd:
-            print(f"Auto-start is ENABLED:\n  {cmd}")
-        else:
-            print("Auto-start is DISABLED.")
+        print(_format_autostart_summary(get_autostart_status()))
         pause_before_exit(args.no_pause)
         return 0
 
     if args.background:
         if _should_hide_console():
             winapi.hide_console_window()
+        winapi.set_efficiency_mode(True)
     else:
         c = init_console(__remote_name__)
 
@@ -378,15 +403,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     session_id = winapi.get_session_id(os.getpid())
     logger.info("=" * 64)
     logger.info(
-        "%s v%s started | background=%s | setup=%s | user=%s | session=%s | pid=%d",
+        "%s v%s started | background=%s | setup=%s | delay=%ds | user=%s | session=%s | pid=%d",
         __remote_name__,
         __version__,
         args.background,
         args.setup,
+        runtime_delay,
         getpass.getuser(),
         session_id,
         os.getpid(),
     )
+
+    if args.background and runtime_delay > 0:
+        logger.info("Waiting %ds startup delay before initializing Telegram polling...", runtime_delay)
+        winapi.trim_working_set()
+        time.sleep(runtime_delay)
 
     mutex_handle: Optional[int] = None
     try:
@@ -410,12 +441,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 pause_before_exit(args.no_pause)
                 return 1
             try:
-                ans = input("Enable auto-start on Windows login so your laptop pings Telegram when online? [Y/n]: ").strip().lower()
+                ans = input(
+                    f"Enable delayed auto-start ({install_delay}s after Windows login, low-priority EcoQoS)? [Y/n]: "
+                ).strip().lower()
             except (EOFError, KeyboardInterrupt):
                 ans = "n"
             if ans in ("", "y", "yes"):
-                cmd = install_autostart(config_path=args.config)
-                print(f"  Auto-start enabled: {cmd}\n")
+                status = install_autostart(config_path=args.config, delay_seconds=install_delay)
+                print(f"  {_format_autostart_summary(status)}\n")
             try:
                 start_now = input("Start KABOOM - Remote right now? [Y/n]: ").strip().lower()
             except (EOFError, KeyboardInterrupt):
@@ -437,12 +470,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     pause_before_exit(args.no_pause)
                     return 1
                 try:
-                    ans = input("Enable auto-start on Windows login so your laptop pings Telegram when online? [Y/n]: ").strip().lower()
+                    ans = input(
+                        f"Enable delayed auto-start ({install_delay}s after Windows login, low-priority EcoQoS)? [Y/n]: "
+                    ).strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     ans = "n"
                 if ans in ("", "y", "yes"):
-                    cmd = install_autostart(config_path=args.config)
-                    print(f"  Auto-start enabled: {cmd}\n")
+                    status = install_autostart(config_path=args.config, delay_seconds=install_delay)
+                    print(f"  {_format_autostart_summary(status)}\n")
             except RemoteConfigError as exc:
                 logger.error("Invalid remote_config.json: %s", exc)
                 if not args.background:
@@ -471,7 +506,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             logger=logger,
             snapshot_path=snapshot_path,
             log_dir=args.log_dir,
+            background_mode=args.background,
         )
+
+        if args.background:
+            winapi.trim_working_set()
 
         try:
             controller.run_forever()

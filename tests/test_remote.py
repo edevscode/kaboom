@@ -11,6 +11,7 @@ import io
 import json
 import logging
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,10 +24,11 @@ import urllib.error
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from kaboom import app_manager  # noqa: E402
+from kaboom import app_manager, winapi  # noqa: E402
 from kaboom.remote import autostart, config as cfg_mod, controller as ctrl_mod, main as remote_main, telegram as tg_mod  # noqa: E402
 from kaboom.shared import snapshot as snap_mod  # noqa: E402
 from kaboom.temp_cleaner import TempCleanupReport  # noqa: E402
+from kaboom.wakeup import restorer as restorer_mod  # noqa: E402
 from kaboom.wakeup.restorer import RestoreItemResult, RestoreReport  # noqa: E402
 
 
@@ -648,19 +650,107 @@ class TestPairingAutostartAndProtection(unittest.TestCase):
         )
         self.assertEqual(result, (OWNER_UID, OWNER_CID, "owner"))
 
-    def test_autostart_registry_helpers_with_fake_winreg(self) -> None:
+    def test_autostart_task_scheduler_xml_install_query_and_uninstall(self) -> None:
         fake_reg = FakeWinReg()
-        self.assertIsNone(autostart.get_autostart_command(reg_module=fake_reg))
-        self.assertFalse(autostart.uninstall_autostart(reg_module=fake_reg))
+        # Pre-seed legacy HKCU Run entry to verify Task Scheduler install removes duplicate
+        fake_reg.SetValueEx(
+            (fake_reg.HKEY_CURRENT_USER, autostart.RUN_KEY_PATH),
+            autostart.AUTOSTART_VALUE_NAME,
+            0,
+            fake_reg.REG_SZ,
+            '"C:\\Old\\KABOOM-Remote.exe" --background',
+        )
 
-        cmd = autostart.install_autostart(
-            command='"C:\\Tools\\KABOOM-Remote.exe" --background',
+        saved_xml: dict[str, str] = {}
+
+        def fake_schtasks(args: list[str]) -> subprocess.CompletedProcess[str]:
+            if args[0] == "/Create":
+                xml_file = Path(args[args.index("/XML") + 1])
+                saved_xml["xml"] = xml_file.read_bytes().decode("utf-16")
+                return subprocess.CompletedProcess(args, 0, stdout="SUCCESS", stderr="")
+            if args[0] == "/Query":
+                if "xml" in saved_xml:
+                    return subprocess.CompletedProcess(args, 0, stdout=saved_xml["xml"], stderr="")
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="ERROR: not found")
+            if args[0] == "/Delete":
+                if saved_xml.pop("xml", None) is not None:
+                    return subprocess.CompletedProcess(args, 0, stdout="SUCCESS", stderr="")
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="ERROR: not found")
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="unknown")
+
+        status = autostart.install_autostart(
+            executable=Path(r"C:\Tools\KABOOM-Remote.exe"),
+            delay_seconds=45,
+            runner=fake_schtasks,
             reg_module=fake_reg,
         )
-        self.assertIn("--background", cmd)
-        self.assertEqual(autostart.get_autostart_command(reg_module=fake_reg), cmd)
-        self.assertTrue(autostart.uninstall_autostart(reg_module=fake_reg))
-        self.assertIsNone(autostart.get_autostart_command(reg_module=fake_reg))
+        self.assertTrue(status.enabled)
+        self.assertEqual(status.method, "task_scheduler")
+        self.assertEqual(status.delay_seconds, 45)
+        self.assertIn("--background", status.command)
+        # Task Scheduler handles delay natively -> no redundant --startup-delay flag
+        self.assertNotIn("--startup-delay", status.command)
+        # Verify battery-safe, unlimited-runtime, below-normal priority XML settings
+        xml = saved_xml["xml"]
+        self.assertIn("<Delay>PT45S</Delay>", xml)
+        self.assertIn("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml)
+        self.assertIn("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", xml)
+        self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
+        self.assertIn("<Priority>7</Priority>", xml)
+        self.assertIn("<RunLevel>LeastPrivilege</RunLevel>", xml)
+        # Legacy registry entry must have been cleaned up automatically
+        self.assertIsNone(autostart._get_registry_autostart(reg_module=fake_reg))
+
+        queried = autostart.get_autostart_status(runner=fake_schtasks, reg_module=fake_reg)
+        self.assertTrue(queried.enabled)
+        self.assertEqual(queried.method, "task_scheduler")
+        self.assertEqual(queried.delay_seconds, 45)
+
+        self.assertTrue(autostart.uninstall_autostart(runner=fake_schtasks, reg_module=fake_reg))
+        self.assertFalse(autostart.get_autostart_status(runner=fake_schtasks, reg_module=fake_reg).enabled)
+
+    def test_autostart_falls_back_to_registry_with_delay_when_schtasks_denied(self) -> None:
+        fake_reg = FakeWinReg()
+
+        def failing_schtasks(args: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="ERROR: Access is denied.")
+
+        self.assertIsNone(autostart.get_autostart_command(runner=failing_schtasks, reg_module=fake_reg))
+        self.assertFalse(autostart.uninstall_autostart(runner=failing_schtasks, reg_module=fake_reg))
+
+        status = autostart.install_autostart(
+            executable=Path(r"C:\Tools\KABOOM-Remote.exe"),
+            delay_seconds=60,
+            runner=failing_schtasks,
+            reg_module=fake_reg,
+        )
+        self.assertTrue(status.enabled)
+        self.assertEqual(status.method, "registry")
+        self.assertEqual(status.delay_seconds, 60)
+        self.assertIn("--background --startup-delay 60", status.command)
+
+        queried = autostart.get_autostart_status(runner=failing_schtasks, reg_module=fake_reg)
+        self.assertTrue(queried.enabled)
+        self.assertEqual(queried.method, "registry")
+        self.assertEqual(queried.delay_seconds, 60)
+        self.assertTrue(autostart.uninstall_autostart(runner=failing_schtasks, reg_module=fake_reg))
+        self.assertIsNone(autostart.get_autostart_command(runner=failing_schtasks, reg_module=fake_reg))
+
+    def test_efficiency_mode_and_working_set_trim_and_normal_child_priority(self) -> None:
+        # Real Win32 toggle must succeed safely and restore Normal priority afterwards
+        try:
+            self.assertTrue(winapi.set_efficiency_mode(True))
+            self.assertTrue(winapi.trim_working_set())
+        finally:
+            self.assertTrue(winapi.set_efficiency_mode(False))
+
+        # Restored child apps must ALWAYS launch with NORMAL_PRIORITY_CLASS
+        with mock.patch.object(restorer_mod.subprocess, "Popen") as mock_popen:
+            restorer_mod._default_launch(["notepad.exe"], None)
+            mock_popen.assert_called_once()
+            flags = mock_popen.call_args.kwargs["creationflags"]
+            normal_prio = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020)
+            self.assertTrue(flags & normal_prio)
 
     def test_kaboom_executables_are_protected_processes(self) -> None:
         self.assertIn("kaboom-remote.exe", app_manager.PROTECTED_PROCESS_NAMES)

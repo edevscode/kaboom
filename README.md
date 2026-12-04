@@ -60,7 +60,7 @@ Control **Rest Well** and **Wake Up** directly from your phone over Wi-Fi or mob
    - Flushes stale offline updates (`offset=-1, timeout=0`) on every boot so an old tap while the PC was off can never fire later.
    - **🔴 Rest Well** always requires a 2-step **✅ Confirm Rest Well** tap with a single-use 30-second expiring nonce, followed by a live **🛑 Cancel Shutdown** button (plus laptop `ESC` cancellation) during the countdown.
    - Acquires a single-instance Windows Named Mutex (`Local\KABOOM_Remote_Singleton`) so multiple instances never collide on Telegram `getUpdates`.
-4. **Optional Auto-Start & Online Ping:** During `--setup` (or via `--install-autostart`), you can optionally register `KABOOM-Remote.exe --background` under per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin needed). When you turn on and sign into Windows, it silently connects in the background and pings Telegram with **`🟢 <PC-Name> is online!`** plus instant tap buttons.
+4. **Delayed Low-Impact Auto-Start & Windows Efficiency Mode:** During `--setup` (or via `--install-autostart`), you can optionally register a per-user **Windows Task Scheduler** job (`KABOOMRemote`, zero admin needed) with a **45-second logon delay** (configurable via `--startup-delay`), battery-friendly settings, unlimited runtime, and Below-Normal priority (`Priority=7`) — falling back cleanly to `HKCU\...\Run --startup-delay 45` if Task Scheduler is restricted. While idle in `--background`, `KABOOM-Remote` enables **Windows EcoQoS Efficiency Mode + Below-Normal priority** and trims its idle RAM working set (`SetProcessWorkingSetSize`), then automatically launches restored apps at full `NORMAL_PRIORITY_CLASS` when you tap **🟢 Wake Up**. Once Windows and Wi-Fi settle after boot, it pings Telegram with **`🟢 <PC-Name> is online!`** plus instant tap buttons.
 
 ### First-Time Setup (~1 Minute)
 1. In Telegram, message **`@BotFather`** → send `/newbot` → pick a name and username ending in `bot` → copy the HTTP API token.
@@ -115,10 +115,11 @@ No external utility can guarantee 100% lossless restoration for every Windows ap
 # --- KABOOM Remote (Telegram Bot) ---
 .\dist\KABOOM-Remote.exe --setup              # Interactive @BotFather + 6-digit /pair wizard
 .\dist\KABOOM-Remote.exe                      # Run Remote listener in foreground
-.\dist\KABOOM-Remote.exe --background         # Run silently in background (used by auto-start)
-.\dist\KABOOM-Remote.exe --install-autostart  # Enable per-user Windows login auto-start
-.\dist\KABOOM-Remote.exe --uninstall-autostart # Disable Windows login auto-start
-.\dist\KABOOM-Remote.exe --status-autostart   # Check auto-start status
+.\dist\KABOOM-Remote.exe --background         # Run silently in background (Efficiency Mode + RAM trim)
+.\dist\KABOOM-Remote.exe --install-autostart  # Enable delayed Task Scheduler auto-start (default 45s logon delay)
+.\dist\KABOOM-Remote.exe --install-autostart --startup-delay 60  # Custom logon delay in seconds
+.\dist\KABOOM-Remote.exe --uninstall-autostart # Remove auto-start from Task Scheduler & Registry
+.\dist\KABOOM-Remote.exe --status-autostart   # Check auto-start method, delay, and command
 .\dist\KABOOM-Remote.exe --help
 ```
 
@@ -152,7 +153,7 @@ KABOOM/
 │       ├── config.py             # Local-only remote_config.json validation, atomic I/O & redaction
 │       ├── telegram.py           # Zero-dependency HTTPS Telegram Bot API client
 │       ├── controller.py         # Single-owner auth, inline buttons, 2-step confirm & live cancel
-│       ├── autostart.py          # Per-user HKCU\...\Run auto-start helpers
+│       ├── autostart.py          # Delayed Windows Task Scheduler auto-start (+ HKCU Run fallback)
 │       └── main.py               # KABOOM Remote CLI, /pair setup wizard & daemon entry point
 ├── assets/
 │   ├── generate_icons.py         # Generates matching multi-res icons (16..256px)

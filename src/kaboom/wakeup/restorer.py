@@ -575,8 +575,9 @@ def _build_clean_child_env() -> dict[str, str]:
 
 
 def _default_launch(cmd: list[str], cwd: Optional[str]) -> None:
-    """Launch an application cleanly detached from KABOOM Wake Up's console."""
-    creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    """Launch an application cleanly detached at Normal priority from KABOOM Wake Up."""
+    normal_priority = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020)
+    creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | normal_priority
     subprocess.Popen(
         cmd,
         cwd=cwd,

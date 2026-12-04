@@ -73,8 +73,20 @@ SHTDN_REASON_MAJOR_OTHER = 0x00000000
 SHTDN_REASON_MINOR_OTHER = 0x00000000
 SHTDN_REASON_FLAG_PLANNED = 0x80000000
 
+NORMAL_PRIORITY_CLASS = 0x00000020
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+PROCESS_INFO_POWER_THROTTLING = 4
+PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
 
 # --- Win32 Structures ---
+class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.ULONG),
+        ("ControlMask", wintypes.ULONG),
+        ("StateMask", wintypes.ULONG),
+    ]
 class LUID(ctypes.Structure):
     _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
 
@@ -212,6 +224,21 @@ kernel32.ReleaseMutex.restype = wintypes.BOOL
 
 kernel32.GetTickCount64.argtypes = []
 kernel32.GetTickCount64.restype = ctypes.c_uint64
+
+kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetPriorityClass.restype = wintypes.BOOL
+
+kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+
+if hasattr(kernel32, "SetProcessInformation"):
+    kernel32.SetProcessInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.SetProcessInformation.restype = wintypes.BOOL
 
 advapi32.OpenProcessToken.argtypes = [
     wintypes.HANDLE,
@@ -603,3 +630,44 @@ def hide_console_window() -> bool:
 def get_tick_count64() -> int:
     """Return monotonic milliseconds since Windows startup (immune to wall-clock/NTP jumps)."""
     return int(kernel32.GetTickCount64())
+
+
+def set_efficiency_mode(enabled: bool = True) -> bool:
+    """Toggle Windows EcoQoS Efficiency Mode + Below-Normal priority for the current process.
+
+    Routes idle background work onto efficiency cores / low-power states so active apps
+    and games keep 100% full CPU priority.
+    """
+    proc = kernel32.GetCurrentProcess()
+    prio = BELOW_NORMAL_PRIORITY_CLASS if enabled else NORMAL_PRIORITY_CLASS
+    prio_ok = bool(kernel32.SetPriorityClass(proc, prio))
+
+    eco_ok = True
+    if hasattr(kernel32, "SetProcessInformation"):
+        state = PROCESS_POWER_THROTTLING_STATE(
+            Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED if enabled else 0,
+        )
+        try:
+            eco_ok = bool(
+                kernel32.SetProcessInformation(
+                    proc,
+                    PROCESS_INFO_POWER_THROTTLING,
+                    ctypes.byref(state),
+                    ctypes.sizeof(state),
+                )
+            )
+        except Exception:
+            eco_ok = False
+    return prio_ok or eco_ok
+
+
+def trim_working_set() -> bool:
+    """Hint to Windows Memory Manager to trim unused startup pages from physical RAM."""
+    try:
+        proc = kernel32.GetCurrentProcess()
+        sentinel = ctypes.c_size_t(-1)
+        return bool(kernel32.SetProcessWorkingSetSize(proc, sentinel, sentinel))
+    except Exception:
+        return False
