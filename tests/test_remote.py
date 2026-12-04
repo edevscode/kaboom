@@ -664,6 +664,60 @@ class TestRemoteController(unittest.TestCase):
         self.assertIn("1 browser tab(s) captured", status_text)
         self.assertNotIn("private.example.com", status_text)
 
+    def test_dry_run_submenu_and_rest_well_preview_privacy(self) -> None:
+        client = FakeTelegramClient()
+        ctrl = ctrl_mod.KaboomRemoteController(
+            config=self.cfg,
+            client=client,  # type: ignore[arg-type]
+            logger=self.logger,
+            snapshot_path=self.snapshot_path,
+            log_dir=self.tmp_dir,
+            use_global_escape=False,
+            hostname="TEST-PC",
+        )
+
+        # Opening Dry Run submenu offers both Rest Well and Wake Up previews + Back
+        ctrl.handle_update(_make_callback_update("prompt_dry_run", update_id=25))
+        kb = client.edited_messages[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(kb[0][0]["callback_data"], "run_dry_run_rest_well")
+        self.assertEqual(kb[0][1]["callback_data"], "run_dry_run_wake_up")
+        self.assertEqual(kb[1][0]["callback_data"], "back_to_menu")
+
+        # Back returns cleanly to main keyboard
+        ctrl.handle_update(_make_callback_update("back_to_menu", update_id=26))
+        self.assertEqual(client.edited_messages[-1]["reply_markup"], ctrl_mod.build_main_keyboard())
+
+        # Rest Well preview runs strictly dry_run=True and NEVER leaks raw window titles
+        secret_title = "*SecretSalarySheet.xlsx - Excel"
+        fake_win = winapi.WindowInfo(
+            hwnd=1, pid=4242, title=secret_title, class_name="XLMAIN",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        fake_target = app_manager.AppTarget(
+            pid=4242,
+            name="excel.exe",
+            exe_path=r"C:\Office\excel.exe",
+            windows=[fake_win],
+            is_unsaved_sensitive=True,
+            dirty_titles=[secret_title],
+        )
+
+        with (
+            mock.patch.object(ctrl_mod, "discover_user_applications", return_value=([fake_target], [], [])),
+            mock.patch.object(ctrl_mod, "close_user_applications", return_value=app_manager.AppCleanupReport()) as mock_close,
+            mock.patch.object(ctrl_mod, "clean_temp_directories", return_value=TempCleanupReport()) as mock_temp,
+        ):
+            ctrl.handle_update(_make_callback_update("run_dry_run_rest_well", update_id=27))
+            ctrl.wait_for_worker(timeout=5.0)
+
+        self.assertTrue(mock_close.call_args.kwargs["dry_run"])
+        self.assertTrue(mock_temp.call_args.kwargs["dry_run"])
+        final_text = client.edited_messages[-1]["text"]
+        self.assertIn("Rest Well Dry Run Preview", final_text)
+        self.assertIn("excel.exe", final_text)
+        self.assertIn("Unsaved-work marker detected", final_text)
+        self.assertNotIn("SecretSalarySheet", final_text)
+
     def test_busy_action_mutual_exclusion(self) -> None:
         client = FakeTelegramClient()
         ctrl = ctrl_mod.KaboomRemoteController(

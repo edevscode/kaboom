@@ -46,7 +46,21 @@ def build_main_keyboard() -> dict[str, Any]:
             ],
             [
                 {"text": "📊 Status", "callback_data": "show_status"},
-                {"text": "🧪 Dry Run", "callback_data": "run_dry_run"},
+                {"text": "🧪 Dry Run", "callback_data": "prompt_dry_run"},
+            ],
+        ]
+    }
+
+
+def build_dry_run_menu_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🧪 Preview Rest Well", "callback_data": "run_dry_run_rest_well"},
+                {"text": "🧪 Preview Wake Up", "callback_data": "run_dry_run_wake_up"},
+            ],
+            [
+                {"text": "⬅️ Back", "callback_data": "back_to_menu"},
             ],
         ]
     }
@@ -271,6 +285,69 @@ class KaboomRemoteController:
                 winapi.set_efficiency_mode(True)
                 winapi.trim_working_set()
 
+    def _run_rest_well_dry_run_worker(self, message_id: Optional[int]) -> None:
+        if self._background_mode:
+            winapi.set_efficiency_mode(False)
+        try:
+            discovered = discover_user_applications(logger=self.logger)
+            targets, _, _ = discovered
+            app_report = close_user_applications(
+                logger=self.logger,
+                dry_run=True,
+                pre_discovered=discovered,
+                defer_multi_window_ides=True,
+            )
+            temp_report = clean_temp_directories(
+                logger=self.logger,
+                dry_run=True,
+                extra_protected=[self.log_dir, self.snapshot_path.parent],
+            )
+
+            lines = [
+                f"🧪 KABOOM Rest Well Dry Run Preview ({self.hostname})",
+                f"• Would close: {len(app_report.closed)} | Deferred/Protected: {len(app_report.skipped)}",
+                f"• Temp would free: {format_bytes(temp_report.total_bytes_freed)} "
+                f"({temp_report.total_files_deleted} file(s), {temp_report.total_dirs_deleted} folder(s))",
+            ]
+
+            dirty_names = [t.name for t in targets if t.dirty_titles]
+            if dirty_names:
+                lines.append(f"⚠️ Unsaved-work marker detected: {', '.join(dirty_names[:5])}")
+
+            if targets:
+                lines.append("Open user apps detected:")
+                for t in targets[:10]:
+                    win_n = len(t.windows)
+                    win_txt = f"{win_n} window" if win_n == 1 else f"{win_n} windows"
+                    tags: list[str] = [win_txt]
+                    if t.is_browser:
+                        tags.append("browser")
+                    if t.dirty_titles:
+                        tags.append("unsaved marker")
+                    elif t.is_unsaved_sensitive:
+                        tags.append("editor/IDE safeguard")
+                    lines.append(f"🔹 {t.name} ({', '.join(tags)})")
+                if len(targets) > 10:
+                    lines.append(f"… and {len(targets) - 10} more app(s).")
+            else:
+                lines.append("• No open user applications detected.")
+
+            lines.append("\nNo apps closed, no files deleted, no shutdown triggered.")
+            self._safe_edit(message_id, "\n".join(lines), reply_markup=build_main_keyboard())
+        except Exception as exc:
+            self.logger.exception("Unhandled error in remote Rest Well dry-run worker: %s", exc)
+            self._safe_edit(
+                message_id,
+                f"❌ Rest Well Dry Run encountered an unexpected error ({exc}). Check remote.log.",
+                reply_markup=build_main_keyboard(),
+            )
+        finally:
+            with self._state_lock:
+                self._busy_action = None
+            if self._background_mode:
+                winapi.set_efficiency_mode(True)
+                winapi.trim_working_set()
+
     def _run_rest_well_worker(self, message_id: Optional[int]) -> None:
         if self._background_mode:
             winapi.set_efficiency_mode(False)
@@ -477,6 +554,30 @@ class KaboomRemoteController:
             self._safe_edit(message_id, self.build_status_text(), reply_markup=build_main_keyboard())
             return
 
+        if data == "back_to_menu":
+            self._safe_answer_cb(cb_id)
+            self._safe_edit(
+                message_id,
+                self.build_status_text() + "\n\nChoose an action:",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        if data == "prompt_dry_run":
+            with self._state_lock:
+                busy_name = self._busy_action
+            if busy_name is not None:
+                self._safe_answer_cb(cb_id, f"Busy running {busy_name}", show_alert=True)
+                return
+            self._safe_answer_cb(cb_id, "Choose preview type")
+            self._safe_edit(
+                message_id,
+                f"🧪 Dry Run Preview on {self.hostname}\n\n"
+                "Choose what to simulate (100% read-only — nothing will close, launch, or delete):",
+                reply_markup=build_dry_run_menu_keyboard(),
+            )
+            return
+
         if data == "cancel_prompt":
             with self._state_lock:
                 self._pending_confirm_nonce = None
@@ -552,9 +653,30 @@ class KaboomRemoteController:
             self._start_worker(target=self._run_rest_well_worker, args=(message_id,))
             return
 
-        if data in ("run_wake_up", "run_dry_run"):
-            dry_run = data == "run_dry_run"
-            action_name = "Dry Run" if dry_run else "Wake Up"
+        if data == "run_dry_run_rest_well":
+            busy_name = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Rest Well Dry Run"
+
+            if busy_name is not None:
+                self._safe_answer_cb(cb_id, f"Busy running {busy_name}", show_alert=True)
+                return
+
+            self._safe_answer_cb(cb_id, "Running Rest Well preview...")
+            self._safe_edit(
+                message_id,
+                f"🔄 Scanning open apps & temp files on {self.hostname} (Dry Run)...",
+                reply_markup=None,
+            )
+            self._start_worker(target=self._run_rest_well_dry_run_worker, args=(message_id,))
+            return
+
+        if data in ("run_wake_up", "run_dry_run", "run_dry_run_wake_up"):
+            dry_run = data in ("run_dry_run", "run_dry_run_wake_up")
+            action_name = "Wake Up Dry Run" if dry_run else "Wake Up"
             busy_name = None
             with self._state_lock:
                 if self._busy_action is not None:
