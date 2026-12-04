@@ -23,6 +23,12 @@ from kaboom.shared.browser import (
     get_browser_family,
 )
 from kaboom.shared.paths import get_default_snapshot_path
+from kaboom.shared.session_extractor import (
+    MAX_CAPTURED_TABS_PER_BROWSER,
+    MAX_CAPTURED_WINDOWS,
+    extract_browser_session,
+    sanitize_session_url,
+)
 
 
 SNAPSHOT_SCHEMA_VERSION = 1
@@ -149,14 +155,26 @@ class SnapshotValidationError(SnapshotError):
 
 
 @dataclass
+class BrowserWindowSession:
+    """Sanitized tabs for a single browser window captured read-only for hybrid fallback."""
+
+    profile_dir: str = ""
+    tabs: list[str] = field(default_factory=list)
+    pinned_count: int = 0
+    active_tab_index: int = 0
+
+
+@dataclass
 class BrowserSnapshotInfo:
-    """Browser-specific native restoration metadata (contains zero cookies/tokens)."""
+    """Browser-specific restoration metadata (zero cookies, passwords, or auth tokens)."""
 
     family: str
     mechanism: str
     profile_args: list[str] = field(default_factory=list)
     profile_key: str = "default"
     notes: str = ""
+    captured_windows: list[BrowserWindowSession] = field(default_factory=list)
+    session_capture_source: str = ""
 
 
 @dataclass
@@ -674,6 +692,58 @@ def update_snapshot_with_closure_report(
     return snapshot
 
 
+def enrich_snapshot_with_browser_sessions(
+    snapshot: WorkspaceSnapshot,
+    targets: list[Any],
+    shutdown_started_ts: float,
+    logger: Optional[logging.Logger] = None,
+) -> WorkspaceSnapshot:
+    """Stage C: read-only browser session extraction run right after browsers flush/close.
+
+    Attaches sanitized window/tab lists onto BrowserSnapshotInfo so Stage D hybrid
+    restoration can recover tabs reliably even when background browser helpers
+    (e.g., Chrome --no-startup-window or Edge Startup Boost) ignore --restore-last-session.
+    """
+    create_time_by_pid: dict[int, float] = {}
+    for target in targets:
+        pid = int(getattr(target, "pid", 0) or 0)
+        ct = getattr(target, "create_time", None)
+        if pid > 0 and isinstance(ct, (int, float)) and not isinstance(ct, bool):
+            create_time_by_pid[pid] = float(ct)
+
+    for app in snapshot.applications:
+        if not app.is_browser or app.browser is None:
+            continue
+        # Use process creation time as freshness floor so ancient session files are never picked
+        proc_cts = [create_time_by_pid[p] for p in app.captured_pids if p in create_time_by_pid]
+        min_valid_mtime = (min(proc_cts) - 60.0) if proc_cts else (shutdown_started_ts - 86400.0)
+        try:
+            extracted = extract_browser_session(
+                family=app.browser.family,
+                profile_args=list(app.browser.profile_args),
+                exe_path=app.exe_path,
+                shutdown_started_ts=shutdown_started_ts,
+                min_valid_mtime=min_valid_mtime,
+                logger=logger,
+            )
+            if extracted.windows:
+                app.browser.captured_windows = [
+                    BrowserWindowSession(
+                        profile_dir=w.profile_dir,
+                        tabs=list(w.tabs),
+                        pinned_count=w.pinned_count,
+                        active_tab_index=w.active_tab_index,
+                    )
+                    for w in extracted.windows
+                ]
+                app.browser.session_capture_source = extracted.source
+        except Exception as exc:
+            if logger:
+                logger.warning("Stage C session extraction skipped for %s (%s).", app.name, exc)
+
+    return snapshot
+
+
 def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
     """Validate raw parsed JSON into a strongly typed WorkspaceSnapshot.
 
@@ -769,12 +839,60 @@ def validate_snapshot_dict(data: Any) -> WorkspaceSnapshot:
                 raise SnapshotValidationError(f"applications[{idx}].browser has invalid family/mechanism.")
             if not isinstance(p_args, list) or not all(isinstance(a, str) for a in p_args):
                 raise SnapshotValidationError(f"applications[{idx}].browser.profile_args must be strings.")
+
+            captured_windows: list[BrowserWindowSession] = []
+            raw_captured = raw_browser.get("captured_windows", [])
+            if raw_captured is None:
+                raw_captured = []
+            if not isinstance(raw_captured, list):
+                raise SnapshotValidationError(f"applications[{idx}].browser.captured_windows must be a list.")
+            total_tabs_seen = 0
+            for w_item in raw_captured[:MAX_CAPTURED_WINDOWS]:
+                if not isinstance(w_item, dict):
+                    continue
+                raw_tabs = w_item.get("tabs", [])
+                if not isinstance(raw_tabs, list):
+                    continue
+                clean_tabs: list[str] = []
+                for raw_u in raw_tabs:
+                    if total_tabs_seen >= MAX_CAPTURED_TABS_PER_BROWSER:
+                        break
+                    if not isinstance(raw_u, str):
+                        continue
+                    safe_u = sanitize_session_url(raw_u)
+                    if safe_u:
+                        clean_tabs.append(safe_u)
+                        total_tabs_seen += 1
+                if not clean_tabs:
+                    continue
+                raw_pdir = w_item.get("profile_dir", "")
+                pdir = raw_pdir.strip() if isinstance(raw_pdir, str) else ""
+                if "/" in pdir or "\\" in pdir or ".." in pdir:
+                    pdir = ""
+                raw_pinned = w_item.get("pinned_count", 0)
+                pinned_cnt = raw_pinned if isinstance(raw_pinned, int) and not isinstance(raw_pinned, bool) and raw_pinned >= 0 else 0
+                raw_active = w_item.get("active_tab_index", 0)
+                active_idx = raw_active if isinstance(raw_active, int) and not isinstance(raw_active, bool) and 0 <= raw_active < len(clean_tabs) else 0
+                captured_windows.append(
+                    BrowserWindowSession(
+                        profile_dir=pdir,
+                        tabs=clean_tabs,
+                        pinned_count=min(pinned_cnt, len(clean_tabs)),
+                        active_tab_index=active_idx,
+                    )
+                )
+
+            raw_src = raw_browser.get("session_capture_source", "")
+            capture_src = raw_src.strip() if isinstance(raw_src, str) else ""
+
             browser_obj = BrowserSnapshotInfo(
                 family=family,
                 mechanism=mechanism,
                 profile_args=[a for a in p_args if not _contains_sensitive_text(a)],
                 profile_key=str(raw_browser.get("profile_key", "default")),
                 notes=str(raw_browser.get("notes", "")),
+                captured_windows=captured_windows,
+                session_capture_source=capture_src,
             )
 
         applications.append(

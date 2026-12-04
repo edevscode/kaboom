@@ -202,6 +202,7 @@ UNSAVED_SENSITIVE_APPS: frozenset[str] = frozenset(
         "cursor.exe",
         "windsurf.exe",
         "antigravity.exe",
+        "antigravity ide.exe",
         "devenv.exe",
         "idea64.exe",
         "pycharm64.exe",
@@ -244,6 +245,21 @@ UNSAVED_SENSITIVE_APPS: frozenset[str] = frozenset(
         "dbeaver.exe",
         "pgadmin4.exe",
         "postman.exe",
+    }
+)
+
+# Multi-window Electron/VS Code-based IDEs where closing windows sequentially via WM_CLOSE
+# causes the IDE to drop earlier windows from its saved session state. During a planned
+# Windows shutdown, deferring multi-window instances to ExitWindowsEx lets Windows send
+# app-wide WM_QUERYENDSESSION/WM_ENDSESSION so all open windows are preserved cleanly.
+MULTI_WINDOW_SESSION_IDES: frozenset[str] = frozenset(
+    {
+        "antigravity ide.exe",
+        "antigravity.exe",
+        "code.exe",
+        "code - insiders.exe",
+        "cursor.exe",
+        "windsurf.exe",
     }
 )
 
@@ -887,6 +903,7 @@ def close_user_applications(
     allowed_pids: Optional[set[int]] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
     pre_discovered: Optional[tuple[list[AppTarget], list[SkippedProcessRecord], int]] = None,
+    defer_multi_window_ides: bool = False,
 ) -> AppCleanupReport:
     """Gracefully close detected user applications while protecting OS and unsaved work."""
     if pre_discovered is not None:
@@ -945,6 +962,45 @@ def close_user_applications(
                 logger.info("DRY-RUN would close: %s (PID %d) ['%s']", target.name, target.pid, display_title)
                 if progress_cb:
                     progress_cb(f"  [PLAN]  {target.name} (PID {target.pid}) - {display_title}")
+            continue
+
+        # Multi-window Electron/VS Code IDEs lose earlier windows if closed window-by-window
+        # via WM_CLOSE. When shutting down Windows, defer them to ExitWindowsEx (WM_ENDSESSION)
+        # so the IDE performs an app-wide quit and restores every open window on next launch.
+        if (
+            defer_multi_window_ides
+            and target.name.lower() in MULTI_WINDOW_SESSION_IDES
+            and len(target.windows) > 1
+        ):
+            reason = (
+                f"multi-window IDE ({len(target.windows)} windows) deferred to planned "
+                "Windows shutdown to preserve all open windows"
+            )
+            report.skipped.append(
+                SkippedProcessRecord(
+                    name=target.name,
+                    pid=target.pid,
+                    reason=reason,
+                    unsaved_work=False,
+                    titles=titles,
+                    exe_path=target.exe_path,
+                    outcome="deferred_to_shutdown",
+                    windows_targeted=len(target.windows),
+                    windows_remaining=len(target.windows),
+                )
+            )
+            logger.info(
+                "DEFERRED (multi-window IDE): %s (PID %d) | windows=%d - %s",
+                target.name,
+                target.pid,
+                len(target.windows),
+                reason,
+            )
+            if progress_cb:
+                progress_cb(
+                    f"  [KEEP]  {target.name} (PID {target.pid}) - "
+                    f"{len(target.windows)} windows preserved for planned Windows shutdown"
+                )
             continue
 
         # Record pre-close window state and process identity BEFORE posting WM_CLOSE

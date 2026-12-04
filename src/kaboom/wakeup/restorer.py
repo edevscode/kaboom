@@ -20,11 +20,13 @@ from kaboom.shared.browser import (
     ALL_SUPPORTED_BROWSERS,
     CHROMIUM_BACKGROUND_FLAGS,
     BackgroundBrowserProcess,
+    build_browser_hybrid_launch_commands,
     build_browser_launch_command,
     check_firefox_auto_restore_enabled,
     extract_safe_diagnostic_flags,
     extract_user_data_dir,
     get_browser_family,
+    redact_browser_command_for_log,
 )
 from kaboom.shared.snapshot import (
     UNRESTORABLE_EXES,
@@ -787,44 +789,91 @@ def restore_workspace(
                     progress_cb(f"  [SKIP]    {entry.name} - {reason}")
                 continue
 
-            # 4. Build safe launch command (native browser session restore vs desktop app)
+            # 4. Build safe launch command(s): native browser restore, Stage D hybrid fallback, or desktop app
             note: Optional[str] = None
+            used_hybrid_restore = False
+            launch_cmds: list[list[str]] = []
+
             if entry.is_browser:
                 family = (entry.browser.family if entry.browser else None) or get_browser_family(entry.name) or ""
                 profile_args = list(entry.browser.profile_args) if entry.browser else list(entry.safe_args)
-                cmd = build_browser_launch_command(entry.exe_path, family, profile_args)
+                captured_windows = list(entry.browser.captured_windows) if entry.browser else []
+                total_captured_tabs = sum(len(w.tabs) for w in captured_windows)
 
                 if family == "firefox":
                     auto_restore = ff_check(profile_args)
-                    if auto_restore is True:
-                        note = "Firefox native 'Open previous windows and tabs' is enabled."
-                    elif auto_restore is False:
-                        note = (
-                            "Firefox 'Open previous windows and tabs' is not enabled; "
-                            "use History -> Restore Previous Session if tabs do not reopen."
+                    if auto_restore is False and total_captured_tabs > 0:
+                        hybrid_cmds = build_browser_hybrid_launch_commands(
+                            entry.exe_path, family, profile_args, captured_windows
                         )
-                    else:
-                        note = "Firefox relies on its native startup session-restore preference."
+                        if hybrid_cmds:
+                            launch_cmds = hybrid_cmds
+                            used_hybrid_restore = True
+                            note = (
+                                f"Firefox auto-restore is disabled; restoring {len(captured_windows)} window(s), "
+                                f"{total_captured_tabs} tab(s) via Stage D hybrid recovery."
+                            )
+                    if not launch_cmds:
+                        launch_cmds = [build_browser_launch_command(entry.exe_path, family, profile_args)]
+                        if auto_restore is True:
+                            note = "Firefox native 'Open previous windows and tabs' is enabled."
+                        elif auto_restore is False:
+                            note = (
+                                "Firefox 'Open previous windows and tabs' is not enabled; "
+                                "use History -> Restore Previous Session if tabs do not reopen."
+                            )
+                        else:
+                            note = "Firefox relies on its native startup session-restore preference."
                 else:
-                    if name_l in state.background_only_browsers:
-                        bg_count = len(state.background_browser_details.get(name_l, []))
-                        count_str = f" ({bg_count} background PID(s))" if bg_count else ""
-                        note = (
-                            f"Background browser helper was running{count_str} (e.g., Startup Boost); "
-                            "if tabs do not restore, enable 'Continue where you left off' in browser settings."
+                    has_bg_helper = name_l in state.background_only_browsers
+                    # Use Stage D hybrid recovery when:
+                    # (a) a background browser helper (e.g., --no-startup-window / Startup Boost)
+                    #     would cause Chromium to ignore --restore-last-session, OR
+                    # (b) multiple browser windows were captured (protecting against sequential WM_CLOSE).
+                    if total_captured_tabs > 0 and (has_bg_helper or len(captured_windows) > 1):
+                        hybrid_cmds = build_browser_hybrid_launch_commands(
+                            entry.exe_path, family, profile_args, captured_windows
                         )
-                    else:
-                        note = "Native --restore-last-session flag applied."
+                        if hybrid_cmds:
+                            launch_cmds = hybrid_cmds
+                            used_hybrid_restore = True
+                            if has_bg_helper:
+                                bg_count = len(state.background_browser_details.get(name_l, []))
+                                count_str = f" ({bg_count} background PID(s))" if bg_count else ""
+                                note = (
+                                    f"Background browser helper was running{count_str}; restoring "
+                                    f"{len(captured_windows)} window(s), {total_captured_tabs} tab(s) "
+                                    "via Stage D hybrid recovery."
+                                )
+                            else:
+                                note = (
+                                    f"Restoring {len(captured_windows)} captured browser window(s), "
+                                    f"{total_captured_tabs} tab(s) via Stage D hybrid recovery."
+                                )
+
+                    if not launch_cmds:
+                        launch_cmds = [build_browser_launch_command(entry.exe_path, family, profile_args)]
+                        if has_bg_helper:
+                            bg_count = len(state.background_browser_details.get(name_l, []))
+                            count_str = f" ({bg_count} background PID(s))" if bg_count else ""
+                            note = (
+                                f"Background browser helper was running{count_str} (e.g., Startup Boost); "
+                                "if tabs do not restore, enable 'Continue where you left off' in browser settings."
+                            )
+                        else:
+                            note = "Native --restore-last-session flag applied."
             else:
                 safe_args = _filter_runtime_args(entry, logger)
-                cmd = [entry.exe_path, *safe_args]
+                launch_cmds = [[entry.exe_path, *safe_args]]
 
+            cmd = launch_cmds[0]
+            log_cmd = redact_browser_command_for_log(cmd) if entry.is_browser else cmd
             cwd = _resolve_runtime_cwd(entry)
 
             # 5. Execute (or simulate in dry-run) with full per-app error isolation
             if dry_run:
                 launched_keys.add(dedup_key)
-                detail = "dry-run planned launch"
+                detail = "dry-run planned launch (hybrid)" if used_hybrid_restore else "dry-run planned launch"
                 report.items.append(
                     RestoreItemResult(
                         name=entry.name,
@@ -837,22 +886,36 @@ def restore_workspace(
                         note=note,
                     )
                 )
-                logger.info("DRY-RUN would launch %s: %s (cwd=%s)", entry.name, cmd, cwd)
+                logger.info(
+                    "DRY-RUN would launch %s (%d command(s)): %s (cwd=%s)",
+                    entry.name,
+                    len(launch_cmds),
+                    log_cmd,
+                    cwd,
+                )
                 if progress_cb:
-                    progress_cb(f"  [PLAN]    {entry.name} -> {' '.join(cmd)}")
+                    progress_cb(f"  [PLAN]    {entry.name} -> {' '.join(log_cmd)}")
                     if note:
                         progress_cb(f"            Note: {note}")
                 continue
 
             launches_attempted += 1
             try:
-                launcher(cmd, cwd)
+                for cmd_idx, sub_cmd in enumerate(launch_cmds):
+                    launcher(sub_cmd, cwd)
+                    if cmd_idx + 1 < len(launch_cmds) and launch_delay > 0:
+                        time.sleep(min(0.25, launch_delay))
                 launched_keys.add(dedup_key)
-                detail = (
-                    f"launched via native browser restore ({entry.browser.mechanism})"
-                    if entry.is_browser and entry.browser
-                    else "launched"
-                )
+                if used_hybrid_restore and entry.browser:
+                    total_tabs = sum(len(w.tabs) for w in entry.browser.captured_windows)
+                    detail = (
+                        f"launched via Stage D hybrid restore "
+                        f"({len(entry.browser.captured_windows)} window(s), {total_tabs} tab(s))"
+                    )
+                elif entry.is_browser and entry.browser:
+                    detail = f"launched via native browser restore ({entry.browser.mechanism})"
+                else:
+                    detail = "launched"
                 report.items.append(
                     RestoreItemResult(
                         name=entry.name,
@@ -866,10 +929,12 @@ def restore_workspace(
                     )
                 )
                 logger.info(
-                    "RESTORED: %s (snapshot_id=%s) | cmd=%s | cwd=%s",
+                    "RESTORED: %s (snapshot_id=%s, mode=%s, cmds=%d) | cmd=%s | cwd=%s",
                     entry.name,
                     snapshot.snapshot_id or "<legacy>",
-                    cmd,
+                    "hybrid" if used_hybrid_restore else "native",
+                    len(launch_cmds),
+                    log_cmd,
                     cwd,
                 )
                 if note:

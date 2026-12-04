@@ -8,6 +8,7 @@ import getpass
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Optional
 
 from kaboom import __rest_well_name__, __version__, winapi
@@ -18,6 +19,7 @@ from kaboom.shared.paths import get_default_snapshot_path
 from kaboom.shared.snapshot import (
     WorkspaceSnapshot,
     build_snapshot_from_targets,
+    enrich_snapshot_with_browser_sessions,
     save_snapshot_atomic,
     update_snapshot_with_closure_report,
 )
@@ -159,6 +161,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         # --- Phase 2: Application Management ---
         print(f"{c.bold}[2/4] Closing user applications...{c.reset}")
+        close_started_ts = time.time()
         app_report = close_user_applications(
             logger=logger,
             dry_run=args.dry_run,
@@ -166,6 +169,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             browser_grace_timeout=max(1.0, args.grace_timeout + 1.0),
             progress_cb=print,
             pre_discovered=discovered,
+            defer_multi_window_ides=(not args.no_shutdown),
         )
         print(
             f"  {c.green}Done:{c.reset} {len(app_report.closed)} closed, "
@@ -173,11 +177,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"{app_report.protected_background_count} system/background untouched.\n"
         )
 
-        # Record closed vs skipped application outcomes in the workspace snapshot
-        # without replacing the previous run's `.prev.json` backup.
+        # Record closed vs skipped application outcomes (plus Stage C read-only browser
+        # sessions flushed during Phase 2) without replacing `.prev.json`.
         if snapshot is not None and not args.dry_run:
             try:
                 update_snapshot_with_closure_report(snapshot, app_report, logger=logger)
+                enrich_snapshot_with_browser_sessions(
+                    snapshot,
+                    targets=targets,
+                    shutdown_started_ts=close_started_ts,
+                    logger=logger,
+                )
                 save_snapshot_atomic(
                     snapshot,
                     snapshot_path=snapshot_path,

@@ -341,6 +341,131 @@ def build_browser_launch_command(
     return [exe_path]
 
 
+def _chunk_urls_for_cmdline(base_len: int, urls: list[str], max_cmd_chars: int = 12000) -> list[list[str]]:
+    """Split URL lists into chunks well below Windows' 32,767-char CreateProcessW limit."""
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    cur_len = base_len
+    for url in urls:
+        add_len = len(url) + 3  # space + quotes margin
+        if current and cur_len + add_len > max_cmd_chars:
+            chunks.append(current)
+            current = [url]
+            cur_len = base_len + add_len
+        else:
+            current.append(url)
+            cur_len += add_len
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def build_browser_hybrid_launch_commands(
+    exe_path: str,
+    family: str,
+    profile_args: list[str],
+    captured_windows: list[object],
+    max_cmd_chars: int = 12000,
+) -> list[list[str]]:
+    """Stage D: build safe per-window launch commands from Stage C sanitized sessions.
+
+    Re-sanitizes every URL defensively before building commands and chunks long tab
+    lists so Windows CreateProcessW limits are never exceeded.
+    """
+    from kaboom.shared.session_extractor import sanitize_session_url
+
+    safe_flags: list[str] = []
+    has_explicit_profile_dir = False
+
+    if family in CHROMIUM_BROWSER_FAMILIES.values():
+        for arg in profile_args:
+            arg_l = arg.lower()
+            if arg_l.startswith("--profile-directory="):
+                val = arg.split("=", 1)[1]
+                if _is_safe_profile_value(val):
+                    safe_flags.append(arg)
+                    has_explicit_profile_dir = True
+            elif arg_l.startswith("--user-data-dir="):
+                val = arg.split("=", 1)[1]
+                if _is_safe_profile_value(val):
+                    safe_flags.append(arg)
+
+        commands: list[list[str]] = []
+        for win in captured_windows:
+            raw_tabs = getattr(win, "tabs", []) or []
+            clean_urls = [u for u in (sanitize_session_url(t) for t in raw_tabs) if u]
+            if not clean_urls:
+                continue
+
+            win_flags = list(safe_flags)
+            win_pdir = getattr(win, "profile_dir", "") or ""
+            if (
+                win_pdir
+                and not has_explicit_profile_dir
+                and family not in ("opera", "opera_gx")
+                and _is_safe_profile_value(win_pdir)
+                and "/" not in win_pdir
+                and "\\" not in win_pdir
+                and ".." not in win_pdir
+            ):
+                win_flags.append(f"--profile-directory={win_pdir}")
+
+            base_len = len(exe_path) + sum(len(a) + 3 for a in win_flags) + 20
+            chunks = _chunk_urls_for_cmdline(base_len, clean_urls, max_cmd_chars=max_cmd_chars)
+            for idx, chunk in enumerate(chunks):
+                if idx == 0:
+                    commands.append([exe_path, *win_flags, "--new-window", *chunk])
+                else:
+                    commands.append([exe_path, *win_flags, *chunk])
+        return commands
+
+    if family == "firefox":
+        i = 0
+        while i < len(profile_args):
+            arg = profile_args[i]
+            if arg in ("-P", "--profile", "-profile") and i + 1 < len(profile_args):
+                val = profile_args[i + 1]
+                if _is_safe_profile_value(val) and not val.startswith("-"):
+                    safe_flags.extend([arg, val])
+                i += 2
+                continue
+            i += 1
+
+        commands = []
+        for win_idx, win in enumerate(captured_windows):
+            raw_tabs = getattr(win, "tabs", []) or []
+            clean_urls = [u for u in (sanitize_session_url(t) for t in raw_tabs) if u]
+            if not clean_urls:
+                continue
+            base_len = len(exe_path) + sum(len(a) + 3 for a in safe_flags) + 20
+            if win_idx == 0:
+                for chunk in _chunk_urls_for_cmdline(base_len, clean_urls, max_cmd_chars=max_cmd_chars):
+                    commands.append([exe_path, *safe_flags, *chunk])
+            else:
+                # Open additional Firefox window explicitly, then remaining tabs
+                commands.append([exe_path, *safe_flags, "-new-window", clean_urls[0]])
+                if len(clean_urls) > 1:
+                    for chunk in _chunk_urls_for_cmdline(base_len, clean_urls[1:], max_cmd_chars=max_cmd_chars):
+                        commands.append([exe_path, *safe_flags, *chunk])
+        return commands
+
+    return []
+
+
+def redact_browser_command_for_log(cmd: list[str]) -> list[str]:
+    """Return a copy of a browser launch command with all http(s) URLs redacted to a count."""
+    non_urls: list[str] = []
+    url_count = 0
+    for idx, arg in enumerate(cmd):
+        if idx > 0 and (arg.lower().startswith("http://") or arg.lower().startswith("https://")):
+            url_count += 1
+        else:
+            non_urls.append(arg)
+    if url_count > 0:
+        non_urls.append(f"<{url_count} sanitized tab URL(s)>")
+    return non_urls
+
+
 def _resolve_firefox_profile_dir(profile_args: list[str]) -> Optional[Path]:
     """Read-only lookup of the Firefox profile folder for checking startup preference."""
     # Explicit --profile <path>
