@@ -1,11 +1,12 @@
-# KABOOM Suite – Rest Well & Wake Up
+# KABOOM Suite – Rest Well, Wake Up & Remote
 
-A lightweight, safety-first pair of standalone Windows utilities for ending and resuming your workday with a single Desktop shortcut double-click:
+A lightweight, safety-first trio of standalone Windows utilities for ending, resuming, and remotely controlling your workday:
 
 - **KABOOM – Rest Well (`KABOOM-RestWell.exe`):** Captures a sanitized workspace snapshot, gracefully closes running user applications with unsaved-work safeguards, cleans safe temporary files, and initiates a 5-second ESC-cancellable Windows shutdown.
-- **KABOOM – Wake Up (`KABOOM-WakeUp.exe`):** Reads the latest valid workspace snapshot after Windows starts, checks for already-running apps to avoid duplicates, restores eligible desktop applications and native browser sessions (Chrome, Edge, Firefox), and logs results cleanly.
+- **KABOOM – Wake Up (`KABOOM-WakeUp.exe`):** Reads the latest valid workspace snapshot after Windows starts, checks for already-running apps to avoid duplicates, restores eligible desktop applications and native/hybrid browser sessions (Chrome, Edge, Firefox), and logs results cleanly.
+- **KABOOM – Remote (`KABOOM-Remote.exe`):** Optional, zero-extra-dependency **Telegram Bot** phone remote control with tap-to-run inline buttons (**🔴 Rest Well**, **🟢 Wake Up**, **📊 Status**, **🧪 Dry Run**), strict single-owner private-chat pairing, 2-step shutdown confirmation with live cancel, and optional per-user Windows login auto-start that notifies you when your PC comes online.
 
-Neither utility requires Python to be installed, neither runs background services, and neither modifies Windows startup entries.
+None of the utilities require Python to be installed at runtime. Rest Well and Wake Up never run background services or touch Windows startup; Remote runs only when launched (or when you opt into per-user login auto-start during `--setup`).
 
 ---
 
@@ -48,6 +49,26 @@ Neither utility requires Python to be installed, neither runs background service
 
 ---
 
+## 3. KABOOM – Remote (Telegram Bot Phone Control)
+
+Control **Rest Well** and **Wake Up** directly from your phone over Wi-Fi or mobile data with zero port forwarding, zero inbound firewall ports, and zero extra Python dependencies (pure-stdlib HTTPS long-polling to Telegram).
+
+### Security & Safety Design
+1. **Strict Single-Owner Lock:** Paired once via a cryptographically random 6-digit one-time `/pair <code>` sent in a **private DM**. Every incoming Telegram update is strictly verified against `chat.type == "private"`, `authorized_user_id`, and `authorized_chat_id` — all other users, groups, and channels are silently ignored.
+2. **Local-Only Secrets & Privacy:** Bot token and owner IDs are stored strictly locally in `%LOCALAPPDATA%\KABOOM\remote_config.json` (git-ignored, never committed). Bot tokens are scrubbed from all errors and logs (`remote.log`). Browser URLs and sensitive paths are **never** transmitted to Telegram — only app names, counts, and status summaries.
+3. **Offline & Accidental-Tap Protection:**
+   - Flushes stale offline updates (`offset=-1, timeout=0`) on every boot so an old tap while the PC was off can never fire later.
+   - **🔴 Rest Well** always requires a 2-step **✅ Confirm Rest Well** tap with a single-use 30-second expiring nonce, followed by a live **🛑 Cancel Shutdown** button (plus laptop `ESC` cancellation) during the countdown.
+   - Acquires a single-instance Windows Named Mutex (`Local\KABOOM_Remote_Singleton`) so multiple instances never collide on Telegram `getUpdates`.
+4. **Optional Auto-Start & Online Ping:** During `--setup` (or via `--install-autostart`), you can optionally register `KABOOM-Remote.exe --background` under per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin needed). When you turn on and sign into Windows, it silently connects in the background and pings Telegram with **`🟢 <PC-Name> is online!`** plus instant tap buttons.
+
+### First-Time Setup (~1 Minute)
+1. In Telegram, message **`@BotFather`** → send `/newbot` → pick a name and username ending in `bot` → copy the HTTP API token.
+2. Run `.\dist\KABOOM-Remote.exe --setup` on your PC, paste the token, and send the displayed 6-digit `/pair <code>` to your new bot in a private chat.
+3. Choose whether to enable Windows login auto-start (`Y/n`). Your phone immediately receives the control buttons.
+
+---
+
 ## Known Limitations (Honest Assessment)
 
 No external utility can guarantee 100% lossless restoration for every Windows app without invasive hooks or profile edits. By design, KABOOM prioritizes safety and profile integrity:
@@ -59,6 +80,7 @@ No external utility can guarantee 100% lossless restoration for every Windows ap
 - **Packaged Windows Store / UWP Apps:** Store apps residing directly under `C:\Program Files\WindowsApps\` often block direct `CreateProcess` launches via ACLs. Known safe accessories with App Execution Aliases (`notepad.exe`, `mspaint.exe`, `calc.exe`, `wt.exe`) are mapped automatically; other Store/UWP binaries are honestly marked non-restorable rather than failing with access errors.
 - **Transient Interpreters & Elevated Apps:** Script runners/interpreters (`cmd.exe`, `powershell.exe`, `python.exe`, `node.exe`, `java.exe`) and installers are excluded from auto-restore for security. Elevated (Administrator) apps launched by standard non-elevated Wake Up may trigger a UAC prompt or fail to launch (logged cleanly while other apps continue restoring).
 - **Window Positions & Internal App State:** KABOOM relaunches applications with safe file/workspace arguments where applicable; multi-monitor window coordinates and unsaved in-memory app state remain managed by each application itself.
+- **Remote Control When PC Is Powered Off:** When Windows is completely shut down, no software agent on the PC is running, so Telegram buttons cannot physically power the machine back on (powering on a shutdown PC requires hardware Wake-on-LAN / BIOS configuration). Once you press the power button and sign into Windows, `KABOOM-Remote` (with auto-start enabled) notifies your phone so you can tap **🟢 Wake Up** immediately.
 
 ---
 
@@ -89,6 +111,15 @@ No external utility can guarantee 100% lossless restoration for every Windows ap
 .\dist\KABOOM-WakeUp.exe --snapshot PATH      # Restore from a specific snapshot file
 .\dist\KABOOM-WakeUp.exe --delay 0.5          # Stagger delay between app launches (default: 0.35s)
 .\dist\KABOOM-WakeUp.exe --help
+
+# --- KABOOM Remote (Telegram Bot) ---
+.\dist\KABOOM-Remote.exe --setup              # Interactive @BotFather + 6-digit /pair wizard
+.\dist\KABOOM-Remote.exe                      # Run Remote listener in foreground
+.\dist\KABOOM-Remote.exe --background         # Run silently in background (used by auto-start)
+.\dist\KABOOM-Remote.exe --install-autostart  # Enable per-user Windows login auto-start
+.\dist\KABOOM-Remote.exe --uninstall-autostart # Disable Windows login auto-start
+.\dist\KABOOM-Remote.exe --status-autostart   # Check auto-start status
+.\dist\KABOOM-Remote.exe --help
 ```
 
 ---
@@ -112,10 +143,17 @@ KABOOM/
 │   │   ├── browser.py            # Chrome/Edge/Firefox native & hybrid restore planning
 │   │   ├── session_extractor.py  # Read-only Chromium SNSS & Firefox mozLz4 session extraction
 │   │   └── snapshot.py           # Snapshot schema, arg sanitization, validation, atomic I/O
-│   └── wakeup/
-│       ├── __main__.py           # `python -m kaboom.wakeup`
-│       ├── restorer.py           # Duplicate detection, native browser restore, resilient launcher
-│       └── main.py               # KABOOM Wake Up CLI & orchestrator
+│   ├── wakeup/
+│   │   ├── __main__.py           # `python -m kaboom.wakeup`
+│   │   ├── restorer.py           # Duplicate detection, native browser restore, resilient launcher
+│   │   └── main.py               # KABOOM Wake Up CLI & orchestrator
+│   └── remote/
+│       ├── __main__.py           # `python -m kaboom.remote`
+│       ├── config.py             # Local-only remote_config.json validation, atomic I/O & redaction
+│       ├── telegram.py           # Zero-dependency HTTPS Telegram Bot API client
+│       ├── controller.py         # Single-owner auth, inline buttons, 2-step confirm & live cancel
+│       ├── autostart.py          # Per-user HKCU\...\Run auto-start helpers
+│       └── main.py               # KABOOM Remote CLI, /pair setup wizard & daemon entry point
 ├── assets/
 │   ├── generate_icons.py         # Generates matching multi-res icons (16..256px)
 │   ├── rest_well.ico             # Dark tile + glowing crimson-red power icon
@@ -124,17 +162,21 @@ KABOOM/
 ├── specs/
 │   ├── rest_well.spec            # PyInstaller spec -> dist/KABOOM-RestWell.exe
 │   ├── wake_up.spec              # PyInstaller spec -> dist/KABOOM-WakeUp.exe
+│   ├── remote.spec               # PyInstaller spec -> dist/KABOOM-Remote.exe
 │   ├── version_rest_well.txt     # Windows EXE version info (Rest Well)
-│   └── version_wake_up.txt       # Windows EXE version info (Wake Up)
+│   ├── version_wake_up.txt       # Windows EXE version info (Wake Up)
+│   └── version_remote.txt        # Windows EXE version info (Remote)
 ├── tests/
 │   ├── test_kaboom.py            # Rest Well safety, Win32, temp cleanup, countdown tests
 │   ├── test_wakeup.py            # Snapshot, sanitization, browser, duplicate, resilience tests
 │   ├── test_stage_ab.py          # Browser exit, Virtual Desktop, backup, correlation & lock tests
-│   └── test_stage_cd.py          # Multi-window IDE, Chromium SNSS, Firefox mozLz4 & hybrid tests
+│   ├── test_stage_cd.py          # Multi-window IDE, Chromium SNSS, Firefox mozLz4 & hybrid tests
+│   └── test_remote.py            # Telegram auth, token redaction, nonce confirm, live cancel & autostart tests
 ├── dist/                         # Generated locally by build.ps1 (git-ignored)
 │   ├── KABOOM-RestWell.exe       # Standalone Rest Well executable
-│   └── KABOOM-WakeUp.exe         # Standalone Wake Up executable
-├── build.ps1                     # Builds both standalone executables
+│   ├── KABOOM-WakeUp.exe         # Standalone Wake Up executable
+│   └── KABOOM-Remote.exe         # Standalone Remote Telegram Bot executable
+├── build.ps1                     # Builds standalone executables (All / RestWell / WakeUp / Remote)
 ├── create_shortcuts.ps1          # Creates both Desktop shortcuts
 └── requirements.txt              # Minimal dependencies (psutil, pyinstaller)
 ```
@@ -160,16 +202,16 @@ pip install pillow
 python assets\generate_icons.py
 ```
 
-### 3. Build Both Standalone Executables (and Desktop Shortcuts)
+### 3. Build Standalone Executables (and Desktop Shortcuts)
 ```powershell
-# Build both KABOOM-RestWell.exe and KABOOM-WakeUp.exe
+# Build KABOOM-RestWell.exe, KABOOM-WakeUp.exe, and KABOOM-Remote.exe
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
-# Build both executables AND create/refresh both Desktop shortcuts
+# Build all executables AND create/refresh Desktop shortcuts
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -CreateShortcuts
 
-# Build only one target if desired
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Target WakeUp
+# Build only one target if desired (RestWell, WakeUp, or Remote)
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Target Remote
 ```
 
 ### 4. Create or Refresh Desktop Shortcuts Separately

@@ -128,6 +128,9 @@ user32.EnumChildWindows.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+
 user32.IsWindowEnabled.argtypes = [wintypes.HWND]
 user32.IsWindowEnabled.restype = wintypes.BOOL
 
@@ -587,6 +590,14 @@ def release_named_mutex(handle: Optional[int]) -> None:
         kernel32.ReleaseMutex(wintypes.HANDLE(handle))
     finally:
         kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def hide_console_window() -> bool:
+    """Hide the process's own console window (used for silent --background mode)."""
+    hwnd = get_console_hwnd()
+    if not hwnd:
+        return False
+    return bool(user32.ShowWindow(hwnd, 0))  # SW_HIDE = 0
 
 
 def get_tick_count64() -> int:

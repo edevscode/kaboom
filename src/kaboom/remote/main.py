@@ -1,0 +1,499 @@
+"""KABOOM - Remote CLI, interactive Telegram pairing wizard, and background daemon."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import getpass
+import os
+from pathlib import Path
+import secrets
+import sys
+import time
+from typing import Callable, Optional
+
+import psutil
+
+# Allow direct script execution (e.g., `pythonw.exe src/kaboom/remote/main.py --background`)
+if not getattr(sys, "frozen", False):
+    _src_root = str(Path(__file__).resolve().parents[2])
+    if _src_root not in sys.path:
+        sys.path.insert(0, _src_root)
+
+from kaboom import __remote_name__, __version__, winapi
+from kaboom.logger import close_logger, setup_logger
+from kaboom.remote.autostart import (
+    get_autostart_command,
+    install_autostart,
+    uninstall_autostart,
+)
+from kaboom.remote.config import (
+    RemoteConfig,
+    RemoteConfigError,
+    is_valid_bot_token_format,
+    load_remote_config,
+    redact_token,
+    save_remote_config_atomic,
+)
+from kaboom.remote.controller import (
+    KaboomRemoteController,
+    REMOTE_MUTEX_NAME,
+    build_main_keyboard,
+)
+from kaboom.remote.telegram import TelegramAPIError, TelegramClient
+from kaboom.shared.console import init_console, pause_before_exit
+from kaboom.shared.paths import get_default_remote_config_path, get_default_snapshot_path
+
+
+_INTERACTIVE_SHELL_NAMES = frozenset(
+    {
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "windowsterminal.exe",
+        "bash.exe",
+        "mintty.exe",
+    }
+)
+
+
+def _should_hide_console() -> bool:
+    """Return True only when this process owns a dedicated console (never hide a user's terminal)."""
+    if winapi.is_conpty_hosted():
+        return False
+    hwnd = winapi.get_console_hwnd()
+    if not hwnd:
+        return False
+    pids = winapi.get_console_process_pids()
+    my_pid = os.getpid()
+    for pid in pids:
+        if pid == my_pid:
+            continue
+        try:
+            name = psutil.Process(pid).name().lower()
+            if name in _INTERACTIVE_SHELL_NAMES:
+                return False
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return True
+
+
+def _extract_pairing_code_from_text(text: str) -> Optional[str]:
+    """Parse `/pair <code>`, `/pair@bot <code>`, or bare 6-digit `<code>`."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    parts = stripped.split()
+    if len(parts) == 1:
+        return parts[0]
+    first = parts[0].lower().split("@")[0]
+    if first == "/pair" and len(parts) >= 2:
+        return parts[1]
+    return None
+
+
+def wait_for_pairing_code(
+    client: TelegramClient,
+    pairing_code: str,
+    timeout_seconds: float = 180.0,
+    poll_timeout: int = 15,
+    clock: Callable[[], float] = time.monotonic,
+) -> Optional[tuple[int, int, str]]:
+    """Wait for a private Telegram message containing the exact one-time pairing code.
+
+    Strictly ignores group/supergroup/channel messages so only a direct private chat
+    can claim ownership of KABOOM Remote.
+    """
+    offset: Optional[int] = None
+    # Flush any pre-existing messages so an old message can never pair
+    existing = client.get_updates(offset=-1, timeout=0, limit=100)
+    if existing:
+        max_id = max(int(u.get("update_id", 0)) for u in existing if isinstance(u, dict))
+        offset = max_id + 1
+
+    deadline = clock() + max(1.0, float(timeout_seconds))
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return None
+        wait_sec = max(1, min(int(poll_timeout), int(remaining)))
+        updates = client.get_updates(offset=offset, timeout=wait_sec, limit=20)
+        for upd in updates:
+            if not isinstance(upd, dict):
+                continue
+            uid_num = upd.get("update_id")
+            if isinstance(uid_num, int):
+                offset = uid_num + 1
+
+            msg = upd.get("message")
+            if not isinstance(msg, dict):
+                continue
+            chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+            sender = msg.get("from") if isinstance(msg.get("from"), dict) else {}
+            if str(chat.get("type", "")) != "private":
+                continue
+
+            user_id = sender.get("id")
+            chat_id = chat.get("id")
+            raw_text = msg.get("text")
+            if not (
+                isinstance(user_id, int)
+                and not isinstance(user_id, bool)
+                and user_id > 0
+                and isinstance(chat_id, int)
+                and not isinstance(chat_id, bool)
+                and chat_id > 0
+                and isinstance(raw_text, str)
+            ):
+                continue
+
+            supplied = _extract_pairing_code_from_text(raw_text)
+            if supplied and secrets.compare_digest(supplied, pairing_code):
+                display = str(
+                    sender.get("username")
+                    or sender.get("first_name")
+                    or f"user_{user_id}"
+                )
+                return user_id, chat_id, display
+
+
+def run_setup_wizard(
+    config_path: Path,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+    client_factory: Callable[[str], TelegramClient] = TelegramClient,
+    pairing_timeout: float = 180.0,
+) -> Optional[RemoteConfig]:
+    """Interactive setup wizard to connect a Telegram bot and pair one authorized owner."""
+    print_fn("\n=== KABOOM - Remote Setup Wizard (Telegram Bot) ===\n")
+    print_fn("Step 1: Create your private Telegram bot (one-time):")
+    print_fn("  1. Open Telegram on your phone and search for @BotFather")
+    print_fn("  2. Send /newbot and follow the prompts (name + username ending in 'bot')")
+    print_fn("  3. Copy the HTTP API token BotFather sends you.\n")
+
+    token = ""
+    bot_username = ""
+    client: Optional[TelegramClient] = None
+
+    while True:
+        try:
+            raw = input_fn("Paste your Telegram Bot Token (or type 'q' to cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print_fn("\nSetup cancelled.")
+            return None
+
+        if raw.lower() in ("q", "quit", "exit"):
+            print_fn("Setup cancelled.")
+            return None
+        if not is_valid_bot_token_format(raw):
+            print_fn("  Invalid token format. Expected something like 123456789:AAH... Please try again.")
+            continue
+
+        candidate = client_factory(raw)
+        print_fn("  Verifying bot token with Telegram...")
+        try:
+            me = candidate.get_me(timeout=12.0)
+        except TelegramAPIError as exc:
+            print_fn(f"  Could not verify token: {redact_token(str(exc), raw)}")
+            print_fn("  Check your internet connection and bot token, then try again.")
+            continue
+
+        bot_username = str(me.get("username") or "").strip().lstrip("@")
+        token = raw
+        client = candidate
+        label = f"@{bot_username}" if bot_username else "your bot"
+        print_fn(f"  Connected to {label}!\n")
+        break
+
+    assert client is not None
+    pairing_code = f"{secrets.randbelow(1_000_000):06d}"
+    bot_hint = f"https://t.me/{bot_username} (@{bot_username})" if bot_username else "your new bot in Telegram"
+
+    print_fn("Step 2: Pair your phone (single-owner lock):")
+    print_fn(f"  1. Open {bot_hint} in Telegram and tap Start.")
+    print_fn(f"  2. Send this one-time code in private chat:  /pair {pairing_code}")
+    print_fn(f"     (You can also just send {pairing_code} directly. Expires in {int(pairing_timeout)}s.)\n")
+    print_fn("  Waiting for pairing message from Telegram...")
+
+    try:
+        paired = wait_for_pairing_code(
+            client=client,
+            pairing_code=pairing_code,
+            timeout_seconds=pairing_timeout,
+        )
+    except TelegramAPIError as exc:
+        print_fn(f"  Telegram error while waiting for pairing: {redact_token(str(exc), token)}")
+        return None
+    except KeyboardInterrupt:
+        print_fn("\nSetup cancelled.")
+        return None
+
+    if paired is None:
+        print_fn("  Pairing timed out. Run with --setup again whenever you are ready.")
+        return None
+
+    user_id, chat_id, display_name = paired
+    config = RemoteConfig(
+        bot_token=token,
+        authorized_user_id=user_id,
+        authorized_chat_id=chat_id,
+        bot_username=bot_username,
+        notify_on_startup=True,
+    )
+    saved_path = save_remote_config_atomic(config, config_path=config_path)
+
+    print_fn(f"\n  Paired successfully with '{display_name}' (user_id={user_id})!")
+    print_fn(f"  Config saved locally to: {saved_path}")
+    print_fn("  Only this Telegram account can control your PC.\n")
+
+    try:
+        client.set_my_commands(
+            [
+                {"command": "menu", "description": "Show KABOOM control buttons"},
+                {"command": "status", "description": "Check laptop & snapshot status"},
+                {"command": "cancel", "description": "Cancel active shutdown countdown"},
+            ]
+        )
+        client.send_message(
+            chat_id=chat_id,
+            text=(
+                "✅ Paired with KABOOM - Remote!\n"
+                "Your phone can now safely control Rest Well and Wake Up on this PC."
+            ),
+            reply_markup=build_main_keyboard(),
+        )
+    except TelegramAPIError:
+        pass
+
+    return config
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="KABOOM-Remote",
+        description="KABOOM - Remote: Control Rest Well and Wake Up from your phone via Telegram.",
+    )
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="Run the interactive Telegram bot setup and phone pairing wizard.",
+    )
+    parser.add_argument(
+        "--background",
+        action="store_true",
+        help="Run silently in the background (hides console window when started standalone).",
+    )
+    parser.add_argument(
+        "--no-notify",
+        action="store_true",
+        help="Do not send the 'is online!' Telegram message on startup for this run.",
+    )
+    parser.add_argument(
+        "--install-autostart",
+        action="store_true",
+        help="Register KABOOM Remote to start automatically on Windows login and exit.",
+    )
+    parser.add_argument(
+        "--uninstall-autostart",
+        action="store_true",
+        help="Remove KABOOM Remote from Windows login auto-start and exit.",
+    )
+    parser.add_argument(
+        "--status-autostart",
+        action="store_true",
+        help="Show whether Windows login auto-start is currently enabled and exit.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Custom remote_config.json path (default: %%LOCALAPPDATA%%\\KABOOM\\remote_config.json).",
+    )
+    parser.add_argument(
+        "--snapshot",
+        type=Path,
+        default=None,
+        help="Custom snapshot file path (default: %%LOCALAPPDATA%%\\KABOOM\\snapshots\\workspace_snapshot.json).",
+    )
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help="Optional custom directory for remote.log (default: %%LOCALAPPDATA%%\\KABOOM\\logs).",
+    )
+    parser.add_argument(
+        "--no-pause",
+        action="store_true",
+        help="Exit immediately on errors or management commands without waiting for a keypress.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"{__remote_name__} v{__version__}",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    config_path = Path(args.config) if args.config else get_default_remote_config_path()
+    snapshot_path = Path(args.snapshot) if args.snapshot else get_default_snapshot_path()
+
+    # Management flags exit quickly without starting the poller
+    if args.install_autostart:
+        cmd = install_autostart(config_path=args.config)
+        print(f"Auto-start enabled on Windows login:\n  {cmd}")
+        pause_before_exit(args.no_pause)
+        return 0
+
+    if args.uninstall_autostart:
+        removed = uninstall_autostart()
+        if removed:
+            print("Auto-start removed from Windows login.")
+        else:
+            print("Auto-start was not enabled.")
+        pause_before_exit(args.no_pause)
+        return 0
+
+    if args.status_autostart:
+        cmd = get_autostart_command()
+        if cmd:
+            print(f"Auto-start is ENABLED:\n  {cmd}")
+        else:
+            print("Auto-start is DISABLED.")
+        pause_before_exit(args.no_pause)
+        return 0
+
+    if args.background:
+        if _should_hide_console():
+            winapi.hide_console_window()
+    else:
+        c = init_console(__remote_name__)
+
+    logger, log_path = setup_logger(
+        log_dir=args.log_dir,
+        filename="remote.log",
+        logger_name="kaboom.remote",
+    )
+    session_id = winapi.get_session_id(os.getpid())
+    logger.info("=" * 64)
+    logger.info(
+        "%s v%s started | background=%s | setup=%s | user=%s | session=%s | pid=%d",
+        __remote_name__,
+        __version__,
+        args.background,
+        args.setup,
+        getpass.getuser(),
+        session_id,
+        os.getpid(),
+    )
+
+    mutex_handle: Optional[int] = None
+    try:
+        # Acquire single-instance mutex so two pollers never conflict on Telegram getUpdates (HTTP 409)
+        mutex_handle, mutex_status = winapi.acquire_named_mutex(REMOTE_MUTEX_NAME)
+        if mutex_status == "busy":
+            msg = "Another KABOOM - Remote instance is already running."
+            logger.info(msg)
+            if not args.background:
+                print(f"\n  {c.yellow}{msg}{c.reset}")
+                if args.setup:
+                    print("  Close the running KABOOM-Remote process first, then re-run --setup.")
+                pause_before_exit(args.no_pause)
+            return 0 if not args.setup else 1
+
+        # Load config or run interactive setup wizard
+        config: Optional[RemoteConfig] = None
+        if args.setup:
+            config = run_setup_wizard(config_path=config_path)
+            if config is None:
+                pause_before_exit(args.no_pause)
+                return 1
+            try:
+                ans = input("Enable auto-start on Windows login so your laptop pings Telegram when online? [Y/n]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = "n"
+            if ans in ("", "y", "yes"):
+                cmd = install_autostart(config_path=args.config)
+                print(f"  Auto-start enabled: {cmd}\n")
+            try:
+                start_now = input("Start KABOOM - Remote right now? [Y/n]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                start_now = "n"
+            if start_now not in ("", "y", "yes"):
+                print("Setup complete. Run KABOOM-Remote.exe anytime (or reboot if auto-start is enabled).")
+                pause_before_exit(args.no_pause)
+                return 0
+        else:
+            try:
+                config, _ = load_remote_config(config_path=config_path)
+            except FileNotFoundError:
+                if args.background:
+                    logger.warning("No remote_config.json found in --background mode; exiting. Run --setup first.")
+                    return 1
+                print(f"\n  {c.yellow}No Telegram configuration found yet. Launching first-time setup...{c.reset}")
+                config = run_setup_wizard(config_path=config_path)
+                if config is None:
+                    pause_before_exit(args.no_pause)
+                    return 1
+                try:
+                    ans = input("Enable auto-start on Windows login so your laptop pings Telegram when online? [Y/n]: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    ans = "n"
+                if ans in ("", "y", "yes"):
+                    cmd = install_autostart(config_path=args.config)
+                    print(f"  Auto-start enabled: {cmd}\n")
+            except RemoteConfigError as exc:
+                logger.error("Invalid remote_config.json: %s", exc)
+                if not args.background:
+                    print(f"\n  {c.red}Invalid remote config:{c.reset} {exc}")
+                    print("  Run KABOOM-Remote.exe --setup to reconfigure.")
+                    pause_before_exit(args.no_pause)
+                return 1
+
+        assert config is not None
+        if args.no_notify:
+            config.notify_on_startup = False
+
+        if not args.background:
+            bot_label = f"@{config.bot_username}" if config.bot_username else "Telegram Bot"
+            print(f"\n{c.bold}{c.cyan}========================================================{c.reset}")
+            print(f"{c.bold}{c.cyan}  {__remote_name__}  v{__version__}{c.reset}")
+            print(f"  Bot: {bot_label} | Authorized User ID: {config.authorized_user_id}")
+            print(f"  Log: {log_path}")
+            print(f"{c.bold}{c.cyan}========================================================{c.reset}")
+            print("  Listening for Telegram commands... (Press Ctrl+C to stop)\n")
+
+        client = TelegramClient(config.bot_token)
+        controller = KaboomRemoteController(
+            config=config,
+            client=client,
+            logger=logger,
+            snapshot_path=snapshot_path,
+            log_dir=args.log_dir,
+        )
+
+        try:
+            controller.run_forever()
+        except KeyboardInterrupt:
+            logger.info("KABOOM - Remote stopped by user (Ctrl+C).")
+            if not args.background:
+                print("\n  Stopped KABOOM - Remote cleanly.")
+        return 0
+
+    except Exception as exc:
+        logger.exception("Unhandled error in KABOOM - Remote: %s", exc)
+        if not args.background:
+            print(f"\n  Unexpected error: {exc}")
+            print(f"  See log: {log_path}")
+            pause_before_exit(args.no_pause)
+        return 1
+
+    finally:
+        winapi.release_named_mutex(mutex_handle)
+        logger.info("Remote session ended at %s.", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        close_logger(logger)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

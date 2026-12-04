@@ -23,6 +23,8 @@ dist/
 *.log.*
 snapshots/
 *snapshot*.json
+remote_config.json
+*remote_config*.json
 
 # Secrets and environment files
 .env

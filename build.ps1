@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    Build both standalone KABOOM executables:
+    Build standalone KABOOM executables:
     - dist\KABOOM-RestWell.exe
     - dist\KABOOM-WakeUp.exe
+    - dist\KABOOM-Remote.exe
 #>
 param(
-    [ValidateSet("All", "RestWell", "WakeUp")]
+    [ValidateSet("All", "RestWell", "WakeUp", "Remote")]
     [string]$Target = "All",
     [switch]$CreateShortcuts,
     [switch]$RemoveLegacyShortcut,
@@ -51,6 +52,13 @@ if ($Target -eq "All" -or $Target -eq "WakeUp") {
         Name = "KABOOM-WakeUp"
         Spec = Join-Path $PSScriptRoot "specs\wake_up.spec"
         Exe  = Join-Path $PSScriptRoot "dist\KABOOM-WakeUp.exe"
+    }
+}
+if ($Target -eq "All" -or $Target -eq "Remote") {
+    $BuildTargets += @{
+        Name = "KABOOM-Remote"
+        Spec = Join-Path $PSScriptRoot "specs\remote.spec"
+        Exe  = Join-Path $PSScriptRoot "dist\KABOOM-Remote.exe"
     }
 }
 

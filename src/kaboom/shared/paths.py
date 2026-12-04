@@ -27,3 +27,8 @@ def get_default_snapshot_dir() -> Path:
 def get_default_snapshot_path() -> Path:
     """Return the canonical latest workspace snapshot file path."""
     return get_default_snapshot_dir() / "workspace_snapshot.json"
+
+
+def get_default_remote_config_path() -> Path:
+    """Return the local-only configuration file path for KABOOM - Remote."""
+    return get_app_data_dir() / "remote_config.json"
