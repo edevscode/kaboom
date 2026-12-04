@@ -557,12 +557,30 @@ def is_app_already_running(entry: AppSnapshotEntry, state: RunningState) -> tupl
     return False, None
 
 
+def _build_clean_child_env() -> dict[str, str]:
+    """Build a child process environment stripped of PyInstaller bootloader internals.
+
+    Prevents restored applications (e.g., IDEs or other PyInstaller binaries) from
+    inheriting stale `_PYI_*` / `_MEI*` variables that break after Wake Up exits.
+    """
+    clean_env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        key_u = key.upper()
+        if key_u.startswith("_PYI_") or key_u == "_MEIPASS2":
+            continue
+        if key_u in ("TCL_LIBRARY", "TK_LIBRARY") and "_mei" in val.lower():
+            continue
+        clean_env[key] = val
+    return clean_env
+
+
 def _default_launch(cmd: list[str], cwd: Optional[str]) -> None:
     """Launch an application cleanly detached from KABOOM Wake Up's console."""
     creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(
         cmd,
         cwd=cwd,
+        env=_build_clean_child_env(),
         creationflags=creation_flags,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

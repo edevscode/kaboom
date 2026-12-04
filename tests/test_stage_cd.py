@@ -614,6 +614,24 @@ class TestStageDHybridRestoration(unittest.TestCase):
         self.assertEqual(len(loaded.applications[0].browser.captured_windows), 1)
         self.assertEqual(loaded.applications[0].browser.captured_windows[0].tabs, ["https://safe.example.com/doc?id=7"])
 
+    def test_default_launch_strips_pyinstaller_env_vars(self) -> None:
+        """Restored apps must never inherit Wake Up's PyInstaller _PYI_* / _MEIPASS2 variables."""
+        dirty_env = {
+            "PATH": r"C:\Windows\System32",
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI999992",
+            "_PYI_ARCHIVE_FILE": r"C:\KABOOM\dist\KABOOM-WakeUp.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_MEIPASS2": r"C:\Temp\_MEI999992",
+            "TCL_LIBRARY": r"C:\Temp\_MEI999992\tcl",
+            "USERPROFILE": r"C:\Users\tester",
+        }
+        with mock.patch.dict(os.environ, dirty_env, clear=True):
+            cleaned = restorer._build_clean_child_env()
+        self.assertEqual(cleaned.get("PATH"), r"C:\Windows\System32")
+        self.assertEqual(cleaned.get("USERPROFILE"), r"C:\Users\tester")
+        for forbidden in ("_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "_MEIPASS2", "TCL_LIBRARY"):
+            self.assertNotIn(forbidden, cleaned)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
