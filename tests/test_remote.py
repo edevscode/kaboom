@@ -7,10 +7,12 @@ closures, or Windows shutdowns.
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import logging
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,6 @@ import time
 from typing import Any, Optional
 import unittest
 from unittest import mock
-import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -246,40 +247,114 @@ class TestRemoteConfigAndClient(unittest.TestCase):
             with self.assertRaises(cfg_mod.RemoteConfigError):
                 cfg_mod.validate_remote_config_dict(payload)
 
-    def test_telegram_client_scrubs_token_on_http_and_url_errors(self) -> None:
-        client = tg_mod.TelegramClient(FAKE_TOKEN)
-        http_err = urllib.error.HTTPError(
-            url=f"https://api.telegram.org/bot{FAKE_TOKEN}/getMe",
-            code=401,
-            msg="Unauthorized",
-            hdrs=None,
-            fp=io.BytesIO(json.dumps({"ok": False, "description": f"Unauthorized for {FAKE_TOKEN}"}).encode("utf-8")),
-        )
-        with mock.patch("urllib.request.urlopen", side_effect=http_err):
-            with self.assertRaises(tg_mod.TelegramAPIError) as ctx:
-                client.get_me()
-            self.assertEqual(ctx.exception.status_code, 401)
-            self.assertNotIn(FAKE_TOKEN, str(ctx.exception))
+    def test_telegram_client_keep_alive_retry_and_token_redaction(self) -> None:
+        created_conns: list[Any] = []
 
-        url_err = urllib.error.URLError(f"Connection reset at /bot{FAKE_TOKEN}/getUpdates")
-        with mock.patch("urllib.request.urlopen", side_effect=url_err):
-            with self.assertRaises(tg_mod.TelegramAPIError) as ctx:
-                client.get_updates(timeout=1)
-            self.assertNotIn(FAKE_TOKEN, str(ctx.exception))
+        class _FakeResp:
+            def __init__(self, status: int, body: dict[str, Any], reason: str = "OK") -> None:
+                self.status = status
+                self.reason = reason
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def getheader(self, name: str, default: Optional[str] = None) -> Optional[str]:
+                return "keep-alive" if name.lower() == "connection" else default
+
+        class _FakeSock:
+            def setsockopt(self, *args: object) -> None:
+                pass
+
+            def settimeout(self, t: float) -> None:
+                pass
+
+        # 1) Keep-Alive reuse + auto-reconnect on RemoteDisconnected
+        scripted_responses: list[Any] = [
+            _FakeResp(200, {"ok": True, "result": {"username": "bot1"}}),
+            _FakeResp(200, {"ok": True, "result": {"message_id": 11}}),
+            http.client.RemoteDisconnected("stale keep-alive closed"),
+            _FakeResp(200, {"ok": True, "result": {"message_id": 12}}),
+        ]
+
+        class _FakeConn:
+            def __init__(self, host: str, port: int, timeout: float, ctx: ssl.SSLContext) -> None:
+                self.sock: Optional[_FakeSock] = None
+                self.timeout = timeout
+                created_conns.append(self)
+
+            def connect(self) -> None:
+                self.sock = _FakeSock()
+
+            def request(self, method: str, path: str, body: bytes, headers: dict[str, str]) -> None:
+                self._next = scripted_responses.pop(0)
+                if isinstance(self._next, Exception):
+                    raise self._next
+
+            def getresponse(self) -> _FakeResp:
+                return self._next
+
+            def close(self) -> None:
+                self.sock = None
+
+        client = tg_mod.TelegramClient(FAKE_TOKEN, connection_factory=_FakeConn)
+        self.assertEqual(client.get_me()["username"], "bot1")
+        self.assertEqual(client.send_message(OWNER_CID, "hi"), 11)
+        # First two calls reused the SAME persistent Keep-Alive connection!
+        self.assertEqual(len(created_conns), 1)
+        # Third call hits RemoteDisconnected and transparently reconnects & succeeds
+        self.assertEqual(client.send_message(OWNER_CID, "hi2"), 12)
+        self.assertEqual(len(created_conns), 2)
+        client.close()
+
+        # 2) HTTP 401 error scrubs bot token
+        scripted_responses.append(
+            _FakeResp(401, {"ok": False, "description": f"Unauthorized for {FAKE_TOKEN}"}, reason="Unauthorized")
+        )
+        client_err = tg_mod.TelegramClient(FAKE_TOKEN, connection_factory=_FakeConn)
+        with self.assertRaises(tg_mod.TelegramAPIError) as ctx:
+            client_err.get_me()
+        self.assertEqual(ctx.exception.status_code, 401)
+        self.assertNotIn(FAKE_TOKEN, str(ctx.exception))
+
+        # 3) Network error scrubs bot token even after retries
+        class _FailConn(_FakeConn):
+            def connect(self) -> None:
+                raise TimeoutError(f"timed out at /bot{FAKE_TOKEN}/getUpdates")
+
+        client_fail = tg_mod.TelegramClient(FAKE_TOKEN, connection_factory=_FailConn)
+        with mock.patch("time.sleep", return_value=None):
+            with self.assertRaises(tg_mod.TelegramAPIError) as ctx2:
+                client_fail.get_updates(timeout=1)
+        self.assertNotIn(FAKE_TOKEN, str(ctx2.exception))
 
     def test_edit_message_not_modified_is_benign(self) -> None:
-        client = tg_mod.TelegramClient(FAKE_TOKEN)
-        http_err = urllib.error.HTTPError(
-            url="https://api.telegram.org/botX/editMessageText",
-            code=400,
-            msg="Bad Request",
-            hdrs=None,
-            fp=io.BytesIO(
-                json.dumps({"ok": False, "description": "Bad Request: message is not modified"}).encode("utf-8")
-            ),
-        )
-        with mock.patch("urllib.request.urlopen", side_effect=http_err):
-            self.assertTrue(client.edit_message_text(OWNER_CID, 1, "same text"))
+        class _NotModConn:
+            def __init__(self, *args: object) -> None:
+                self.sock: Optional[object] = None
+                self.timeout = 10.0
+
+            def connect(self) -> None:
+                self.sock = mock.Mock()
+
+            def request(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def getresponse(self) -> Any:
+                resp = mock.Mock()
+                resp.status = 400
+                resp.reason = "Bad Request"
+                resp.read.return_value = json.dumps(
+                    {"ok": False, "description": "Bad Request: message is not modified"}
+                ).encode("utf-8")
+                resp.getheader.return_value = "keep-alive"
+                return resp
+
+            def close(self) -> None:
+                self.sock = None
+
+        client = tg_mod.TelegramClient(FAKE_TOKEN, connection_factory=_NotModConn)
+        self.assertTrue(client.edit_message_text(OWNER_CID, 1, "same text"))
 
 
 class TestRemoteController(unittest.TestCase):
@@ -690,8 +765,11 @@ class TestPairingAutostartAndProtection(unittest.TestCase):
         self.assertIn("--background", status.command)
         # Task Scheduler handles delay natively -> no redundant --startup-delay flag
         self.assertNotIn("--startup-delay", status.command)
-        # Verify battery-safe, unlimited-runtime, below-normal priority XML settings
+        # Verify battery-safe, unlimited-runtime, headless, below-normal priority XML settings
         xml = saved_xml["xml"]
+        self.assertIn("conhost.exe", xml.lower())
+        self.assertIn("--headless", xml)
+        self.assertIn("<Hidden>true</Hidden>", xml)
         self.assertIn("<Delay>PT45S</Delay>", xml)
         self.assertIn("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml)
         self.assertIn("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", xml)

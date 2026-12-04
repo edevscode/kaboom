@@ -518,6 +518,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             logger.info("KABOOM - Remote stopped by user (Ctrl+C).")
             if not args.background:
                 print("\n  Stopped KABOOM - Remote cleanly.")
+        finally:
+            client.close()
         return 0
 
     except Exception as exc:

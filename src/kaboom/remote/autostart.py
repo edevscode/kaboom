@@ -55,12 +55,25 @@ def get_current_windows_user_id() -> str:
     return username
 
 
+def _conhost_exe() -> str:
+    return os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "conhost.exe",
+    )
+
+
 def resolve_autostart_parts(
     executable: Optional[Path] = None,
     config_path: Optional[Path] = None,
     startup_delay: int = 0,
+    headless: bool = True,
 ) -> tuple[str, str]:
-    """Return (executable_path, arguments_string) for Task Scheduler or Registry Run."""
+    """Return (executable_path, arguments_string) for Task Scheduler or Registry Run.
+
+    When `headless=True` (default), wraps console executables via Windows' built-in
+    `conhost.exe --headless` so Windows 11 never opens a visible Windows Terminal tab.
+    """
     delay = clamp_startup_delay(startup_delay)
     arg_parts = ["--background"]
     if delay > 0:
@@ -68,24 +81,35 @@ def resolve_autostart_parts(
     if config_path is not None:
         arg_parts.extend(["--config", f'"{Path(config_path).resolve()}"'])
 
+    target_exe = ""
+    target_args = " ".join(arg_parts)
+    is_gui_subsystem = False
+
     if executable is not None:
-        return str(Path(executable).resolve()), " ".join(arg_parts)
+        target_exe = str(Path(executable).resolve())
+    elif getattr(sys, "frozen", False):
+        target_exe = str(Path(sys.executable).resolve())
+    else:
+        # Prefer built standalone KABOOM-Remote.exe if running from a repo checkout
+        repo_root = Path(__file__).resolve().parents[3]
+        built_exe = repo_root / "dist" / "KABOOM-Remote.exe"
+        if built_exe.is_file():
+            target_exe = str(built_exe.resolve())
+        else:
+            # Fallback to windowless pythonw.exe running remote/main.py directly
+            py_exe = Path(sys.executable).resolve()
+            pythonw = py_exe.with_name("pythonw.exe")
+            if pythonw.is_file():
+                target_exe = str(pythonw)
+                is_gui_subsystem = True
+            else:
+                target_exe = str(py_exe)
+            entry_script = Path(__file__).resolve().with_name("main.py")
+            target_args = f'"{entry_script}" {target_args}'
 
-    if getattr(sys, "frozen", False):
-        return str(Path(sys.executable).resolve()), " ".join(arg_parts)
-
-    # Prefer built standalone KABOOM-Remote.exe if running from a repo checkout
-    repo_root = Path(__file__).resolve().parents[3]
-    built_exe = repo_root / "dist" / "KABOOM-Remote.exe"
-    if built_exe.is_file():
-        return str(built_exe.resolve()), " ".join(arg_parts)
-
-    # Fallback to windowless pythonw.exe running remote/main.py directly
-    py_exe = Path(sys.executable).resolve()
-    pythonw = py_exe.with_name("pythonw.exe")
-    interpreter = pythonw if pythonw.is_file() else py_exe
-    entry_script = Path(__file__).resolve().with_name("main.py")
-    return str(interpreter), f'"{entry_script}" ' + " ".join(arg_parts)
+    if headless and not is_gui_subsystem:
+        return _conhost_exe(), f'--headless "{target_exe}" {target_args}'.strip()
+    return target_exe, target_args
 
 
 def resolve_autostart_command(
@@ -142,7 +166,7 @@ def build_scheduled_task_xml(
         "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
         "    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
         "    <Enabled>true</Enabled>\n"
-        "    <Hidden>false</Hidden>\n"
+        "    <Hidden>true</Hidden>\n"
         "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
         "    <WakeToRun>false</WakeToRun>\n"
         "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
