@@ -1,0 +1,284 @@
+"""Unit tests for DeeDee 2.0 Two-Way Conversational Program Assistant & Desktop Actions.
+
+100% offline and non-destructive: uses temporary folders, mocked Win32 focus/clipboard/
+SendInput hooks, and mocked Groq LLM connections. Never launches real apps, touches the
+real clipboard, or sends real keystrokes.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+import ssl
+import sys
+import tempfile
+from typing import Any, Optional
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from kaboom import winapi  # noqa: E402
+from kaboom.remote import (  # noqa: E402
+    assistant as asst_mod,
+    config as cfg_mod,
+    controller as ctrl_mod,
+    desktop_actions as desk_mod,
+)
+
+
+FAKE_BOT_TOKEN = "123456789:AAFakeTestTokenForDeeDeeAssistant1234"
+FAKE_GROQ_KEY = "gsk_FakeGroqApiKeyForDeeDeeAssistant123456789"
+OWNER_UID = 900001
+OWNER_CID = 900001
+
+
+class _DummyTg:
+    def send_message(self, *args: object, **kwargs: object) -> int:
+        return 101
+
+    def edit_message_text(self, *args: object, **kwargs: object) -> bool:
+        return True
+
+
+class TestDesktopActions(unittest.TestCase):
+    def test_app_key_normalization_and_project_folder_ranking(self) -> None:
+        self.assertEqual(desk_mod.normalize_app_key("Antigravity IDE"), "antigravity")
+        self.assertEqual(desk_mod.normalize_app_key("anti gravity"), "antigravity")
+        self.assertEqual(desk_mod.normalize_app_key("VS Code"), "vscode")
+        self.assertEqual(desk_mod.normalize_app_key("Google Chrome"), "chrome")
+        self.assertIsNone(desk_mod.normalize_app_key("random_untrusted_tool"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "TrackQA-cleanup-recovery-20261031").mkdir()
+            (root / "trackqa").mkdir()
+            (root / "KABOOM").mkdir()
+            (root / ".git").mkdir()
+            nested = root / "workspace" / "my-api"
+            nested.mkdir(parents=True)
+
+            # Exact match beats longer prefix match
+            found = desk_mod.find_project_folder("trackqa", search_dirs=[root])
+            self.assertEqual(found, root / "trackqa")
+
+            # Spoken spaces normalize cleanly
+            found_spaced = desk_mod.find_project_folder("track qa", search_dirs=[root])
+            self.assertEqual(found_spaced, root / "trackqa")
+
+            # Nested depth-2 project discovery works
+            found_nested = desk_mod.find_project_folder("my api", search_dirs=[root])
+            self.assertEqual(found_nested, nested)
+
+            # Hidden folders are never matched
+            self.assertIsNone(desk_mod.find_project_folder(".git", search_dirs=[root]))
+
+    def test_open_app_open_project_and_send_ai_prompt_with_mocked_win32(self) -> None:
+        launched: list[tuple[list[str], Optional[str]]] = []
+
+        def fake_launch(cmd: list[str], cwd: Optional[str]) -> None:
+            launched.append((cmd, cwd))
+
+        fake_ag = Path(r"C:\Fake\Antigravity IDE.exe")
+        with mock.patch.object(desk_mod, "resolve_app_executable", return_value=fake_ag):
+            res_app = desk_mod.open_application("antigravity", new_window=True, launch_fn=fake_launch)
+            self.assertTrue(res_app.ok)
+            self.assertEqual(launched[-1][0], [str(fake_ag), "--new-window"])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                proj = Path(tmp) / "trackqa"
+                proj.mkdir()
+                res_proj = desk_mod.open_project_folder(
+                    "trackqa",
+                    app_name="antigravity",
+                    new_window=False,
+                    search_dirs=[Path(tmp)],
+                    launch_fn=fake_launch,
+                )
+                self.assertTrue(res_proj.ok)
+                self.assertEqual(res_proj.resolved_path, str(proj))
+                self.assertEqual(launched[-1][0], [str(fake_ag), "--reuse-window", str(proj)])
+
+        # send_prompt_to_ai_chat focuses window, sends shortcut, copies Unicode text, pastes, and submits
+        fake_win = winapi.WindowInfo(
+            hwnd=12345, pid=999, title="trackqa - Antigravity IDE", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        combos: list[list[int]] = []
+        pasted: list[str] = []
+        focused: list[int] = []
+
+        res_prompt = desk_mod.send_prompt_to_ai_chat(
+            "Explain the login flow",
+            app_name="antigravity",
+            project_hint="trackqa",
+            shortcut="ctrl+l",
+            submit=True,
+            window_finder=lambda _app, _hint: fake_win,
+            focus_fn=lambda hwnd: (focused.append(hwnd) or True),
+            clipboard_fn=lambda txt: (pasted.append(txt) or True),
+            key_combo_fn=lambda vks: (combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res_prompt.ok)
+        self.assertEqual(focused, [12345])
+        self.assertEqual(pasted, ["Explain the login flow"])
+        self.assertEqual(combos, [[desk_mod.VK_CONTROL, ord("L")], [desk_mod.VK_CONTROL, ord("V")], [desk_mod.VK_RETURN]])
+
+        # Missing Antigravity window returns clean guidance without crashing
+        res_missing = desk_mod.send_prompt_to_ai_chat(
+            "Hello",
+            window_finder=lambda _app, _hint: None,
+        )
+        self.assertFalse(res_missing.ok)
+        self.assertIn("open Antigravity first", res_missing.summary)
+
+
+class TestDeeDeeConversationalAssistant(unittest.TestCase):
+    def test_full_multi_turn_program_assistant_dialogue(self) -> None:
+        deedee = asst_mod.DeeDeeAssistant(
+            assistant_name="DeeDee",
+            owner_name="Tester",
+            hostname="TEST-PC",
+        )
+
+        # Turn 1: Wake call -> warm personalized greeting
+        t1 = deedee.respond("DeeDee")
+        self.assertEqual(t1.action, "none")
+        self.assertIn("Tester", t1.spoken_reply)
+        self.assertIn("How may I help you", t1.spoken_reply)
+        self.assertTrue(t1.continue_listening)
+
+        # Turn 2: Open another Antigravity window
+        t2 = deedee.respond("Can you open another Antigravity window?")
+        self.assertEqual(t2.action, "open_app")
+        self.assertEqual(t2.params["app"], "antigravity")
+        self.assertTrue(t2.params["new_window"])
+        self.assertIn("Antigravity", t2.spoken_reply)
+
+        # Turn 3: Open project folder (even with Whisper missing word "open")
+        t3 = deedee.respond("Now, can you the project folder named trackqa")
+        self.assertEqual(t3.action, "open_project")
+        self.assertEqual(t3.params["project"], "trackqa")
+        self.assertEqual(t3.params["app"], "antigravity")
+        self.assertIn("trackqa", t3.spoken_reply)
+
+        # Turn 4: Open AI chat panel and type prompt
+        t4 = deedee.respond('Can you open AI chat panel, and type this prompt "fix the unit tests"')
+        self.assertEqual(t4.action, "send_ai_prompt")
+        self.assertEqual(t4.params["prompt"], "fix the unit tests")
+        self.assertEqual(t4.params["app"], "antigravity")
+
+        # Turn 5: Farewell pauses hands-free listening
+        t5 = deedee.respond("Thanks, bye DeeDee")
+        # "Thanks" or "Bye" — verify explicit bye pauses listening
+        t6 = deedee.respond("Bye DeeDee")
+        self.assertEqual(t6.action, "stop_conversation")
+        self.assertFalse(t6.continue_listening)
+
+    def test_llm_fallback_enforces_strict_action_allowlist_and_confirm_guard(self) -> None:
+        scripted_llm_replies = [
+            {"spoken_reply": "Python decorators wrap functions cleanly.", "action": "none", "params": {}},
+            # Malicious/hallucinated shell action must be clamped safely to "none"
+            {"spoken_reply": "Trying unsafe thing.", "action": "run_shell_cmd", "params": {"cmd": "del *"}},
+            # LLM cannot force "confirm" when confirm_pending=False
+            {"spoken_reply": "Shutting down.", "action": "confirm", "params": {}},
+        ]
+
+        class _FakeGroqConn:
+            def __init__(self, host: str, port: int, timeout: float, ctx: ssl.SSLContext) -> None:
+                pass
+
+            def request(self, *args: object, **kwargs: object) -> None:
+                self._item = scripted_llm_replies.pop(0)
+
+            def getresponse(self) -> Any:
+                resp = mock.Mock()
+                resp.status = 200
+                resp.read.return_value = json.dumps(
+                    {"choices": [{"message": {"content": json.dumps(self._item)}}]}
+                ).encode("utf-8")
+                return resp
+
+            def close(self) -> None:
+                pass
+
+        llm = asst_mod.GroqChatClient(api_key=FAKE_GROQ_KEY, connection_factory=_FakeGroqConn)
+        deedee = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester", llm_client=llm)
+
+        r1 = deedee.respond("What is a Python decorator?")
+        self.assertEqual(r1.action, "none")
+        self.assertIn("decorators", r1.spoken_reply)
+
+        r2 = deedee.respond("Do something weird")
+        self.assertEqual(r2.action, "none")
+
+        r3 = deedee.respond("Force confirm please", confirm_pending=False)
+        self.assertEqual(r3.action, "none")
+
+    def test_controller_hud_executes_chained_antigravity_workflow_with_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            open_app_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Opened Antigravity", app_canonical="antigravity")
+            )
+            open_proj_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(
+                    ok=True,
+                    summary="Opened trackqa",
+                    resolved_path=r"C:\Projects\trackqa",
+                    app_canonical="antigravity",
+                )
+            )
+            prompt_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Sent prompt", app_canonical="antigravity")
+            )
+
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                open_app_fn=open_app_mock,
+                open_project_fn=open_proj_mock,
+                send_ai_prompt_fn=prompt_mock,
+            )
+
+            r1 = ctrl.handle_hud_command("DeeDee", from_voice=True)
+            self.assertIn("Tester", r1["spoken_reply"])
+            self.assertTrue(r1["continue_listening"])
+
+            r2 = ctrl.handle_hud_command("can you open another antigravity window", from_voice=True)
+            open_app_mock.assert_called_once_with("antigravity", new_window=True)
+            self.assertIn("Antigravity", r2["spoken_reply"])
+
+            r3 = ctrl.handle_hud_command("now open the project folder named trackqa", from_voice=True)
+            open_proj_mock.assert_called_once_with("trackqa", app_name="antigravity", new_window=False)
+            self.assertEqual(r3["status"]["last_project"], "trackqa")
+
+            r4 = ctrl.handle_hud_command('open AI chat panel and type this prompt "hello world"', from_voice=True)
+            prompt_mock.assert_called_once()
+            self.assertEqual(prompt_mock.call_args.args[0], "hello world")
+            # Remembered project context from Turn 3 automatically passed to window matcher!
+            self.assertEqual(prompt_mock.call_args.kwargs["project_hint"], "trackqa")
+            self.assertIn("AI chat", r4["spoken_reply"])
+
+
+if __name__ == "__main__":
+    unittest.main()

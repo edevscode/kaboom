@@ -503,7 +503,7 @@ class TestControllerVoiceAndDictation(unittest.TestCase):
         self.cfg.groq_api_key = ""
         cfg_mod.save_remote_config_atomic(self.cfg, config_path=self.config_path)
 
-        inputs = iter([FAKE_GROQ_KEY, "DeeDee"])
+        inputs = iter([FAKE_GROQ_KEY, "DeeDee", "Tester"])
         printed: list[str] = []
 
         class _OkVerifier:
@@ -523,6 +523,7 @@ class TestControllerVoiceAndDictation(unittest.TestCase):
         assert saved_cfg is not None
         self.assertEqual(saved_cfg.groq_api_key, FAKE_GROQ_KEY)
         self.assertEqual(saved_cfg.voice_assistant_name, "DeeDee")
+        self.assertEqual(saved_cfg.owner_name, "Tester")
         # Never print raw API key in console output
         self.assertNotIn(FAKE_GROQ_KEY, "\n".join(printed))
 

@@ -340,14 +340,27 @@ def run_voice_setup_wizard(
         raw_name = ""
     assistant_name = raw_name[:32] if raw_name else default_name
 
+    default_owner = config.owner_name or ""
+    owner_prompt = (
+        f"Your name for personalized greetings (default '{default_owner}'): "
+        if default_owner
+        else "Your name for personalized greetings (e.g., Alex, optional): "
+    )
+    try:
+        raw_owner = input_fn(owner_prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        raw_owner = ""
+    owner_name = raw_owner[:40] if raw_owner else default_owner
+
     config.groq_api_key = groq_key
     config.voice_assistant_name = assistant_name
+    config.owner_name = owner_name
     saved_path = save_remote_config_atomic(config, config_path=config_path)
 
     print_fn(f"\n  Voice settings saved locally to: {saved_path}")
-    print_fn(f"  Wake name: {config.voice_assistant_name}")
+    print_fn(f"  Wake name: {config.voice_assistant_name}" + (f" | Owner: {config.owner_name}" if config.owner_name else ""))
     if config.groq_api_key:
-        print_fn("  Telegram voice notes are now ENABLED (Groq Whisper)!")
+        print_fn("  Telegram voice notes + DeeDee AI conversation are now ENABLED (Groq)!")
         print_fn("  If KABOOM-Remote is already running in the background, it will hot-reload automatically!\n")
     return config
 
@@ -365,7 +378,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--setup-voice",
         action="store_true",
-        help="Configure Groq Whisper voice note transcription & assistant wake name (e.g., DeeDee).",
+        help="Configure Groq Whisper voice note transcription, owner name & assistant wake name (e.g., DeeDee).",
+    )
+    parser.add_argument(
+        "--set-owner-name",
+        type=str,
+        default=None,
+        help="Set your preferred name locally in remote_config.json so DeeDee greets you personally and exit.",
     )
     parser.add_argument(
         "--background",
@@ -476,6 +495,19 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.status_autostart:
         print(_format_autostart_summary(get_autostart_status()))
+        pause_before_exit(args.no_pause)
+        return 0
+
+    if args.set_owner_name is not None:
+        try:
+            cfg_existing, _ = load_remote_config(config_path=config_path)
+        except (FileNotFoundError, RemoteConfigError) as exc:
+            print(f"Cannot set owner name: {exc}")
+            pause_before_exit(args.no_pause)
+            return 1
+        cfg_existing.owner_name = args.set_owner_name.strip()[:40]
+        save_remote_config_atomic(cfg_existing, config_path=config_path)
+        print(f"Saved owner_name='{cfg_existing.owner_name}' locally (auto hot-reloads in background).")
         pause_before_exit(args.no_pause)
         return 0
 

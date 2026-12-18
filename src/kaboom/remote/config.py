@@ -22,6 +22,8 @@ _BOT_TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{20,128}$")
 _GROQ_KEY_RE = re.compile(r"^gsk_[A-Za-z0-9_-]{20,200}$")
 DEFAULT_VOICE_ASSISTANT_NAME = "DeeDee"
 DEFAULT_VOICE_MODEL = "whisper-large-v3-turbo"
+DEFAULT_LLM_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_AI_CHAT_SHORTCUT = "ctrl+l"
 
 
 class RemoteConfigError(Exception):
@@ -42,6 +44,9 @@ class RemoteConfig:
     groq_api_key: str = ""
     voice_assistant_name: str = DEFAULT_VOICE_ASSISTANT_NAME
     voice_model: str = DEFAULT_VOICE_MODEL
+    owner_name: str = ""
+    llm_model: str = DEFAULT_LLM_MODEL
+    ai_chat_shortcut: str = DEFAULT_AI_CHAT_SHORTCUT
     schema_version: int = REMOTE_CONFIG_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, object]:
@@ -130,6 +135,23 @@ def validate_remote_config_dict(data: object) -> RemoteConfig:
         else DEFAULT_VOICE_MODEL
     )
 
+    raw_owner = data.get("owner_name", "")
+    owner_name = raw_owner.strip()[:40] if isinstance(raw_owner, str) else ""
+
+    raw_llm = data.get("llm_model", DEFAULT_LLM_MODEL)
+    llm_model = (
+        raw_llm.strip()[:80]
+        if isinstance(raw_llm, str) and raw_llm.strip()
+        else DEFAULT_LLM_MODEL
+    )
+
+    raw_shortcut = data.get("ai_chat_shortcut", DEFAULT_AI_CHAT_SHORTCUT)
+    ai_chat_shortcut = (
+        raw_shortcut.strip().lower()[:32]
+        if isinstance(raw_shortcut, str) and raw_shortcut.strip()
+        else DEFAULT_AI_CHAT_SHORTCUT
+    )
+
     return RemoteConfig(
         bot_token=token,
         authorized_user_id=uid,
@@ -141,6 +163,9 @@ def validate_remote_config_dict(data: object) -> RemoteConfig:
         groq_api_key=groq_api_key,
         voice_assistant_name=assistant_name,
         voice_model=voice_model,
+        owner_name=owner_name,
+        llm_model=llm_model,
+        ai_chat_shortcut=ai_chat_shortcut,
         schema_version=version,
     )
 
