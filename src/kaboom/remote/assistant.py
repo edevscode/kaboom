@@ -147,13 +147,13 @@ _OPEN_CHAT_ONLY_RE = re.compile(
 )
 
 # Request to type a prompt WITHOUT providing the prompt text yet -> DeeDee asks "Okay, what's your prompt?"
+# Forgives Whisper punctuation pauses like "Type, This Prompt." or repeated "Type this prompt, type this prompt."
 _ASK_PROMPT_RE = re.compile(
     r"^(?:(?:if\s+it'?s\s+(?:already\s+)?open|kung\s+naka\s*open\s+na|it'?s\s+(?:already\s+)?open)[\s,]*)*"
-    r"(?:can\s+you\s+|please\s+|i\s+want\s+to\s+|let'?s\s+|paki\s*)?"
-    r"(?:type|write|send|enter|put|input|give|lagay)\s+"
-    r"(?:(?:on|in|into|to|sa)\s+(?:the\s+)?(?:ai\s*)?(?:chat(?:\s*(?:panel|box))?)\s+)?"
-    r"(?:this\s+|a\s+|the\s+|my\s+|ng\s+)?prompt(?:\s+(?:on|in|into|to|sa)\s+(?:the\s+)?(?:ai\s*)?(?:chat(?:\s*(?:panel|box))?))?(?:\s+(?:please|pls|na))?"
-    r"[\s,.!?]*$",
+    r"(?:(?:can\s+you|please|i\s+want\s+to|let'?s|paki)[\s,]+)?"
+    r"(?:(?:type|write|send|enter|put|input|give|lagay)[\s,]+"
+    r"(?:(?:on|in|into|to|sa)[\s,]+(?:the[\s,]+)?(?:ai[\s,]*)?(?:chat(?:[\s,]*(?:panel|box))?)[\s,]+)?"
+    r"(?:(?:this|a|the|my|ng)[\s,]+)?prompt(?:[\s,]+(?:on|in|into|to|sa)[\s,]+(?:the[\s,]*)?(?:ai[\s,]*)?(?:chat(?:[\s,]*(?:panel|box))?))?(?:[\s,]+(?:please|pls|na))?[\s,.!?]*)+$",
     re.IGNORECASE,
 )
 
@@ -220,10 +220,10 @@ _CLOSE_TAB_RE = re.compile(
     re.IGNORECASE,
 )
 _SWITCH_TAB_NUM_RE = re.compile(
-    r"(?:\b(?:switch(?:\s+to)?|go\s+to|open|jump\s+to|lipat(?:\s+sa)?)\s+)?\btab\s+"
-    r"(?:number\s+)?([1-9]|one|two|three|four|five|six|seven|eight|nine)\b"
-    r"|\b(?:switch(?:\s+to)?|go\s+to|open|lipat(?:\s+sa)?)\s+(?:the\s+)?"
-    r"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\s+tab\b",
+    r"(?:\b(?:switch(?:\s+to)?|go\s+to|open|jump\s+to|lipat(?:\s+sa)?)[\s,]+)?\btab[\s,]+"
+    r"(?:number[\s,]+)?([1-9]|one|two|three|four|five|six|seven|eight|nine)\b"
+    r"|\b(?:switch(?:\s+to)?|go\s+to|open|lipat(?:\s+sa)?)[\s,]+(?:the[\s,]+)?"
+    r"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)[\s,]+tab\b",
     re.IGNORECASE,
 )
 _SWITCH_TAB_DIR_RE = re.compile(

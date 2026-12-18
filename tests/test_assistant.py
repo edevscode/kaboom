@@ -1032,7 +1032,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             sw_mock.assert_called_once_with(target="Armarium", direction="next")
             self.assertEqual(t_sw_done["status"]["last_project"], "Armarium")
 
-            # "switch to tab 2" routes to switch_tab (NOT switch_window!)
+            # "switch to tab 2" and comma-paused Whisper variants ("Switch, TAB, 2.") route cleanly
             t_t2 = ctrl.handle_hud_command(
                 "switch to tab 2", from_voice=True, require_wake_word=True,
                 defer_execution=True, strict_keywords=True,
@@ -1040,6 +1040,24 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertEqual(t_t2["action"], "switch_tab")
             ctrl.execute_pending_hud_action(t_t2["pending_action_id"])
             self.assertEqual(tab_mock.call_args.kwargs["tab_number"], 2)
+
+            t_t2_comma = ctrl.handle_hud_command(
+                "Switch, TAB, 2.", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True,
+            )
+            self.assertEqual(t_t2_comma["action"], "switch_tab")
+            ctrl.execute_pending_hud_action(t_t2_comma["pending_action_id"])
+            self.assertEqual(tab_mock.call_args.kwargs["tab_number"], 2)
+
+            # Whisper comma pauses / repeated ask-prompt ("Type, This Prompt." / "Type this prompt, type this prompt.")
+            deedee_comma = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
+            r_ask1 = deedee_comma.respond("Type, This Prompt.", strict_keywords=True, multi_chunk_prompt=True)
+            self.assertEqual(r_ask1.action, "await_prompt")
+            deedee_comma.respond("cancel", strict_keywords=True, multi_chunk_prompt=True)
+            r_ask2 = deedee_comma.respond(
+                "Type this prompt, type this prompt.", strict_keywords=True, multi_chunk_prompt=True
+            )
+            self.assertEqual(r_ask2.action, "await_prompt")
 
             # "previous tab" and "next tab"
             t_tp = ctrl.handle_hud_command(

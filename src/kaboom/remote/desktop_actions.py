@@ -1659,8 +1659,12 @@ def _point_hits_window(x: int, y: int, hwnd: int) -> bool:
     return root_hwnd == hwnd
 
 
-def _click_screen_point_and_restore(x: int, y: int) -> bool:
-    """Click (x, y) via Win32 SendInput and immediately restore the user's previous mouse cursor."""
+def _click_screen_point_and_restore(
+    x: int,
+    y: int,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Click (x, y) via Win32 SendInput and restore the user's previous cursor after Chrome/Electron handles it."""
     old_pos = wintypes.POINT()
     has_old = bool(_user32.GetCursorPos(ctypes.byref(old_pos)))
     vx = int(_user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
@@ -1672,6 +1676,7 @@ def _click_screen_point_and_restore(x: int, y: int) -> bool:
     move_flags = _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK
 
     _user32.SetCursorPos(int(x), int(y))
+    sleep_fn(0.015)
     events: list[_INPUT] = []
     for dw_flags, dx, dy in (
         (move_flags, abs_x, abs_y),
@@ -1684,6 +1689,8 @@ def _click_screen_point_and_restore(x: int, y: int) -> bool:
     arr = (_INPUT * len(events))(*events)
     sent = int(_user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT)))
     if has_old:
+        # Let Windows/Electron finish dispatching mouse down+up before warping cursor back
+        sleep_fn(0.035)
         _user32.SetCursorPos(old_pos.x, old_pos.y)
     return sent == len(events)
 
@@ -1735,26 +1742,56 @@ def _uia_element_or_ancestor_matches(
     return False
 
 
+def _rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    """Return True when two screen rectangles have non-trivial overlap (handles scaled UIA jitter)."""
+    left = max(a[0], b[0])
+    top = max(a[1], b[1])
+    right = min(a[2], b[2])
+    bottom = min(a[3], b[3])
+    return (right - left) >= 12 and (bottom - top) >= 10
+
+
 def _uia_confirm_chat_box_focused(
     uia: ctypes.c_void_p,
     hwnd: int,
     target_pid: int,
     candidate_names: tuple[str, ...],
+    target_rect: Optional[tuple[int, int, int, int]] = None,
 ) -> bool:
     """Verify UIA keyboard focus belongs to the AI chat input control inside `target_pid`."""
     focused = ctypes.c_void_p()
     hr = int(_uia_vt(uia, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(uia, ctypes.byref(focused)))
     if hr >= 0 and focused.value:
         try:
-            if _uia_element_or_ancestor_matches(uia, focused, target_pid, candidate_names):
+            if _uia_element_or_ancestor_matches(uia, focused, target_pid, candidate_names, max_depth=5):
                 return True
+            if target_rect is not None:
+                f_pid = ctypes.c_int(0)
+                _uia_vt(focused, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(focused, ctypes.byref(f_pid))
+                f_ct = ctypes.c_int(0)
+                _uia_vt(focused, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(focused, ctypes.byref(f_ct))
+                f_rect = wintypes.RECT()
+                hr_r = int(
+                    _uia_vt(focused, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(focused, ctypes.byref(f_rect))
+                )
+                if (
+                    (not target_pid or int(f_pid.value) == target_pid)
+                    and int(f_ct.value) in _UIA_CHAT_INPUT_CTRL_TYPES
+                    and hr_r >= 0
+                    and _rects_overlap((f_rect.left, f_rect.top, f_rect.right, f_rect.bottom), target_rect)
+                ):
+                    return True
         finally:
             _uia_release(focused)
 
     # Fallback check directly against the target box's CurrentHasKeyboardFocus property
     elem, info = _find_visible_uia_element_by_names(uia, hwnd, candidate_names)
     _uia_release(elem)
-    return bool(info is not None and info.has_focus)
+    if info is not None and info.has_focus:
+        return True
+    pane_el, pane_info = _find_chat_input_inside_agent_pane(uia, hwnd)
+    _uia_release(pane_el)
+    return bool(pane_info is not None and pane_info.has_focus)
 
 
 def focus_ai_chat_box(
@@ -1775,10 +1812,13 @@ def focus_ai_chat_box(
     target_pid = int(pid_val.value or 0)
 
     left, top, right, bottom = box.rect
-    click_x = left + max(20, (right - left) // 3)
+    width = max(1, right - left)
     click_y = (top + bottom) // 2
-    if not _point_hits_window(click_x, click_y, hwnd):
-        return False
+    candidate_xs = [
+        left + max(18, width // 3),
+        left + max(18, width // 2),
+        left + max(18, width // 4),
+    ]
 
     names = _AI_CHAT_INPUT_NAMES.get(app_key, (box.name,) if box.name else ("Message input", "Chat Input"))
     if box.name and box.name not in names:
@@ -1788,47 +1828,64 @@ def focus_ai_chat_box(
         if uia is None:
             return False
 
-        # Confirm the hit point under Windows belongs to our chat box element
-        # OR a same-PID visual placeholder overlay (e.g. "Ask anything...") sitting inside it.
-        pt_elem = ctypes.c_void_p()
-        hr_pt = int(
-            _uia_vt(uia, 7, ctypes.c_long, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(
-                uia, wintypes.POINT(click_x, click_y), ctypes.byref(pt_elem)
-            )
-        )
-        if hr_pt < 0 or not pt_elem.value:
-            return False
-        try:
-            if not _uia_element_or_ancestor_matches(uia, pt_elem, target_pid, names):
-                pt_pid = ctypes.c_int(0)
-                _uia_vt(pt_elem, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(pt_elem, ctypes.byref(pt_pid))
-                pt_ct = ctypes.c_int(0)
-                _uia_vt(pt_elem, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(pt_elem, ctypes.byref(pt_ct))
-                pt_name = _uia_read_bstr_prop(pt_elem, 23)
-                is_placeholder_overlay = (
-                    (not target_pid or int(pt_pid.value) == target_pid)
-                    and (int(pt_ct.value) == _UIA_CTRL_TEXT or not pt_name)
+        chosen_x: Optional[int] = None
+        for cx in candidate_xs:
+            if not _point_hits_window(cx, click_y, hwnd):
+                continue
+            pt_elem = ctypes.c_void_p()
+            hr_pt = int(
+                _uia_vt(uia, 7, ctypes.c_long, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia, wintypes.POINT(cx, click_y), ctypes.byref(pt_elem)
                 )
-                if not is_placeholder_overlay:
-                    return False
-        finally:
-            _uia_release(pt_elem)
+            )
+            if hr_pt < 0 or not pt_elem.value:
+                continue
+            ok_pt = False
+            try:
+                if _uia_element_or_ancestor_matches(uia, pt_elem, target_pid, names, max_depth=5):
+                    ok_pt = True
+                else:
+                    pt_pid = ctypes.c_int(0)
+                    _uia_vt(pt_elem, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(pt_elem, ctypes.byref(pt_pid))
+                    pt_ct = ctypes.c_int(0)
+                    _uia_vt(pt_elem, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(pt_elem, ctypes.byref(pt_ct))
+                    pt_name = _uia_read_bstr_prop(pt_elem, 23)
+                    pt_rect = wintypes.RECT()
+                    hr_pr = int(
+                        _uia_vt(pt_elem, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(
+                            pt_elem, ctypes.byref(pt_rect)
+                        )
+                    )
+                    if not target_pid or int(pt_pid.value) == target_pid:
+                        if int(pt_ct.value) == _UIA_CTRL_TEXT or not pt_name:
+                            ok_pt = True
+                        elif hr_pr >= 0 and _rects_overlap((pt_rect.left, pt_rect.top, pt_rect.right, pt_rect.bottom), box.rect):
+                            ok_pt = True
+            finally:
+                _uia_release(pt_elem)
+            if ok_pt:
+                chosen_x = cx
+                break
+
+        if chosen_x is None:
+            return False
 
         for attempt in range(2):
             if int(_user32.GetForegroundWindow() or 0) != hwnd:
                 return False
-            if attempt == 1:
-                elem, _ = _find_visible_uia_element_by_names(uia, hwnd, names)
-                if elem.value:
-                    try:
-                        _uia_vt(elem, 3, ctypes.c_long)(elem)  # IUIAutomationElement::SetFocus
-                    finally:
-                        _uia_release(elem)
-                    sleep_fn(0.06)
-            if not _click_screen_point_and_restore(click_x, click_y):
+            elem, _ = _find_visible_uia_element_by_names(uia, hwnd, names)
+            if not elem.value and app_key == "antigravity":
+                elem, _ = _find_chat_input_inside_agent_pane(uia, hwnd)
+            if elem.value:
+                try:
+                    _uia_vt(elem, 3, ctypes.c_long)(elem)  # IUIAutomationElement::SetFocus
+                finally:
+                    _uia_release(elem)
+                sleep_fn(0.03)
+            if not _click_screen_point_and_restore(chosen_x, click_y, sleep_fn=sleep_fn):
                 return False
-            sleep_fn(0.1)
-            if _uia_confirm_chat_box_focused(uia, hwnd, target_pid, names):
+            sleep_fn(0.14 if attempt == 0 else 0.2)
+            if _uia_confirm_chat_box_focused(uia, hwnd, target_pid, names, target_rect=box.rect):
                 return True
 
     return False
