@@ -218,11 +218,13 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertNotIn("test-session-token-xyz", html)
         # Pure voice-first UI: no typing input box or chat log wall
         self.assertNotIn("<input", html)
-        # Mobile WebView regressions: single persistent mic stream + Web Audio decodeAudioData
+        # Mobile WebView regressions: single persistent mic stream + Web Audio decodeAudioData + Speak-First execute
         self.assertIn("ensurePersistentMicStream", html)
         self.assertIn("t.enabled = !muted", html)
         self.assertIn("decodeAudioData", html)
         self.assertIn("createBufferSource", html)
+        self.assertIn("X-DeeDee-Defer", html)
+        self.assertIn("/api/execute", html)
         # Never auto-request microphone on status load before user's first orb tap
         self.assertNotIn("startListening(true)", html)
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
@@ -234,6 +236,7 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
             ("POST", "/api/command"),
             ("POST", "/api/voice"),
             ("POST", "/api/tts"),
+            ("POST", "/api/execute"),
         ]:
             st, _, _ = self._req(method, path, body=b"{}")
             self.assertEqual(st, 401, f"{method} {path} must require auth")
@@ -325,6 +328,33 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
 
         self.assertEqual(st_ok, 200)
         self.shutdown_fn.assert_called_once()
+
+    def test_speak_first_deferred_execute_http_roundtrip(self) -> None:
+        auth = {"Authorization": "Bearer test-session-token-xyz", "Content-Type": "application/json"}
+        snap = snap_mod.WorkspaceSnapshot(created_at="2026-12-18T12:00:00+08:00", snapshot_id="w2", applications=[])
+        snap_mod.save_snapshot_atomic(snap, snapshot_path=self.snapshot_path)
+
+        st1, raw1, _ = self._req(
+            "POST",
+            "/api/command",
+            body=json.dumps({"text": "preview wake up", "defer_execution": True}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st1, 200)
+        d1 = json.loads(raw1.decode("utf-8"))
+        self.assertTrue(d1["pending_action_id"])
+        self.assertIn("previewing", d1["spoken_reply"].lower())
+
+        st2, raw2, _ = self._req(
+            "POST",
+            "/api/execute",
+            body=json.dumps({"action_id": d1["pending_action_id"]}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st2, 200)
+        d2 = json.loads(raw2.decode("utf-8"))
+        self.assertTrue(d2["ok"])
+        self.assertIn("wake up preview", d2["spoken_reply"].lower())
 
 
 if __name__ == "__main__":

@@ -298,6 +298,7 @@ let isRecordingTurn = false;
 let isSpeaking = false;
 let isThinking = false;
 let isStartingSession = false;
+let expectingLongSpeech = false;
 let lastActivityTs = Date.now();
 
 // Single persistent Web Audio context (permanently unlocked on 1st user tap -> guaranteed audible!)
@@ -590,6 +591,7 @@ function enterStandby(withChime) {{
 function enterStopped(reason) {{
   sessionMode = "stopped";
   isStartingSession = false;
+  expectingLongSpeech = false;
   stopSpeaking();
   releasePersistentMic();
   setVisualState("stopped", "🎙️", "Tap orb to talk with " + assistantName, reason || "1 tap unlocks voice & audio");
@@ -703,8 +705,10 @@ function startTurnRecording() {{
   isRecordingTurn = true;
   if (isStandby) {{
     setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
+  }} else if (expectingLongSpeech) {{
+    setVisualState("listening", "🎙️", "Listening for prompt...", "Speak your prompt clearly — tap orb when done");
   }} else {{
-    setVisualState("listening", "🎙️", "Listening...", "Speak your request");
+    setVisualState("listening", "🎙️", "Listening...", "Speak one task (e.g., Open Antigravity)");
   }}
 
   activeTurnHeardSpeech = false;
@@ -733,7 +737,10 @@ function startTurnRecording() {{
   }}
 
   // Live reactive orb aura + smart silence auto-stop on persistent AnalyserNode
-  const speechThreshold = isStandby ? 0.022 : 0.015;
+  // Sensitive awake threshold (0.008) so quiet phone mics are never silently dropped;
+  // longer 2.4s pause tolerance when dictating a coding prompt!
+  const speechThreshold = isStandby ? 0.018 : 0.008;
+  const silenceStopMs = expectingLongSpeech ? 2400 : 1350;
   if (micAnalyser && micMeterBuf) {{
     let silenceStart = 0;
     const tick = () => {{
@@ -745,7 +752,7 @@ function startTurnRecording() {{
         sum += v * v;
       }}
       const rms = Math.sqrt(sum / micMeterBuf.length);
-      const scale = 1 + Math.min(0.32, rms * 2.5);
+      const scale = 1 + Math.min(0.32, rms * 3.0);
       document.getElementById("orbAura").style.transform = "scale(" + scale.toFixed(2) + ")";
 
       const now = performance.now();
@@ -754,7 +761,7 @@ function startTurnRecording() {{
         silenceStart = 0;
       }} else if (activeTurnHeardSpeech) {{
         if (!silenceStart) silenceStart = now;
-        else if (now - silenceStart > 1150 && activeRecorder && activeRecorder.state === "recording") {{
+        else if (now - silenceStart > silenceStopMs && activeRecorder && activeRecorder.state === "recording") {{
           activeRecorder.stop();
           return;
         }}
@@ -768,7 +775,7 @@ function startTurnRecording() {{
 
   recordTimeout = setTimeout(() => {{
     if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
-  }}, isStandby ? 7000 : 13000);
+  }}, isStandby ? 7000 : (expectingLongSpeech ? 25000 : 13000));
 }}
 
 async function sendVoiceAudio(blob, mime) {{
@@ -782,7 +789,8 @@ async function sendVoiceAudio(blob, mime) {{
       method: "POST",
       headers: authHeaders({{
         "Content-Type": mime,
-        "X-DeeDee-Standby": wasStandby ? "1" : "0"
+        "X-DeeDee-Standby": wasStandby ? "1" : "0",
+        "X-DeeDee-Defer": "1"
       }}),
       body: blob
     }});
@@ -805,7 +813,7 @@ async function sendDirectControl(cmd) {{
     const res = await fetch("/api/command", {{
       method: "POST",
       headers: authHeaders({{ "Content-Type": "application/json" }}),
-      body: JSON.stringify({{ text: cmd, require_wake_word: false }})
+      body: JSON.stringify({{ text: cmd, require_wake_word: false, defer_execution: true }})
     }});
     const data = await res.json();
     isThinking = false;
@@ -813,6 +821,42 @@ async function sendDirectControl(cmd) {{
   }} catch (_) {{
     isThinking = false;
     if (sessionMode !== "stopped") scheduleListenLoop(500);
+  }}
+}}
+
+async function runDeferredAction(actionId) {{
+  isThinking = true;
+  setVisualState("thinking", "⚡", "Running task on PC...", "");
+  try {{
+    const res = await fetch("/api/execute", {{
+      method: "POST",
+      headers: authHeaders({{ "Content-Type": "application/json" }}),
+      body: JSON.stringify({{ action_id: actionId }})
+    }});
+    const execData = await res.json();
+    isThinking = false;
+    if (execData.status) applyStatusPayload(execData.status);
+    if (execData.show_live === true) setLiveScreen(true);
+    if (execData.show_live === false) setLiveScreen(false);
+    lastActivityTs = Date.now();
+    const doneSpeech = (execData.spoken_reply || "").trim();
+    if (doneSpeech && sessionMode !== "stopped") {{
+      speakAloud(doneSpeech, () => {{
+        if (sessionMode === "stopped") return;
+        setVisualState("listening", "🎙️", "Listening...", "Speak your next task");
+        scheduleListenLoop(240);
+      }});
+      return;
+    }}
+  }} catch (_) {{
+    isThinking = false;
+  }}
+  if (sessionMode === "awake") {{
+    setVisualState("listening", "🎙️", "Listening...", "Speak your next task");
+    scheduleListenLoop(240);
+  }} else if (sessionMode === "standby") {{
+    setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
+    scheduleListenLoop(240);
   }}
 }}
 
@@ -828,20 +872,24 @@ function handleTurnResult(data, wasStandby) {{
   }}
 
   lastActivityTs = Date.now();
+  expectingLongSpeech = !!data.expecting_long_speech;
 
   if (wasStandby && data.awake) {{
     sessionMode = "awake";
     playChime("wake");
   }} else if (data.awake === false) {{
     sessionMode = "standby";
+    expectingLongSpeech = false;
   }} else if (data.awake === true) {{
     sessionMode = "awake";
   }}
 
   const spoken = data.spoken_reply || "";
+  const pendingActionId = data.pending_action_id || "";
   const shouldKeepMic = data.continue_listening !== false && sessionMode !== "stopped";
   const wentToStandby = (data.action === "stop_conversation");
 
+  // SPEAK FIRST, THEN EXECUTE: DeeDee always answers aloud BEFORE running the task on the PC!
   speakAloud(spoken, () => {{
     if (sessionMode === "stopped") return;
     if (wentToStandby) {{
@@ -852,8 +900,16 @@ function handleTurnResult(data, wasStandby) {{
       enterStopped("Voice engine unavailable on PC");
       return;
     }}
+    if (pendingActionId) {{
+      runDeferredAction(pendingActionId);
+      return;
+    }}
     if (sessionMode === "awake") {{
-      setVisualState("listening", "🎙️", "Listening...", "Speak your next request");
+      if (expectingLongSpeech) {{
+        setVisualState("listening", "🎙️", "Listening for prompt...", "Speak your prompt now");
+      }} else {{
+        setVisualState("listening", "🎙️", "Listening...", "Speak your next task");
+      }}
     }} else {{
       setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
     }}

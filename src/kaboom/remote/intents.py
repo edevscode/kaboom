@@ -267,11 +267,11 @@ class RuleBasedIntentParser:
         self.assistant_name = assistant_name or "DeeDee"
 
     def build_whisper_prompt_hint(self) -> str:
-        """Hint prompt for Groq Whisper so wake-name and KABOOM terms transcribe cleanly."""
+        """Hint prompt for Whisper so wake-name, IDE workflow, and KABOOM terms transcribe cleanly."""
         return (
-            f"{self.assistant_name}, KABOOM, Rest Well, Wake Up, Dry Run, Preview, "
-            "Status, Cancel, Confirm, Live Screen, Screenshot, Show while doing it, "
-            "Stop live view, Antigravity, TrackQA, pakita habang ginagawa, patayin pc, buksan apps."
+            f"{self.assistant_name}, open Antigravity, open project folder trackQA, "
+            "open chat panel, type this prompt, KABOOM, Rest Well, Wake Up, Dry Run, "
+            "Preview, Status, Cancel, Confirm, Live Screen, Show while doing it."
         )
 
     def parse(self, text: str) -> IntentPlan:

@@ -38,8 +38,21 @@ class HudBackend(Protocol):
     def get_hud_status_dict(self) -> dict[str, Any]: ...
     def capture_hud_screen_bytes(self) -> bytes: ...
     def synthesize_hud_tts_bytes(self, text: str) -> bytes: ...
-    def handle_hud_command(self, text: str, from_voice: bool = False, require_wake_word: bool = False) -> dict[str, Any]: ...
-    def handle_hud_voice(self, audio_bytes: bytes, mime_type: str, require_wake_word: bool = False) -> dict[str, Any]: ...
+    def handle_hud_command(
+        self,
+        text: str,
+        from_voice: bool = False,
+        require_wake_word: bool = False,
+        defer_execution: bool = False,
+    ) -> dict[str, Any]: ...
+    def handle_hud_voice(
+        self,
+        audio_bytes: bytes,
+        mime_type: str,
+        require_wake_word: bool = False,
+        defer_execution: bool = False,
+    ) -> dict[str, Any]: ...
+    def execute_pending_hud_action(self, action_id: str) -> dict[str, Any]: ...
 
 
 def verify_telegram_init_data(
@@ -260,6 +273,7 @@ class DeeDeeWebAppServer:
                         return
                     text = parsed.get("text") if isinstance(parsed, dict) else None
                     require_wake = bool(parsed.get("require_wake_word", False)) if isinstance(parsed, dict) else False
+                    defer_exec = bool(parsed.get("defer_execution", False)) if isinstance(parsed, dict) else False
                     if not isinstance(text, str) or not text.strip():
                         self._send_json(400, {"error": "Missing command text"})
                         return
@@ -268,6 +282,7 @@ class DeeDeeWebAppServer:
                             text.strip(),
                             from_voice=False,
                             require_wake_word=require_wake,
+                            defer_execution=defer_exec,
                         )
                         self._send_json(200, result)
                     except Exception as exc:
@@ -287,16 +302,42 @@ class DeeDeeWebAppServer:
                     mime_type = self.headers.get("Content-Type", "audio/webm")
                     standby_hdr = (self.headers.get("X-DeeDee-Standby", "") or "").strip().lower()
                     require_wake = standby_hdr in ("1", "true", "yes")
+                    defer_hdr = (self.headers.get("X-DeeDee-Defer", "") or "").strip().lower()
+                    defer_exec = defer_hdr in ("1", "true", "yes")
                     try:
                         result = owner_server._backend.handle_hud_voice(
                             body,
                             mime_type,
                             require_wake_word=require_wake,
+                            defer_execution=defer_exec,
                         )
                         self._send_json(200, result)
                     except Exception as exc:
                         owner_server._logger.exception("HUD /api/voice error: %s", exc)
                         self._send_json(500, {"error": "Failed to process voice audio"})
+                    return
+
+                if path == "/api/execute":
+                    if not self._require_auth():
+                        return
+                    body = self._read_body(MAX_COMMAND_BODY_BYTES)
+                    if body is None:
+                        return
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(400, {"error": "Invalid JSON body"})
+                        return
+                    action_id = parsed.get("action_id") if isinstance(parsed, dict) else None
+                    if not isinstance(action_id, str) or not action_id.strip():
+                        self._send_json(400, {"error": "Missing action_id"})
+                        return
+                    try:
+                        result = owner_server._backend.execute_pending_hud_action(action_id.strip())
+                        self._send_json(200, result)
+                    except Exception as exc:
+                        owner_server._logger.exception("HUD /api/execute error: %s", exc)
+                        self._send_json(500, {"error": "Failed to execute action"})
                     return
 
                 if path == "/api/tts":

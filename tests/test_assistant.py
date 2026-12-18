@@ -314,6 +314,124 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertEqual(prompt_mock.call_args.kwargs["project_hint"], "trackqa")
             self.assertIn("AI chat", r4["spoken_reply"])
 
+    def test_one_task_at_a_time_remote_coding_workflow_with_speak_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.step.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            open_app_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Opened Antigravity", app_canonical="antigravity")
+            )
+            open_proj_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(
+                    ok=True,
+                    summary="Opened trackqa",
+                    resolved_path=r"C:\Projects\trackqa",
+                    app_canonical="antigravity",
+                )
+            )
+            open_chat_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(
+                    ok=True,
+                    summary="Done! The chat panel is open in Antigravity. Ready for your prompt.",
+                    app_canonical="antigravity",
+                )
+            )
+            prompt_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(
+                    ok=True,
+                    summary="Done! I sent your prompt to Antigravity's chat panel.",
+                    app_canonical="antigravity",
+                )
+            )
+
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                open_app_fn=open_app_mock,
+                open_project_fn=open_proj_mock,
+                open_chat_fn=open_chat_mock,
+                send_ai_prompt_fn=prompt_mock,
+            )
+
+            # Task 1: "open antigravity" -> Speak FIRST, execute ONLY on execute_pending_hud_action!
+            t1 = ctrl.handle_hud_command("open antigravity", from_voice=True, defer_execution=True)
+            self.assertTrue(t1["pending_action_id"])
+            self.assertIn("Antigravity", t1["spoken_reply"])
+            open_app_mock.assert_not_called()
+            t1_done = ctrl.execute_pending_hud_action(t1["pending_action_id"])
+            self.assertTrue(t1_done["ok"])
+            open_app_mock.assert_called_once_with("antigravity", new_window=True)
+            self.assertIn("Done", t1_done["spoken_reply"])
+
+            # Task 2: "open project folder track QA" -> Speak FIRST, then open project
+            t2 = ctrl.handle_hud_command("open project folder track QA", from_voice=True, defer_execution=True)
+            self.assertTrue(t2["pending_action_id"])
+            open_proj_mock.assert_not_called()
+            t2_done = ctrl.execute_pending_hud_action(t2["pending_action_id"])
+            self.assertTrue(t2_done["ok"])
+            open_proj_mock.assert_called_once_with("track QA", app_name="antigravity", new_window=False)
+            self.assertEqual(t2_done["status"]["last_project"], "trackqa")
+
+            # Task 3: "open chat panel" -> Standalone task, Speak FIRST, then open panel
+            t3 = ctrl.handle_hud_command("open chat panel", from_voice=True, defer_execution=True)
+            self.assertEqual(t3["action"], "open_chat_panel")
+            self.assertTrue(t3["pending_action_id"])
+            open_chat_mock.assert_not_called()
+            t3_done = ctrl.execute_pending_hud_action(t3["pending_action_id"])
+            self.assertTrue(t3_done["ok"])
+            open_chat_mock.assert_called_once()
+            self.assertEqual(open_chat_mock.call_args.kwargs["project_hint"], "trackqa")
+
+            # Task 4a: "type this prompt" -> DeeDee asks "Okay Tester, what's your prompt?"
+            t4a = ctrl.handle_hud_command("type this prompt", from_voice=True, defer_execution=True)
+            self.assertEqual(t4a["action"], "await_prompt")
+            self.assertEqual(t4a["pending_action_id"], "")
+            self.assertTrue(t4a["expecting_long_speech"])
+            self.assertIn("what's your prompt", t4a["spoken_reply"].lower())
+
+            # Task 4b: Dictated coding prompt -> Speak FIRST, then paste WITHOUT toggling Ctrl+L closed!
+            t4b = ctrl.handle_hud_command("Fix the login bug in auth.py", from_voice=True, defer_execution=True)
+            self.assertEqual(t4b["action"], "send_ai_prompt")
+            self.assertTrue(t4b["pending_action_id"])
+            prompt_mock.assert_not_called()
+            t4b_done = ctrl.execute_pending_hud_action(t4b["pending_action_id"])
+            self.assertTrue(t4b_done["ok"])
+            prompt_mock.assert_called_once()
+            self.assertEqual(prompt_mock.call_args.args[0], "Fix the login bug in auth.py")
+            self.assertFalse(prompt_mock.call_args.kwargs["open_panel"])
+            self.assertIn("Prompt sent", t4b_done["spoken_reply"])
+
+            # Cancel during awaiting_prompt clears prompt state cleanly
+            t_ask = ctrl.handle_hud_command("kung naka open na, type this prompt", from_voice=True, defer_execution=True)
+            self.assertEqual(t_ask["action"], "await_prompt")
+            t_cancel = ctrl.handle_hud_command("cancel", from_voice=True, defer_execution=True)
+            self.assertEqual(t_cancel["action"], "none")
+            self.assertIn("cancelled", t_cancel["spoken_reply"].lower())
+            self.assertEqual(prompt_mock.call_count, 1)
+
+            # Direct short project open ("open trackqa") also routes to open_project
+            t_short = ctrl.handle_hud_command("open trackqa", from_voice=True, defer_execution=True)
+            self.assertEqual(t_short["action"], "open_project")
+
+            # Status speaks real PC status aloud
+            t_st = ctrl.handle_hud_command("status", from_voice=True, defer_execution=True)
+            self.assertIn("online and ready", t_st["spoken_reply"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

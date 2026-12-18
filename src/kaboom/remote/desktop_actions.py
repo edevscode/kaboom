@@ -54,6 +54,8 @@ _APP_ALIASES: dict[str, str] = {
     "anti-gravity": "antigravity",
     "entigravity": "antigravity",
     "enti gravity": "antigravity",
+    "auntie gravity": "antigravity",
+    "and gravity": "antigravity",
     "ide": "antigravity",
     "vscode": "vscode",
     "vs code": "vscode",
@@ -626,19 +628,61 @@ def focus_window(hwnd: int) -> bool:
             _user32.AttachThreadInput(my_tid, fg_tid, False)
 
 
+def open_ai_chat_panel(
+    app_name: str = "antigravity",
+    project_hint: str = "",
+    shortcut: str = "ctrl+l",
+    window_finder: Callable[[str, str], Optional[winapi.WindowInfo]] = find_target_app_window,
+    focus_fn: Callable[[int], bool] = focus_window,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DesktopActionResult:
+    """Focus the target IDE window and open/focus its AI chat panel (one standalone task)."""
+    key = normalize_app_key(app_name) or "antigravity"
+    win = window_finder(key, project_hint)
+    if win is None:
+        label = "Antigravity" if key == "antigravity" else key.title()
+        return DesktopActionResult(
+            ok=False,
+            summary=f"I couldn't find an open {label} window right now. Ask me to open {label} first!",
+            detail="window not found",
+            app_canonical=key,
+        )
+
+    focus_fn(win.hwnd)
+    sleep_fn(0.25)
+
+    if not key_combo_fn(parse_shortcut_vks(shortcut)):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't open the AI chat panel (is the PC locked?).",
+            detail="sendinput shortcut failed",
+            app_canonical=key,
+        )
+
+    label = "Antigravity" if key == "antigravity" else key.title()
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! The chat panel is open in {label}. Ready for your prompt.",
+        detail=f"focused hwnd={win.hwnd}, shortcut={shortcut}",
+        app_canonical=key,
+    )
+
+
 def send_prompt_to_ai_chat(
     prompt_text: str,
     app_name: str = "antigravity",
     project_hint: str = "",
     shortcut: str = "ctrl+l",
     submit: bool = True,
+    open_panel: bool = True,
     window_finder: Callable[[str, str], Optional[winapi.WindowInfo]] = find_target_app_window,
     focus_fn: Callable[[int], bool] = focus_window,
     clipboard_fn: Callable[[str], bool] = _set_clipboard_unicode_text,
     key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> DesktopActionResult:
-    """Focus the target IDE window, open AI chat panel, paste prompt text, and press Enter."""
+    """Focus the target IDE window, optionally open AI chat panel, paste prompt text, and press Enter."""
     clean_prompt = (prompt_text or "").strip()
     if not clean_prompt:
         return DesktopActionResult(ok=False, summary="You didn't give me a prompt to type yet.")
@@ -649,7 +693,7 @@ def send_prompt_to_ai_chat(
         label = "Antigravity" if key == "antigravity" else key.title()
         return DesktopActionResult(
             ok=False,
-            summary=f"I couldn't find an open {label} window right now. Tell me to open {label} first!",
+            summary=f"I couldn't find an open {label} window right now. Ask me to open {label} first!",
             detail="window not found",
             app_canonical=key,
         )
@@ -657,15 +701,16 @@ def send_prompt_to_ai_chat(
     focus_fn(win.hwnd)
     sleep_fn(0.25)
 
-    # Open / focus the AI chat panel (default Ctrl+L)
-    if not key_combo_fn(parse_shortcut_vks(shortcut)):
-        return DesktopActionResult(
-            ok=False,
-            summary="Couldn't send the AI chat shortcut to the window (is the PC locked?).",
-            detail="sendinput shortcut failed",
-            app_canonical=key,
-        )
-    sleep_fn(0.45)
+    # Only toggle the AI chat shortcut when explicitly requested so an already-open chat panel is never closed
+    if open_panel:
+        if not key_combo_fn(parse_shortcut_vks(shortcut)):
+            return DesktopActionResult(
+                ok=False,
+                summary="Couldn't send the AI chat shortcut to the window (is the PC locked?).",
+                detail="sendinput shortcut failed",
+                app_canonical=key,
+            )
+        sleep_fn(0.45)
 
     if not clipboard_fn(clean_prompt):
         return DesktopActionResult(
@@ -690,6 +735,7 @@ def send_prompt_to_ai_chat(
     label = "Antigravity" if key == "antigravity" else key.title()
     return DesktopActionResult(
         ok=True,
-        summary=f"Sent your prompt to {label}'s AI chat panel.",
+        summary=f"Done! I sent your prompt to {label}'s chat panel.",
+        detail=f"focused hwnd={win.hwnd}, chars={len(clean_prompt)}, open_panel={open_panel}",
         app_canonical=key,
     )

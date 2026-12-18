@@ -22,6 +22,7 @@ from kaboom.remote.assistant import DeeDeeAssistant
 from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_config, redact_token
 from kaboom.remote.desktop_actions import (
     DesktopActionResult,
+    open_ai_chat_panel,
     open_application,
     open_project_folder,
     send_prompt_to_ai_chat,
@@ -186,6 +187,7 @@ class KaboomRemoteController:
         assistant: Optional[DeeDeeAssistant] = None,
         open_app_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_project_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        open_chat_fn: Optional[Callable[..., DesktopActionResult]] = None,
         send_ai_prompt_fn: Optional[Callable[..., DesktopActionResult]] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
     ) -> None:
@@ -206,6 +208,7 @@ class KaboomRemoteController:
         self._capture_screen_fn: Callable[[], CapturedFrame] = capture_screen_fn or capture_screen_png
         self._open_app_fn: Callable[..., DesktopActionResult] = open_app_fn or open_application
         self._open_project_fn: Callable[..., DesktopActionResult] = open_project_fn or open_project_folder
+        self._open_chat_fn: Callable[..., DesktopActionResult] = open_chat_fn or open_ai_chat_panel
         self._send_ai_prompt_fn: Callable[..., DesktopActionResult] = send_ai_prompt_fn or send_prompt_to_ai_chat
         self._tts_fn: Callable[[str], bytes] = tts_fn or synthesize_wav_bytes
         self._live_interval_seconds = max(0.05, float(live_interval_seconds))
@@ -239,6 +242,7 @@ class KaboomRemoteController:
         self._pending_confirm_visual: Optional[bool] = None
         self._hud_last_reply: str = ""
         self._hud_live_requested: Optional[bool] = None
+        self._pending_hud_action: Optional[dict[str, Any]] = None
         self._cancel_shutdown_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
 
@@ -346,6 +350,7 @@ class KaboomRemoteController:
         audio_bytes: bytes,
         mime_type: str,
         require_wake_word: bool = False,
+        defer_execution: bool = False,
     ) -> dict[str, Any]:
         """Transcribe voice audio uploaded from the Web HUD and execute via DeeDee."""
         self._maybe_reload_voice_config()
@@ -364,6 +369,8 @@ class KaboomRemoteController:
                 "ignored": False,
                 "show_live": None,
                 "continue_listening": False,
+                "expecting_long_speech": False,
+                "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
 
@@ -391,6 +398,8 @@ class KaboomRemoteController:
                     "ignored": True,
                     "show_live": None,
                     "continue_listening": True,
+                    "expecting_long_speech": False,
+                    "pending_action_id": "",
                     "status": self.get_hud_status_dict(),
                 }
             reply = "Sorry, I had trouble hearing that. Could you say it again?"
@@ -404,6 +413,8 @@ class KaboomRemoteController:
                 "ignored": False,
                 "show_live": None,
                 "continue_listening": True,
+                "expecting_long_speech": False,
+                "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
 
@@ -417,6 +428,8 @@ class KaboomRemoteController:
                 "ignored": True,
                 "show_live": None,
                 "continue_listening": True,
+                "expecting_long_speech": False,
+                "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
 
@@ -424,8 +437,18 @@ class KaboomRemoteController:
             transcript.strip(),
             from_voice=True,
             require_wake_word=require_wake_word,
+            defer_execution=defer_execution,
         )
         result["transcript"] = transcript.strip()
+        preview = redact_token(transcript.strip()[:80], self.config.bot_token, (self.config.groq_api_key,))
+        self.logger.info(
+            "HUD voice turn: standby=%s, heard=%r, action=%s, deferred=%s, ignored=%s",
+            require_wake_word,
+            preview,
+            result.get("action"),
+            bool(result.get("pending_action_id")),
+            bool(result.get("ignored")),
+        )
         return result
 
     def _execute_desktop_assistant_action(
@@ -439,7 +462,7 @@ class KaboomRemoteController:
             new_win = bool(params.get("new_window", True))
             res = self._open_app_fn(app_name, new_window=new_win)
             if res.ok and res.app_canonical:
-                self._assistant.note_action_context(app=res.app_canonical)
+                self._assistant.note_action_context(app=res.app_canonical, chat_panel_open=False)
             return res
 
         if action == "open_project":
@@ -453,6 +476,21 @@ class KaboomRemoteController:
                     app=res.app_canonical or app_name,
                     project_name=folder_name,
                     project_path=res.resolved_path or "",
+                    chat_panel_open=False,
+                )
+            return res
+
+        if action == "open_chat_panel":
+            app_name = str(params.get("app") or self._assistant.memory.last_app or "antigravity")
+            res = self._open_chat_fn(
+                app_name=app_name,
+                project_hint=self._assistant.memory.last_project_name,
+                shortcut=self.config.ai_chat_shortcut,
+            )
+            if res.ok:
+                self._assistant.note_action_context(
+                    app=res.app_canonical or app_name,
+                    chat_panel_open=True,
                 )
             return res
 
@@ -460,21 +498,257 @@ class KaboomRemoteController:
             prompt_txt = str(params.get("prompt") or "").strip()
             app_name = str(params.get("app") or self._assistant.memory.last_app or "antigravity")
             submit = bool(params.get("submit", True))
-            return self._send_ai_prompt_fn(
-                prompt_txt,
-                app_name=app_name,
-                project_hint=self._assistant.memory.last_project_name,
-                shortcut=self.config.ai_chat_shortcut,
-                submit=submit,
-            )
+            open_panel = bool(params.get("open_panel", True))
+            kwargs: dict[str, Any] = {
+                "app_name": app_name,
+                "project_hint": self._assistant.memory.last_project_name,
+                "shortcut": self.config.ai_chat_shortcut,
+                "submit": submit,
+            }
+            if self._send_ai_prompt_fn is send_prompt_to_ai_chat or not open_panel:
+                kwargs["open_panel"] = open_panel
+            res = self._send_ai_prompt_fn(prompt_txt, **kwargs)
+            if res.ok:
+                self._assistant.note_action_context(
+                    app=res.app_canonical or app_name,
+                    chat_panel_open=True,
+                )
+            return res
 
         return DesktopActionResult(ok=False, summary="Unsupported desktop action.")
+
+    def _build_desktop_done_reply(
+        self,
+        action: str,
+        params: dict[str, Any],
+        res: DesktopActionResult,
+    ) -> str:
+        """Return a crisp spoken confirmation after executing one desktop/IDE task."""
+        if not res.ok:
+            return res.summary
+        if action == "open_app":
+            app_key = res.app_canonical or str(params.get("app") or "antigravity")
+            label = "Antigravity" if app_key == "antigravity" else app_key.title()
+            return f"Done! {label} is open. What's next?"
+        if action == "open_project":
+            proj = Path(res.resolved_path).name if res.resolved_path else str(params.get("project") or "the project")
+            ide_key = res.app_canonical or str(params.get("app") or "antigravity")
+            ide_label = "Antigravity" if ide_key == "antigravity" else ide_key.title()
+            return f"Done! Opened {proj} in {ide_label}. What's next?"
+        if action == "open_chat_panel":
+            return res.summary
+        if action == "send_ai_prompt":
+            return "Prompt sent! What would you like to do next?"
+        return res.summary or "Done!"
+
+    def _build_spoken_status_summary(self) -> str:
+        """Build a concise, natural spoken status report for voice-first playback."""
+        with self._state_lock:
+            busy = self._busy_action
+        state_str = f"currently running {busy}" if busy else "online and ready"
+        snap_part = "No workspace snapshot saved yet."
+        try:
+            snap, _ = load_snapshot(snapshot_path=self.snapshot_path)
+            app_count = len(snap.applications)
+            snap_part = f"Your latest snapshot has {app_count} {'app' if app_count == 1 else 'apps'}."
+        except (FileNotFoundError, SnapshotValidationError):
+            pass
+        return f"Your PC is {state_str}, uptime {_format_uptime()}. {snap_part}"
+
+    def _run_hud_dry_run_spoken(self, kind: str) -> str:
+        """Run a safe read-only Rest Well or Wake Up preview and return a spoken summary."""
+        if kind == "dry_run_rest_well":
+            try:
+                user_apps, _, _ = discover_user_applications(logger=self.logger)
+                temp_report = clean_temp_directories(dry_run=True, logger=self.logger)
+                n_apps = len(user_apps)
+                freed = format_bytes(temp_report.bytes_freed)
+                return (
+                    f"Rest Well preview: {n_apps} open {'app' if n_apps == 1 else 'apps'} would be saved and closed, "
+                    f"and about {freed} of temporary files would be cleaned. Nothing was touched."
+                )
+            except Exception as exc:
+                self.logger.warning("HUD dry_run_rest_well failed: %s", exc)
+                return "Sorry, I couldn't complete the Rest Well preview right now."
+
+        try:
+            snap, _ = load_snapshot(snapshot_path=self.snapshot_path, logger=self.logger)
+            n_apps = len(snap.applications)
+            return f"Wake Up preview: your latest snapshot has {n_apps} {'app' if n_apps == 1 else 'apps'} ready to restore."
+        except FileNotFoundError:
+            return "No workspace snapshot found yet. Run Rest Well first."
+        except SnapshotValidationError:
+            return "Your saved workspace snapshot looks invalid. Run Rest Well to create a fresh one."
+
+    def _queue_pending_hud_action(
+        self,
+        action: str,
+        params: dict[str, Any],
+        show_live: Optional[bool],
+    ) -> str:
+        """Store one deferred action so DeeDee speaks her reply BEFORE running it on the PC."""
+        action_id = secrets.token_hex(8)
+        with self._state_lock:
+            self._pending_hud_action = {
+                "id": action_id,
+                "action": action,
+                "params": dict(params),
+                "show_live": show_live,
+                "expires": time.monotonic() + 30.0,
+            }
+        return action_id
+
+    def execute_pending_hud_action(self, action_id: str) -> dict[str, Any]:
+        """Execute a previously announced single task right after DeeDee finishes speaking."""
+        now = time.monotonic()
+        pending: Optional[dict[str, Any]] = None
+        with self._state_lock:
+            item = self._pending_hud_action
+            if item is not None and item.get("id") == action_id and now <= float(item.get("expires", 0.0)):
+                pending = item
+                self._pending_hud_action = None
+
+        if pending is None:
+            return {
+                "ok": False,
+                "spoken_reply": "",
+                "action": "none",
+                "awake": True,
+                "continue_listening": True,
+                "show_live": None,
+                "status": self.get_hud_status_dict(),
+            }
+
+        action = str(pending["action"])
+        params = dict(pending.get("params") or {})
+        live_flag: Optional[bool] = pending.get("show_live")
+
+        if action in ("open_app", "open_project", "open_chat_panel", "send_ai_prompt"):
+            res = self._execute_desktop_assistant_action(action, params)
+            done_spoken = self._build_desktop_done_reply(action, params, res)
+            self._set_hud_reply(done_spoken)
+            return {
+                "ok": res.ok,
+                "spoken_reply": done_spoken,
+                "action": action,
+                "awake": True,
+                "continue_listening": True,
+                "show_live": live_flag,
+                "status": self.get_hud_status_dict(),
+            }
+
+        if action == "wake_up":
+            busy_name: Optional[str] = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Wake Up"
+            if busy_name is not None:
+                msg = f"I'm currently busy running {busy_name}."
+                return {
+                    "ok": False,
+                    "spoken_reply": msg,
+                    "action": action,
+                    "awake": True,
+                    "continue_listening": True,
+                    "show_live": live_flag,
+                    "status": self.get_hud_status_dict(),
+                }
+            msg_id = self._safe_send(f"🔄 Running KABOOM Wake Up on {self.hostname}...", reply_markup=None)
+            self._start_worker(target=self._run_wake_up_worker, args=(msg_id, False, False))
+            return {
+                "ok": True,
+                "spoken_reply": "",
+                "action": action,
+                "awake": True,
+                "continue_listening": True,
+                "show_live": live_flag,
+                "status": self.get_hud_status_dict(),
+            }
+
+        if action in ("dry_run_rest_well", "dry_run_wake_up"):
+            summary = self._run_hud_dry_run_spoken(action)
+            self._set_hud_reply(summary)
+            return {
+                "ok": True,
+                "spoken_reply": summary,
+                "action": action,
+                "awake": True,
+                "continue_listening": True,
+                "show_live": live_flag,
+                "status": self.get_hud_status_dict(),
+            }
+
+        if action == "confirm":
+            expired = False
+            busy_name = None
+            with self._state_lock:
+                expected = self._pending_confirm_nonce
+                expires = self._pending_confirm_expires
+                self._pending_confirm_nonce = None
+                self._pending_confirm_expires = 0.0
+                self._pending_confirm_visual = None
+                if not expected or now > expires:
+                    expired = True
+                elif self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Rest Well"
+                    self._cancel_shutdown_event.clear()
+            if expired:
+                msg = "That confirmation expired. Say Rest Well again if you still want to shut down."
+                return {
+                    "ok": False,
+                    "spoken_reply": msg,
+                    "action": action,
+                    "awake": True,
+                    "continue_listening": True,
+                    "show_live": live_flag,
+                    "status": self.get_hud_status_dict(),
+                }
+            if busy_name is not None:
+                msg = f"I'm currently busy running {busy_name}."
+                return {
+                    "ok": False,
+                    "spoken_reply": msg,
+                    "action": action,
+                    "awake": True,
+                    "continue_listening": True,
+                    "show_live": live_flag,
+                    "status": self.get_hud_status_dict(),
+                }
+            msg_id = self._safe_send(
+                f"🔄 Starting KABOOM - Rest Well on {self.hostname}...",
+                reply_markup=build_cancel_shutdown_keyboard(),
+            )
+            self._start_worker(target=self._run_rest_well_worker, args=(msg_id, False))
+            return {
+                "ok": True,
+                "spoken_reply": "",
+                "action": action,
+                "awake": True,
+                "continue_listening": True,
+                "show_live": live_flag,
+                "status": self.get_hud_status_dict(),
+            }
+
+        return {
+            "ok": False,
+            "spoken_reply": "",
+            "action": action,
+            "awake": True,
+            "continue_listening": True,
+            "show_live": live_flag,
+            "status": self.get_hud_status_dict(),
+        }
 
     def handle_hud_command(
         self,
         text: str,
         from_voice: bool = False,
         require_wake_word: bool = False,
+        defer_execution: bool = False,
     ) -> dict[str, Any]:
         """Process a two-way conversational turn from the DeeDee Voice HUD."""
         self._maybe_reload_voice_config()
@@ -504,6 +778,8 @@ class KaboomRemoteController:
                 "ignored": True,
                 "show_live": None,
                 "continue_listening": True,
+                "expecting_long_speech": False,
+                "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
 
@@ -513,6 +789,7 @@ class KaboomRemoteController:
             live_flag: Optional[bool] = show_live_out,
             keep_listening: bool = turn.continue_listening,
             awake_flag: bool = turn.awake,
+            pending_action_id: str = "",
         ) -> dict[str, Any]:
             final_spoken = spoken_text if spoken_text is not None else spoken
             self._set_hud_reply(reply_text)
@@ -525,19 +802,24 @@ class KaboomRemoteController:
                 "ignored": False,
                 "show_live": live_flag,
                 "continue_listening": keep_listening,
+                "expecting_long_speech": bool(turn.expecting_long_speech),
+                "pending_action_id": pending_action_id,
                 "status": self.get_hud_status_dict(),
             }
 
-        # Pure conversation / greeting / Q&A / pause listening
-        if action in ("none", "stop_conversation"):
+        # Pure conversation / greeting / prompt question ("Okay, what's your prompt?") / standby
+        if action in ("none", "stop_conversation", "await_prompt"):
             return _finish(f"{prefix}{spoken}", spoken_text=spoken)
 
-        # Program Assistant Actions (Antigravity window / Project folder / AI Chat Prompt)
-        if action in ("open_app", "open_project", "send_ai_prompt"):
+        # Program Assistant Actions (One Task At A Time: open_app / open_project / open_chat_panel / send_ai_prompt)
+        if action in ("open_app", "open_project", "open_chat_panel", "send_ai_prompt"):
             live_flag = True if self._should_show_live_for_action(turn.show_live) else turn.show_live
             if live_flag:
                 with self._state_lock:
                     self._hud_live_requested = True
+            if defer_execution:
+                action_id = self._queue_pending_hud_action(action, turn.params, live_flag)
+                return _finish(f"{prefix}{spoken}", spoken_text=spoken, live_flag=live_flag, pending_action_id=action_id)
             res = self._execute_desktop_assistant_action(action, turn.params)
             if res.ok:
                 return _finish(f"{prefix}✅ {spoken}", spoken_text=spoken, live_flag=live_flag)
@@ -551,6 +833,7 @@ class KaboomRemoteController:
                 self._pending_confirm_nonce = None
                 self._pending_confirm_expires = 0.0
                 self._pending_confirm_visual = None
+                self._pending_hud_action = None
             if active == "Rest Well":
                 self._cancel_shutdown_event.set()
                 return _finish(f"{prefix}🛑 {spoken}")
@@ -559,9 +842,28 @@ class KaboomRemoteController:
             return _finish(f"{prefix}{spoken}")
 
         if action == "confirm":
+            if defer_execution:
+                with self._state_lock:
+                    expected = self._pending_confirm_nonce
+                    expires = self._pending_confirm_expires
+                    confirm_visual = self._pending_confirm_visual
+                    busy_name = self._busy_action
+                if not expected or now > expires:
+                    msg = "There's no pending Rest Well confirmation right now, or it expired. Say Rest Well first."
+                    return _finish(f"{prefix}{msg}", spoken_text=msg)
+                if busy_name is not None:
+                    msg = f"I'm currently busy running {busy_name}."
+                    return _finish(f"{prefix}⏳ {msg}", spoken_text=msg)
+                live_flag = True if self._should_show_live_for_action(confirm_visual) else None
+                if live_flag:
+                    with self._state_lock:
+                        self._hud_live_requested = True
+                action_id = self._queue_pending_hud_action("confirm", {}, live_flag)
+                return _finish(f"{prefix}🔄 {spoken}", live_flag=live_flag, pending_action_id=action_id)
+
             expired = False
-            busy_name: Optional[str] = None
-            confirm_visual: Optional[bool] = None
+            busy_name = None
+            confirm_visual = None
             with self._state_lock:
                 expected = self._pending_confirm_nonce
                 expires = self._pending_confirm_expires
@@ -611,6 +913,19 @@ class KaboomRemoteController:
             return _finish(f"{prefix}⚠️ {spoken}", live_flag=live_flag)
 
         if action == "wake_up":
+            live_flag = True if self._should_show_live_for_action(turn.show_live) else None
+            if defer_execution:
+                with self._state_lock:
+                    busy_name = self._busy_action
+                if busy_name is not None:
+                    msg = f"I'm currently busy running {busy_name}."
+                    return _finish(f"{prefix}⏳ {msg}", spoken_text=msg)
+                if live_flag:
+                    with self._state_lock:
+                        self._hud_live_requested = True
+                action_id = self._queue_pending_hud_action("wake_up", {}, live_flag)
+                return _finish(f"{prefix}🔄 {spoken}", live_flag=live_flag, pending_action_id=action_id)
+
             busy_name = None
             with self._state_lock:
                 if self._busy_action is not None:
@@ -620,7 +935,6 @@ class KaboomRemoteController:
             if busy_name is not None:
                 msg = f"I'm currently busy running {busy_name}."
                 return _finish(f"{prefix}⏳ {msg}", spoken_text=msg)
-            live_flag = True if self._should_show_live_for_action(turn.show_live) else None
             if live_flag:
                 with self._state_lock:
                     self._hud_live_requested = True
@@ -629,6 +943,9 @@ class KaboomRemoteController:
             return _finish(f"{prefix}🔄 {spoken}", live_flag=live_flag)
 
         if action == "dry_run_rest_well":
+            if defer_execution:
+                action_id = self._queue_pending_hud_action("dry_run_rest_well", {}, None)
+                return _finish(f"{prefix}🔄 {spoken}", pending_action_id=action_id)
             busy_name = None
             with self._state_lock:
                 if self._busy_action is not None:
@@ -642,6 +959,9 @@ class KaboomRemoteController:
             return _finish(f"{prefix}🔄 {spoken}")
 
         if action == "dry_run_wake_up":
+            if defer_execution:
+                action_id = self._queue_pending_hud_action("dry_run_wake_up", {}, None)
+                return _finish(f"{prefix}🔄 {spoken}", pending_action_id=action_id)
             busy_name = None
             with self._state_lock:
                 if self._busy_action is not None:
@@ -670,7 +990,11 @@ class KaboomRemoteController:
                 self._hud_live_requested = False
             return _finish(f"{prefix}🙈 {spoken}", live_flag=False)
 
-        if action in ("status", "menu", "dry_run_menu"):
+        if action == "status":
+            spoken_status = self._build_spoken_status_summary()
+            return _finish(f"{prefix}{self.build_status_text()}", spoken_text=spoken_status)
+
+        if action in ("menu", "dry_run_menu"):
             return _finish(f"{prefix}{self.build_status_text()}", spoken_text=spoken)
 
         return _finish(f"{prefix}{spoken}")

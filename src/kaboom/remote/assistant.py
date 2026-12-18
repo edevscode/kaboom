@@ -32,6 +32,8 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "none",
         "open_app",
         "open_project",
+        "open_chat_panel",
+        "await_prompt",
         "send_ai_prompt",
         "rest_well",
         "confirm",
@@ -62,6 +64,7 @@ class AssistantTurnResult:
     continue_listening: bool = True
     awake: bool = True
     ignored: bool = False
+    expecting_long_speech: bool = False
     display_reply: str = ""
 
     @property
@@ -77,6 +80,8 @@ class ConversationMemory:
     last_app: str = "antigravity"
     last_project_name: str = ""
     last_project_path: str = ""
+    chat_panel_open: bool = False
+    awaiting_prompt: bool = False
     turns: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=20))
 
     def record(self, user_text: str, assistant_text: str) -> None:
@@ -116,43 +121,103 @@ _WHO_ARE_YOU_RE = re.compile(
     re.IGNORECASE,
 )
 
-# AI chat panel prompt patterns (checked before generic open_app!)
-_AI_PROMPT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"(?:open|focus|go\s+to|buksan)?.*?\b(?:ai\s*chat(?:\s*panel|\s*box)?|chat\s*panel|chat\s*box)\b.*?"
-        r"\b(?:type|write|send|enter|put|ask|input|lagay)\b(?:\s+(?:this|the))?(?:\s+prompt)?[\s:,\-\"'\u201c\u201d]+(.+)",
-        re.IGNORECASE,
+# AI chat panel & prompt patterns (step-by-step workflow: open chat panel -> ask prompt -> send prompt)
+_OPEN_CHAT_ONLY_RE = re.compile(
+    r"\b(?:open|buksan|focus|go\s+to|show|pull\s+up)\b\s+(?:the\s+|my\s+)?(?:ai\s+)?(?:chat\s*(?:panel|box|window)?|agent\s*(?:panel|chat))\b",
+    re.IGNORECASE,
+)
+
+# Request to type a prompt WITHOUT providing the prompt text yet -> DeeDee asks "Okay, what's your prompt?"
+_ASK_PROMPT_RE = re.compile(
+    r"^(?:(?:if\s+it'?s\s+(?:already\s+)?open|kung\s+naka\s*open\s+na|it'?s\s+(?:already\s+)?open)[\s,]*)*"
+    r"(?:can\s+you\s+|please\s+|i\s+want\s+to\s+|let'?s\s+|paki\s*)?"
+    r"(?:type|write|send|enter|put|input|give|lagay)\s+"
+    r"(?:(?:on|in|into|to|sa)\s+(?:the\s+)?(?:ai\s*)?(?:chat(?:\s*(?:panel|box))?)\s+)?"
+    r"(?:this\s+|a\s+|the\s+|my\s+|ng\s+)?prompt(?:\s+(?:on|in|into|to|sa)\s+(?:the\s+)?(?:ai\s*)?(?:chat(?:\s*(?:panel|box))?))?(?:\s+(?:please|pls|na))?"
+    r"[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+_CANCEL_PROMPT_RE = re.compile(
+    r"^(?:cancel|never\s*mind|nevermind|stop|abort|wag\s+na|huwag\s+na|hindi\s+na|skip)[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Combined prompt WITH inline prompt text
+_AI_PROMPT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
+    (
+        re.compile(
+            r"(?:open|buksan)\s+(?:the\s+)?(?:ai\s*)?(?:chat(?:\s*(?:panel|box))?)\b.*?"
+            r"\b(?:type|write|send|enter|put|ask|input|lagay)\b(?:\s+(?:this|the|a))?(?:\s+prompt)?[\s:,\-\"'\u201c\u201d]+(.+)",
+            re.IGNORECASE,
+        ),
+        True,
     ),
-    re.compile(
-        r"\b(?:type|write|send|enter|put|input)\b\s+(?:on|in|into|to|sa)\s+(?:the\s+)?(?:ai\s*chat(?:\s*panel|\s*box)?|chat\s*panel|chat\s*box)"
-        r"(?:\s+(?:this|the))?(?:\s+prompt)?[\s:,\-\"'\u201c\u201d]+(.+)",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:type|write|send|enter|put|input)\b\s+(?:on|in|into|to|sa)\s+(?:the\s+)?(?:ai\s*)?(?:chat(?:\s*(?:panel|box))?)"
+            r"(?:\s+(?:this|the|a))?(?:\s+prompt)?[\s:,\-\"'\u201c\u201d]+(.+)",
+            re.IGNORECASE,
+        ),
+        False,
     ),
-    re.compile(
-        r"\b(?:type|write|send|ask|enter)\b\s+(?:this\s+|the\s+)?prompt[\s:,\-\"'\u201c\u201d]+(.+)",
-        re.IGNORECASE,
+    (
+        re.compile(
+            r"\b(?:type|write|send|ask|enter)\b\s+(?:this\s+|the\s+|a\s+)?prompt[\s:,\-\"'\u201c\u201d]+(.+)",
+            re.IGNORECASE,
+        ),
+        False,
     ),
 )
 
-# Project folder patterns (including forgiving Whisper omissions & commas like "open project folder, trackqa")
+# Project folder patterns (including forgiving Whisper omissions & commas like "open project folder, track QA")
 _PROJECT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?:open|buksan|load|launch|can\s+you(?:\s+open)?)\s+(?:the\s+|my\s+)?(?:project\s+folder|project|folder|repo|repository)[\s,:-]+"
         r"(?:(?:named|called|na)[\s,:-]+)?[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-\s]{0,44}?)[\"'`]?"
-        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|entigravity|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
+        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|entigravity|anti[\s\-]?gravity|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:open|buksan|load)\s+[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-]{1,36})[\"'`]?\s+(?:project\s+folder|project|folder|repo)"
-        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|entigravity|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
+        r"(?:open|buksan|load)\s+[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-\s]{1,36}?)[\"'`]?\s+(?:project\s+folder|project|folder|repo)"
+        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|entigravity|anti[\s\-]?gravity|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
         re.IGNORECASE,
     ),
 )
 
-# Application launch patterns
+# Direct short project launch ("open trackqa" / "open track QA" when not a known app/screen/chat)
+_DIRECT_OPEN_TARGET_RE = re.compile(
+    r"^(?:open|buksan|load)\s+(?:the\s+|my\s+)?[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-\s]{1,32}?)[\"'`]?(?:[\s,.!?]*)$",
+    re.IGNORECASE,
+)
+_NON_PROJECT_OPEN_WORDS: frozenset[str] = frozenset(
+    {
+        "chat",
+        "chat panel",
+        "ai chat",
+        "ai chat panel",
+        "screen",
+        "live",
+        "live screen",
+        "live view",
+        "menu",
+        "status",
+        "apps",
+        "my apps",
+        "workspace",
+        "my workspace",
+        "browser",
+        "tabs",
+        "window",
+        "another window",
+    }
+)
+
+# Application launch patterns (includes phonetic Whisper spellings of Antigravity)
 _OPEN_APP_RE = re.compile(
-    r"\b(?:open|launch|start|buksan)\b\s+(?:up\s+)?(?:(a|an|another|new)\s+)?"
-    r"(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|enti[\s\-]?gravity|vs\s*code|vscode|visual\s+studio\s+code|cursor|windsurf|"
+    r"\b(?:open|launch|start|buksan)\b\s+(?:up\s+)?(?:(a|an|another|new|the)\s+)?"
+    r"(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|enti[\s\-]?gravity|auntie\s+gravity|and\s+gravity|"
+    r"vs\s*code|vscode|visual\s+studio\s+code|cursor|windsurf|"
     r"google\s+chrome|chrome|microsoft\s+edge|edge|firefox|notepad|windows\s+terminal|terminal|"
     r"file\s+explorer|explorer|spotify|discord)\b(?:\s+window)?",
     re.IGNORECASE,
@@ -320,7 +385,13 @@ class DeeDeeAssistant:
     def _owner_suffix(self) -> str:
         return f" {self.owner_name}" if self.owner_name else ""
 
-    def note_action_context(self, app: str = "", project_name: str = "", project_path: str = "") -> None:
+    def note_action_context(
+        self,
+        app: str = "",
+        project_name: str = "",
+        project_path: str = "",
+        chat_panel_open: Optional[bool] = None,
+    ) -> None:
         with self._lock:
             if app:
                 self.memory.last_app = app
@@ -328,6 +399,8 @@ class DeeDeeAssistant:
                 self.memory.last_project_name = project_name
             if project_path:
                 self.memory.last_project_path = project_path
+            if chat_panel_open is not None:
+                self.memory.chat_panel_open = bool(chat_panel_open)
 
     def build_greeting(self) -> str:
         who = self._owner_suffix()
@@ -379,6 +452,28 @@ class DeeDeeAssistant:
                     continue_listening=True,
                 )
 
+        # 0. Interactive two-turn prompt dictation: if DeeDee just asked "Okay, what's your prompt?"
+        with self._lock:
+            waiting_for_prompt = self.memory.awaiting_prompt
+            mem_app = self.memory.last_app or "antigravity"
+        if waiting_for_prompt and not require_wake_word:
+            with self._lock:
+                self.memory.awaiting_prompt = False
+            if _CANCEL_PROMPT_RE.match(clean_body or raw):
+                reply = f"Okay{who}, cancelled the prompt. What would you like to do next?"
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=True)
+            prompt_payload = _clean_prompt_value(raw)
+            reply = f"Got it{who}, typing your prompt into the chat panel now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="send_ai_prompt",
+                params={"prompt": prompt_payload, "app": mem_app, "submit": True, "open_panel": False},
+                show_live=visual_mod,
+                awake=True,
+            )
+
         # 1. Pure wake-name call ("DeeDee", "Hey DeeDee!", "Hi DeeDee") -> Wake & Greet!
         if addressed and not clean_body:
             reply = f"How are you{who}? How may I help you?"
@@ -387,6 +482,8 @@ class DeeDeeAssistant:
 
         # 2. Farewell / dismiss -> politely return to Standby
         if _FAREWELL_RE.match(clean_body):
+            with self._lock:
+                self.memory.awaiting_prompt = False
             reply = f"Alright{who}, going back to standby now. Just call my name whenever you need me!"
             self._remember(raw, reply)
             return AssistantTurnResult(
@@ -396,7 +493,7 @@ class DeeDeeAssistant:
                 awake=False,
             )
 
-        # 3. Safety-first KABOOM intents: cancel / confirm / dry_run / rest_well / wake_up / visual
+        # 3. Safety-first KABOOM intents: cancel / confirm
         plan = self._intent_parser.parse(raw)
         if plan.primary_action == "cancel":
             reply = (
@@ -416,24 +513,57 @@ class DeeDeeAssistant:
             self._remember(raw, reply)
             return AssistantTurnResult(spoken_reply=reply, action="confirm")
 
-        # 4. Program Assistant Actions: AI Chat Prompt -> Project Folder -> Open App
-        #    (Checked BEFORE generic KABOOM fallback so "open Antigravity" / "open trackqa" route here!)
-        for pat in _AI_PROMPT_PATTERNS:
+        # 4. Step-by-Step Program Assistant Workflow (One Clear Task At A Time!):
+        #    4a. Two-turn "type this prompt" (no prompt text yet) -> DeeDee asks "Okay, what's your prompt?"
+        if _ASK_PROMPT_RE.match(clean_body):
+            with self._lock:
+                self.memory.awaiting_prompt = True
+            reply = f"Okay{who}, what's your prompt?"
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="await_prompt",
+                expecting_long_speech=True,
+                show_live=visual_mod,
+            )
+
+        #    4b. Inline prompt WITH prompt text ("type this prompt: ..." or "open chat panel and type this prompt ...")
+        for pat, should_open_panel in _AI_PROMPT_PATTERNS:
             m = pat.search(clean_body)
             if m:
                 prompt_val = _clean_prompt_value(m.group(1))
                 if prompt_val:
                     with self._lock:
                         target_app = self.memory.last_app or "antigravity"
-                    reply = f"Okay{who}, I will open the AI chat panel and send your prompt now."
+                        already_open = self.memory.chat_panel_open
+                    open_now = bool(should_open_panel and not already_open)
+                    reply = (
+                        f"Okay{who}, I will open the AI chat panel and send your prompt now."
+                        if open_now
+                        else f"Okay{who}, I will type your prompt into the chat panel now."
+                    )
                     self._remember(raw, reply)
                     return AssistantTurnResult(
                         spoken_reply=reply,
                         action="send_ai_prompt",
-                        params={"prompt": prompt_val, "app": target_app, "submit": True},
+                        params={"prompt": prompt_val, "app": target_app, "submit": True, "open_panel": open_now},
                         show_live=visual_mod,
                     )
 
+        #    4c. Standalone "open chat panel" / "open AI chat panel"
+        if _OPEN_CHAT_ONLY_RE.search(clean_body):
+            with self._lock:
+                target_app = self.memory.last_app or "antigravity"
+            reply = f"Okay{who}, I will open the AI chat panel now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="open_chat_panel",
+                params={"app": target_app},
+                show_live=visual_mod,
+            )
+
+        #    4d. Open Project Folder ("open project folder trackQA", "open folder trackQA")
         for pat in _PROJECT_PATTERNS:
             m = pat.search(clean_body)
             if m:
@@ -453,13 +583,14 @@ class DeeDeeAssistant:
                     show_live=visual_mod,
                 )
 
+        #    4e. Open Application ("open Antigravity", "open another Antigravity window", etc.)
         m_app = _OPEN_APP_RE.search(clean_body)
         if m_app:
             modifier_word = (m_app.group(1) or "").lower()
             raw_app = m_app.group(2)
             canon = normalize_app_key(raw_app)
             if canon:
-                new_win = modifier_word in ("another", "new", "a", "an", "")
+                new_win = modifier_word in ("another", "new", "a", "an", "the", "")
                 label = "Antigravity" if canon == "antigravity" else canon.title()
                 win_phrase = "another " if modifier_word == "another" else "a new "
                 reply = f"Okay{who}, I will open {win_phrase}{label} window now."
@@ -468,6 +599,23 @@ class DeeDeeAssistant:
                     spoken_reply=reply,
                     action="open_app",
                     params={"app": canon, "new_window": new_win},
+                    show_live=visual_mod,
+                )
+
+        #    4f. Short direct project open ("open trackqa" / "open track QA") when not a known app or KABOOM command
+        m_direct = _DIRECT_OPEN_TARGET_RE.match(clean_body)
+        if m_direct and not (plan.matched and plan.primary_action not in (None, "confirm", "menu")):
+            cand = m_direct.group(1).strip(" .,:;!?")
+            if cand and cand.lower() not in _NON_PROJECT_OPEN_WORDS and normalize_app_key(cand) is None:
+                with self._lock:
+                    target_app = self.memory.last_app or "antigravity"
+                ide_label = "Antigravity" if target_app == "antigravity" else target_app.title()
+                reply = f"Okay{who}, I will open the {cand} project folder inside {ide_label} now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="open_project",
+                    params={"project": cand, "app": target_app, "new_window": False},
                     show_live=visual_mod,
                 )
 
@@ -528,9 +676,9 @@ class DeeDeeAssistant:
 
         # 8. Friendly fallback (still conversational, never robotic!)
         reply = (
-            f"I heard you{who}, though I'm not sure which action you meant yet. "
-            "You can ask me to open Antigravity, open a project folder like trackqa, "
-            "type a prompt into AI chat, show your live screen, or run Wake Up or Rest Well."
+            f"Sorry{who}, I didn't quite catch that. "
+            "You can ask me to open Antigravity, open a project folder, open chat panel, "
+            "type this prompt, or run Status, Dry Run, Wake Up, or Rest Well."
         )
         self._remember(raw, reply)
         return AssistantTurnResult(spoken_reply=reply, action="none")
