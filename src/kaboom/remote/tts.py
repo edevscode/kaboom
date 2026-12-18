@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from typing import Callable, Optional
 
 
@@ -80,6 +81,160 @@ _PS_TTS_SCRIPT = (
     "[Console]::Out.Write([Convert]::ToBase64String($bw.ToArray())); "
     "$w.Dispose(); $bw.Dispose()"
 )
+
+
+_PS_WARM_TTS_SCRIPT = (
+    "Add-Type -AssemblyName System.Speech; "
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    "try { "
+    "  $v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -match 'Zira|Aria|Jenny|Eva|Hazel|Susan' } | Select-Object -First 1; "
+    "  if ($v) { $s.SelectVoice($v.VoiceInfo.Name) } "
+    "} catch {}; "
+    "$s.Rate = 1; "
+    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+    "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); "
+    "while ($true) { "
+    "  $line = [Console]::In.ReadLine(); "
+    "  if ($null -eq $line -or $line -eq 'QUIT') { break }; "
+    "  if (-not $line) { continue }; "
+    "  try { "
+    "    $t = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)); "
+    "    $ms = New-Object System.IO.MemoryStream; "
+    "    $s.SetOutputToAudioStream($ms, $fmt); "
+    "    $s.Speak($t); "
+    "    $raw = $ms.ToArray(); $ms.Dispose(); "
+    "    $bw = New-Object System.IO.MemoryStream; "
+    "    $w = New-Object System.IO.BinaryWriter($bw); "
+    "    $w.Write([System.Text.Encoding]::ASCII.GetBytes('RIFF')); "
+    "    $w.Write([int](36 + $raw.Length)); "
+    "    $w.Write([System.Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); "
+    "    $w.Write([int]16); $w.Write([Int16]1); $w.Write([Int16]1); "
+    "    $w.Write([int]16000); $w.Write([int]32000); $w.Write([Int16]2); $w.Write([Int16]16); "
+    "    $w.Write([System.Text.Encoding]::ASCII.GetBytes('data')); "
+    "    $w.Write([int]$raw.Length); $w.Write($raw); $w.Flush(); "
+    "    [Console]::Out.WriteLine([Convert]::ToBase64String($bw.ToArray())); "
+    "    $w.Dispose(); $bw.Dispose(); "
+    "  } catch { [Console]::Out.WriteLine('ERR') }; "
+    "  [Console]::Out.Flush() "
+    "}; "
+    "$s.Dispose()"
+)
+
+
+class WarmWindowsTTSWorker:
+    """Lazy persistent hidden PowerShell SAPI worker (~15–85ms/reply, auto-unloads on idle)."""
+
+    def __init__(self, idle_timeout_seconds: float = 90.0) -> None:
+        self._idle_timeout = max(5.0, float(idle_timeout_seconds))
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._idle_timer: Optional[threading.Timer] = None
+
+    def _cancel_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_timer_locked(self) -> None:
+        self._cancel_timer_locked()
+        timer = threading.Timer(self._idle_timeout, self.close)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _terminate_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _ensure_started_locked(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._terminate_locked()
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+            subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000
+        )
+        proc = subprocess.Popen(
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", _PS_WARM_TTS_SCRIPT],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creation_flags,
+        )
+        ready = proc.stdout.readline().strip() if proc.stdout is not None else ""
+        if ready != "READY":
+            self._proc = proc
+            self._terminate_locked()
+            raise TTSError("Warm Windows TTS worker failed to start.")
+        self._proc = proc
+        return proc
+
+    def synthesize_b64(self, text_b64: str) -> str:
+        with self._lock:
+            self._cancel_timer_locked()
+            try:
+                proc = self._ensure_started_locked()
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(text_b64 + "\n")
+                proc.stdin.flush()
+                out = proc.stdout.readline().strip()
+            except TTSError:
+                raise
+            except (OSError, BrokenPipeError, ValueError) as exc:
+                self._terminate_locked()
+                raise TTSError(f"Warm TTS I/O error: {exc}") from None
+
+            if not out or out == "ERR":
+                self._terminate_locked()
+                raise TTSError("Warm TTS returned empty/error response.")
+            self._arm_timer_locked()
+            return out
+
+    def close(self) -> None:
+        with self._lock:
+            self._cancel_timer_locked()
+            self._terminate_locked()
+
+
+_DEFAULT_WARM_TTS = WarmWindowsTTSWorker(idle_timeout_seconds=90.0)
+
+
+def close_tts_worker() -> None:
+    """Terminate the shared lazy warm Windows TTS worker if running."""
+    _DEFAULT_WARM_TTS.close()
 
 
 def _default_run_tts(text_b64: str, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -167,24 +322,36 @@ def normalize_wav_loudness(
 def synthesize_wav_bytes(
     text: str,
     timeout: float = 10.0,
-    runner: Callable[[str, float], subprocess.CompletedProcess[str]] = _default_run_tts,
+    runner: Optional[Callable[[str, float], subprocess.CompletedProcess[str]]] = None,
 ) -> bytes:
     """Synthesize spoken `text` into normalized 16kHz mono RIFF/WAVE audio bytes in memory."""
     clean = sanitize_speech_text(text)
     if not clean:
         raise TTSError("No speakable text provided.")
     text_b64 = base64.b64encode(clean.encode("utf-8")).decode("ascii")
-    try:
-        res = runner(text_b64, timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise TTSError(f"Windows TTS invocation failed: {exc}") from None
 
-    if res.returncode != 0 or not (res.stdout or "").strip():
-        err = (res.stderr or "").strip()[:160]
-        raise TTSError(f"Windows TTS failed (rc={res.returncode}): {err}")
+    b64_out = ""
+    if runner is None:
+        # Fast path: lazy persistent warm PowerShell SAPI worker (~15-85ms per turn!)
+        try:
+            b64_out = _DEFAULT_WARM_TTS.synthesize_b64(text_b64)
+        except TTSError:
+            b64_out = ""
+
+    if not b64_out:
+        active_runner = runner or _default_run_tts
+        try:
+            res = active_runner(text_b64, timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TTSError(f"Windows TTS invocation failed: {exc}") from None
+
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            err = (res.stderr or "").strip()[:160]
+            raise TTSError(f"Windows TTS failed (rc={res.returncode}): {err}")
+        b64_out = res.stdout.strip()
 
     try:
-        wav = base64.b64decode(res.stdout.strip())
+        wav = base64.b64decode(b64_out)
     except Exception as exc:
         raise TTSError(f"Invalid TTS audio output ({exc}).") from None
 

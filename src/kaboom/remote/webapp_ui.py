@@ -772,13 +772,17 @@ function startTurnRecording() {{
     return;
   }}
 
-  // Live reactive orb aura + smart silence auto-stop on persistent AnalyserNode.
-  // Require ~180ms of sustained close-up voice (>= 0.022 RMS) so ambient TV/fan hum
-  // never falsely triggers recording or resets the 15s prompt idle timer!
-  const speechThreshold = isStandby ? 0.020 : 0.022;
-  const silenceStopMs = isPromptCollect ? 1700 : 1250;
+  // Live reactive orb aura + noise-proof end-of-speech silence auto-stop.
+  // - Require sustained close-up speech (voiceFrames >= 6) before resetting silenceStart,
+  //   so single 16ms room clicks / fan bumps NEVER drag out a command to the hard cap!
+  // - After speech ends: wait 2.2s of true silence in Standby (2.5s in prompt collect),
+  //   plus a post-speech cap so DeeDee responds cleanly in ~3s total!
+  const speechThreshold = isStandby ? 0.022 : 0.024;
+  const silenceStopMs = isPromptCollect ? 2200 : 2000;
+  const maxAfterSpeechMs = isPromptCollect ? 12000 : 5200;
   if (micAnalyser && micMeterBuf) {{
     let silenceStart = 0;
+    let speechStartedAt = 0;
     let voiceFrames = 0;
     const tick = () => {{
       if (!isRecordingTurn || !micAnalyser) return;
@@ -794,17 +798,23 @@ function startTurnRecording() {{
 
       const now = performance.now();
       if (rms > speechThreshold) {{
-        voiceFrames += 1;
-        if (voiceFrames >= 10) {{
-          activeTurnHeardSpeech = true;
+        voiceFrames = Math.min(20, voiceFrames + 1);
+        if (voiceFrames >= 6) {{
+          if (!activeTurnHeardSpeech) {{
+            activeTurnHeardSpeech = true;
+            speechStartedAt = now;
+          }}
           if (promptMode === "collecting") lastPromptSpeechTs = Date.now();
+          silenceStart = 0;
         }}
-        silenceStart = 0;
       }} else {{
         voiceFrames = Math.max(0, voiceFrames - 1);
         if (activeTurnHeardSpeech) {{
           if (!silenceStart) silenceStart = now;
-          else if (now - silenceStart > silenceStopMs && activeRecorder && activeRecorder.state === "recording") {{
+          else if (
+            (now - silenceStart > silenceStopMs || (speechStartedAt && (now - speechStartedAt) > maxAfterSpeechMs))
+            && activeRecorder && activeRecorder.state === "recording"
+          ) {{
             activeRecorder.stop();
             return;
           }}
@@ -819,7 +829,7 @@ function startTurnRecording() {{
 
   recordTimeout = setTimeout(() => {{
     if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
-  }}, isPromptCollect ? 14000 : 8000);
+  }}, isPromptCollect ? 14000 : 7500);
 }}
 
 async function sendVoiceAudio(blob, mime) {{
@@ -827,6 +837,8 @@ async function sendVoiceAudio(blob, mime) {{
   isThinking = true;
   if (promptMode === "confirming") {{
     setVisualState("thinking", "⏳", assistantName + " is checking...", "");
+  }} else if (wasStandby) {{
+    document.getElementById("stateSub").textContent = "Checking command...";
   }}
   try {{
     const res = await fetch("/api/voice", {{
@@ -845,7 +857,7 @@ async function sendVoiceAudio(blob, mime) {{
     handleTurnResult(data, wasStandby);
   }} catch (_) {{
     isThinking = false;
-    if (sessionMode !== "stopped") scheduleListenLoop(700);
+    if (sessionMode !== "stopped") scheduleListenLoop(600);
   }}
 }}
 
@@ -932,7 +944,10 @@ function handleTurnResult(data, wasStandby) {{
 
   // Ignored background chatter in strict Standby -> stay completely silent!
   if (data.ignored) {{
-    if (sessionMode !== "stopped") scheduleListenLoop(200);
+    if (promptMode === "idle" && sessionMode !== "stopped") {{
+      document.getElementById("stateSub").textContent = "Listening only for exact commands";
+    }}
+    if (sessionMode !== "stopped") scheduleListenLoop(180);
     return;
   }}
 

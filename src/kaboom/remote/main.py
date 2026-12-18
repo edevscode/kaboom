@@ -46,6 +46,7 @@ from kaboom.remote.controller import (
     build_main_keyboard,
 )
 from kaboom.remote.telegram import TelegramAPIError, TelegramClient
+from kaboom.remote.tts import close_tts_worker
 from kaboom.remote.tunnel import CloudflareQuickTunnel
 from kaboom.remote.voice import GroqWhisperTranscriber
 from kaboom.remote.webapp import DeeDeeWebAppServer
@@ -633,6 +634,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         tunnel: Optional[CloudflareQuickTunnel] = None
 
         def _stop_webapp_and_tunnel() -> None:
+            close_tts_worker()
             if controller is not None:
                 controller.close_transcriber()
             if tunnel is not None:
