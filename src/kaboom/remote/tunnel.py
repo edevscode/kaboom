@@ -66,6 +66,7 @@ class CloudflareQuickTunnel:
         self._proc: Optional[subprocess.Popen[str]] = None
         self._drain_thread: Optional[threading.Thread] = None
         self._url_ready = threading.Event()
+        self._conn_ready = threading.Event()
         self._public_url: Optional[str] = None
         self._lock = threading.Lock()
 
@@ -79,15 +80,17 @@ class CloudflareQuickTunnel:
         proc = self._proc
         return proc is not None and proc.poll() is None
 
-    def start(self, timeout_seconds: float = 22.0, max_attempts: int = 3) -> Optional[str]:
-        """Start cloudflared with automatic retry on transient ISP/API timeouts."""
+    def start(self, timeout_seconds: float = 24.0, max_attempts: int = 3) -> Optional[str]:
+        """Start cloudflared with IPv4 + automatic protocol retry until an edge connection registers."""
         if self._exe is None or not self._exe.is_file():
             self._logger.info("cloudflared not found; DeeDee Mini App HTTPS tunnel disabled.")
             return None
 
         attempts = max(1, int(max_attempts))
+        protocols = ("quic", "http2", "quic")
         for attempt in range(1, attempts + 1):
-            url = self._start_once(timeout_seconds=timeout_seconds)
+            proto = protocols[(attempt - 1) % len(protocols)]
+            url = self._start_once(timeout_seconds=timeout_seconds, protocol=proto)
             if url:
                 return url
             if attempt < attempts:
@@ -99,10 +102,11 @@ class CloudflareQuickTunnel:
                 time.sleep(1.0)
         return None
 
-    def _start_once(self, timeout_seconds: float = 22.0) -> Optional[str]:
-        """Spawn a single cloudflared attempt and wait for an assigned trycloudflare.com URL."""
+    def _start_once(self, timeout_seconds: float = 24.0, protocol: str = "quic") -> Optional[str]:
+        """Spawn a single cloudflared attempt and wait for BOTH URL assignment and edge registration."""
         self.stop()
         self._url_ready.clear()
+        self._conn_ready.clear()
         with self._lock:
             self._public_url = None
             self._last_error_line = ""
@@ -113,7 +117,9 @@ class CloudflareQuickTunnel:
             "--url",
             f"http://127.0.0.1:{self._local_port}",
             "--protocol",
-            "http2",
+            protocol,
+            "--edge-ip-version",
+            "4",
             "--no-autoupdate",
         ]
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
@@ -145,20 +151,24 @@ class CloudflareQuickTunnel:
 
         deadline = time.monotonic() + max(5.0, float(timeout_seconds))
         while time.monotonic() < deadline:
-            if self._url_ready.wait(timeout=0.25):
+            if self._url_ready.is_set() and self._conn_ready.is_set():
                 url = self.public_url
                 if url:
-                    self._logger.info("DeeDee HTTPS tunnel ready: %s", url)
+                    self._logger.info("DeeDee HTTPS tunnel ready (%s): %s", protocol, url)
                     return url
             if self._proc.poll() is not None:
                 break
+            time.sleep(0.2)
 
         with self._lock:
             err_detail = getattr(self, "_last_error_line", "")
+            got_url = bool(self._public_url)
         if err_detail:
-            self._logger.warning("cloudflared quick tunnel failed: %s", err_detail)
+            self._logger.warning("cloudflared quick tunnel (%s) failed: %s", protocol, err_detail)
+        elif got_url:
+            self._logger.warning("cloudflared (%s) assigned URL but edge connection never registered.", protocol)
         else:
-            self._logger.warning("Timed out waiting for cloudflared HTTPS tunnel URL.")
+            self._logger.warning("Timed out waiting for cloudflared (%s) HTTPS tunnel URL.", protocol)
         self.stop()
         return None
 
@@ -170,7 +180,8 @@ class CloudflareQuickTunnel:
         try:
             for line in stream:
                 stripped = line.strip()
-                if "failed to request" in stripped.lower() or "err " in stripped.lower():
+                low = stripped.lower()
+                if "failed to request" in low or "err " in low or "unable to establish" in low:
                     with self._lock:
                         self._last_error_line = stripped[:200]
                 if not self._url_ready.is_set():
@@ -179,6 +190,8 @@ class CloudflareQuickTunnel:
                         with self._lock:
                             self._public_url = url
                         self._url_ready.set()
+                if not self._conn_ready.is_set() and "registered tunnel connection" in low:
+                    self._conn_ready.set()
         except Exception:
             pass
         finally:
@@ -203,3 +216,4 @@ class CloudflareQuickTunnel:
         with self._lock:
             self._public_url = None
         self._url_ready.clear()
+        self._conn_ready.clear()
