@@ -180,6 +180,13 @@ class DeeDeeWebAppServer:
                 init_hdr = self.headers.get("X-Telegram-Init-Data", "")
                 if owner_server.is_request_authorized(auth_hdr, init_hdr):
                     return True
+                # Drain small unread POST bodies so Windows TCP does not send RST before client reads 401
+                try:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                    if 0 < clen <= 65536:
+                        self.rfile.read(clen)
+                except Exception:
+                    pass
                 self._send_json(401, {"error": "Unauthorized"})
                 return False
 

@@ -128,6 +128,10 @@ class TestWebAppAuthAndTunnelHelpers(unittest.TestCase):
             tunnel_mod.extract_tunnel_url(log_line),
             "https://warm-sky-cloud-99.trycloudflare.com",
         )
+        # Must ignore cloudflared's internal API error/request URLs
+        self.assertIsNone(
+            tunnel_mod.extract_tunnel_url('ERR Post "https://api.trycloudflare.com/tunnel": timeout')
+        )
         self.assertIsNone(tunnel_mod.extract_tunnel_url("unrelated info line"))
 
         kb = ctrl_mod.build_main_keyboard(

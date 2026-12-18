@@ -19,7 +19,8 @@ import time
 from typing import Optional
 
 
-_TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_RESERVED_SUBDOMAINS = frozenset({"api", "www", "update", "updates", "tunnel", "cdn", "status"})
+_TRYCLOUDFLARE_URL_RE = re.compile(r"https://([a-z0-9][a-z0-9-]*[a-z0-9])\.trycloudflare\.com\b", re.IGNORECASE)
 
 
 def find_cloudflared_executable() -> Optional[Path]:
@@ -41,9 +42,13 @@ def find_cloudflared_executable() -> Optional[Path]:
 
 
 def extract_tunnel_url(line: str) -> Optional[str]:
-    """Extract a `https://<sub >.trycloudflare.com` URL from a cloudflared log line."""
-    m = _TRYCLOUDFLARE_URL_RE.search(line or "")
-    return m.group(0) if m else None
+    """Extract an assigned `https://<slug>.trycloudflare.com` URL (ignoring `api.trycloudflare.com`)."""
+    for m in _TRYCLOUDFLARE_URL_RE.finditer(line or ""):
+        sub = m.group(1).lower()
+        if sub in _RESERVED_SUBDOMAINS or "-" not in sub:
+            continue
+        return f"https://{sub}.trycloudflare.com"
+    return None
 
 
 class CloudflareQuickTunnel:
@@ -90,6 +95,8 @@ class CloudflareQuickTunnel:
             "tunnel",
             "--url",
             f"http://127.0.0.1:{self._local_port}",
+            "--protocol",
+            "http2",
             "--no-autoupdate",
         ]
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
