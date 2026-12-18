@@ -22,11 +22,13 @@ from typing import Any, Optional, Protocol
 from urllib.parse import parse_qsl, urlparse
 
 from kaboom.remote.screen import ScreenCaptureError, ScreenLockedError
+from kaboom.remote.tts import TTSError
 from kaboom.remote.voice import MAX_VOICE_BYTES
 from kaboom.remote.webapp_ui import render_deedee_hud_html
 
 
 MAX_COMMAND_BODY_BYTES = 16 * 1024  # 16 KB cap for JSON command payloads
+MAX_TTS_BODY_BYTES = 4 * 1024       # 4 KB cap for TTS synthesis payloads
 MAX_INIT_DATA_AGE_SECONDS = 24 * 3600
 
 
@@ -35,8 +37,9 @@ class HudBackend(Protocol):
 
     def get_hud_status_dict(self) -> dict[str, Any]: ...
     def capture_hud_screen_bytes(self) -> bytes: ...
-    def handle_hud_command(self, text: str) -> dict[str, Any]: ...
-    def handle_hud_voice(self, audio_bytes: bytes, mime_type: str) -> dict[str, Any]: ...
+    def synthesize_hud_tts_bytes(self, text: str) -> bytes: ...
+    def handle_hud_command(self, text: str, from_voice: bool = False, require_wake_word: bool = False) -> dict[str, Any]: ...
+    def handle_hud_voice(self, audio_bytes: bytes, mime_type: str, require_wake_word: bool = False) -> dict[str, Any]: ...
 
 
 def verify_telegram_init_data(
@@ -169,7 +172,10 @@ class DeeDeeWebAppServer:
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    return
 
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
                 encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -253,11 +259,16 @@ class DeeDeeWebAppServer:
                         self._send_json(400, {"error": "Invalid JSON body"})
                         return
                     text = parsed.get("text") if isinstance(parsed, dict) else None
+                    require_wake = bool(parsed.get("require_wake_word", False)) if isinstance(parsed, dict) else False
                     if not isinstance(text, str) or not text.strip():
                         self._send_json(400, {"error": "Missing command text"})
                         return
                     try:
-                        result = owner_server._backend.handle_hud_command(text.strip())
+                        result = owner_server._backend.handle_hud_command(
+                            text.strip(),
+                            from_voice=False,
+                            require_wake_word=require_wake,
+                        )
                         self._send_json(200, result)
                     except Exception as exc:
                         owner_server._logger.exception("HUD /api/command error: %s", exc)
@@ -274,12 +285,44 @@ class DeeDeeWebAppServer:
                         self._send_json(400, {"error": "Empty audio payload"})
                         return
                     mime_type = self.headers.get("Content-Type", "audio/webm")
+                    standby_hdr = (self.headers.get("X-DeeDee-Standby", "") or "").strip().lower()
+                    require_wake = standby_hdr in ("1", "true", "yes")
                     try:
-                        result = owner_server._backend.handle_hud_voice(body, mime_type)
+                        result = owner_server._backend.handle_hud_voice(
+                            body,
+                            mime_type,
+                            require_wake_word=require_wake,
+                        )
                         self._send_json(200, result)
                     except Exception as exc:
                         owner_server._logger.exception("HUD /api/voice error: %s", exc)
                         self._send_json(500, {"error": "Failed to process voice audio"})
+                    return
+
+                if path == "/api/tts":
+                    if not self._require_auth():
+                        return
+                    body = self._read_body(MAX_TTS_BODY_BYTES)
+                    if body is None:
+                        return
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(400, {"error": "Invalid JSON body"})
+                        return
+                    text = parsed.get("text") if isinstance(parsed, dict) else None
+                    if not isinstance(text, str) or not text.strip():
+                        self._send_json(400, {"error": "Missing text for speech"})
+                        return
+                    try:
+                        wav_bytes = owner_server._backend.synthesize_hud_tts_bytes(text.strip())
+                        self._send_bytes(200, wav_bytes, "audio/wav")
+                    except TTSError as exc:
+                        owner_server._logger.warning("HUD /api/tts failed: %s", exc)
+                        self._send_json(503, {"error": str(exc)})
+                    except Exception as exc:
+                        owner_server._logger.warning("HUD /api/tts error: %s", exc)
+                        self._send_json(500, {"error": "TTS synthesis failed"})
                     return
 
                 self._send_json(404, {"error": "Not found"})

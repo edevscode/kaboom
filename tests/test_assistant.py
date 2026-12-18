@@ -26,6 +26,7 @@ from kaboom.remote import (  # noqa: E402
     config as cfg_mod,
     controller as ctrl_mod,
     desktop_actions as desk_mod,
+    tts as tts_mod,
 )
 
 
@@ -171,12 +172,37 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
         self.assertEqual(t4.params["prompt"], "fix the unit tests")
         self.assertEqual(t4.params["app"], "antigravity")
 
-        # Turn 5: Farewell pauses hands-free listening
-        t5 = deedee.respond("Thanks, bye DeeDee")
-        # "Thanks" or "Bye" — verify explicit bye pauses listening
+        # Turn 5: Farewell returns cleanly to Standby (awake=False)
         t6 = deedee.respond("Bye DeeDee")
         self.assertEqual(t6.action, "stop_conversation")
-        self.assertFalse(t6.continue_listening)
+        self.assertFalse(t6.awake)
+        self.assertTrue(t6.continue_listening)
+
+        # Standby mode ignores background chatter without wake word, wakes on "DeeDee",
+        # and still allows urgent shutdown cancellation without wake word
+        ignored = deedee.respond("random TV chatter in background", require_wake_word=True)
+        self.assertTrue(ignored.ignored)
+        self.assertFalse(ignored.awake)
+        self.assertEqual(ignored.spoken_reply, "")
+
+        woke = deedee.respond("DeeDee", require_wake_word=True)
+        self.assertFalse(woke.ignored)
+        self.assertTrue(woke.awake)
+        self.assertIn("How are you Tester", woke.spoken_reply)
+
+        urgent_cancel = deedee.respond("cancel shutdown", busy_action="Rest Well", require_wake_word=True)
+        self.assertFalse(urgent_cancel.ignored)
+        self.assertEqual(urgent_cancel.action, "cancel")
+
+        # TTS helper sanitizes emojis/markdown and validates RIFF WAV bytes
+        self.assertEqual(tts_mod.sanitize_speech_text("⚡ **Hello** `world`! 🚀"), "Hello world!")
+        import base64, subprocess
+        fake_wav = b"RIFF" + b"\x00" * 44
+        wav_out = tts_mod.synthesize_wav_bytes(
+            "Hello Eron",
+            runner=lambda _b64, _t: subprocess.CompletedProcess([], 0, stdout=base64.b64encode(fake_wav).decode(), stderr=""),
+        )
+        self.assertEqual(wav_out, fake_wav)
 
     def test_llm_fallback_enforces_strict_action_allowlist_and_confirm_guard(self) -> None:
         scripted_llm_replies = [

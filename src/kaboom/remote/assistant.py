@@ -60,6 +60,8 @@ class AssistantTurnResult:
     params: dict[str, Any] = field(default_factory=dict)
     show_live: Optional[bool] = None
     continue_listening: bool = True
+    awake: bool = True
+    ignored: bool = False
     display_reply: str = ""
 
     @property
@@ -89,7 +91,12 @@ class ConversationMemory:
 # --- Program Assistant & Conversational Regex Matchers ---
 
 _FAREWELL_RE = re.compile(
-    r"^(?:bye|goodbye|bye\s+bye|see\s+you|stop\s+listening|pause\s+listening|mute\s+mic|that'?s\s+all|sleep\s+deedee|tama\s+na\s+muna|pahinga\s+ka\s+muna)(?:[\s,!.]+.*)?$",
+    r"^(?:bye|goodbye|bye\s+bye|see\s+you|stop\s+listening|pause\s+listening|mute\s+mic|"
+    r"that'?s\s+all|that\s+is\s+all|i'?m\s+done|all\s+done|we'?re\s+done|no\s+more|"
+    r"nothing\s+else|i\s+don'?t\s+need\s+you|don'?t\s+need\s+anything|"
+    r"go\s+to\s+sleep|standby|stand\s+by|dismiss|sleep\s+deedee|"
+    r"tapos\s+na|okay\s+na|ok\s+na|ayos\s+na|tama\s+na\s+muna|pahinga\s+ka\s+muna|"
+    r"wala\s+na|salamat\s+okay\s+na|thanks\s+that'?s\s+all|thank\s+you\s+that'?s\s+all)(?:[\s,!.]+.*)?$",
     re.IGNORECASE,
 )
 _THANKS_RE = re.compile(
@@ -331,13 +338,22 @@ class DeeDeeAssistant:
         user_text: str,
         confirm_pending: bool = False,
         busy_action: Optional[str] = None,
+        require_wake_word: bool = False,
     ) -> AssistantTurnResult:
-        """Interpret a user utterance and return both a spoken reply and an allowlisted action."""
+        """Interpret a user utterance and return both a spoken reply and an allowlisted action.
+
+        When `require_wake_word=True` (Standby mode), background speech that does NOT call
+        the assistant's name (and is not an urgent shutdown confirm/cancel) is quietly
+        ignored (`ignored=True, awake=False`) so DeeDee only gives attention when called.
+        """
         raw = (user_text or "").strip()
         if not raw:
+            if require_wake_word:
+                return AssistantTurnResult(spoken_reply="", action="none", awake=False, ignored=True)
             return AssistantTurnResult(
                 spoken_reply=f"I'm listening{self._owner_suffix()}. Go ahead!",
                 action="none",
+                awake=True,
             )
 
         who = self._owner_suffix()
@@ -346,20 +362,38 @@ class DeeDeeAssistant:
         visual_mod = _detect_visual_modifier(body.lower()) if body else None
         clean_body = _strip_trailing_visual_clause(body)
 
-        # 1. Pure wake-name call ("DeeDee", "Hey DeeDee!", "Hi DeeDee")
+        # In Standby mode, ignore background chatter unless user calls DeeDee's name
+        # (always still allow urgent shutdown cancel/confirm even without wake word!)
+        if require_wake_word and not addressed:
+            urgent_plan = self._intent_parser.parse(raw)
+            is_urgent = (
+                (urgent_plan.primary_action == "cancel" and (busy_action == "Rest Well" or confirm_pending))
+                or (urgent_plan.primary_action == "confirm" and confirm_pending)
+            )
+            if not is_urgent:
+                return AssistantTurnResult(
+                    spoken_reply="",
+                    action="none",
+                    awake=False,
+                    ignored=True,
+                    continue_listening=True,
+                )
+
+        # 1. Pure wake-name call ("DeeDee", "Hey DeeDee!", "Hi DeeDee") -> Wake & Greet!
         if addressed and not clean_body:
             reply = f"How are you{who}? How may I help you?"
             self._remember(raw, reply)
-            return AssistantTurnResult(spoken_reply=reply, action="none")
+            return AssistantTurnResult(spoken_reply=reply, action="none", awake=True)
 
-        # 2. Farewell / pause hands-free listening
+        # 2. Farewell / dismiss -> politely return to Standby
         if _FAREWELL_RE.match(clean_body):
-            reply = f"Okay{who}, pausing listening now. Just tap the mic whenever you need me!"
+            reply = f"Alright{who}, going back to standby now. Just call my name whenever you need me!"
             self._remember(raw, reply)
             return AssistantTurnResult(
                 spoken_reply=reply,
                 action="stop_conversation",
-                continue_listening=False,
+                continue_listening=True,
+                awake=False,
             )
 
         # 3. Safety-first KABOOM intents: cancel / confirm / dry_run / rest_well / wake_up / visual

@@ -84,7 +84,7 @@ Verify what your PC is doing right from Telegram whenever you want — with **0%
 
 ### Two-Way Conversational DeeDee Assistant HUD (`🎤 Open DeeDee HUD`)
 When `cloudflared` (Cloudflare Quick Tunnel) is available on your PC, `KABOOM-Remote` automatically hosts a localhost-only mobile HUD (`127.0.0.1`) tunneled over HTTPS and pins a permanent **`🎤 DeeDee`** button right inside your Telegram chat bar (`setChatMenuButton`) + top menu button:
-- **Hands-Free Two-Way Conversation Loop:** Auto-starts listening on open (or after a single mic-unlock tap on mobile WebViews), replies aloud via **Text-to-Speech** with live chat bubbles (pausing the mic while speaking to avoid echo), and automatically resumes listening for your next instruction until you say *"Bye DeeDee"* or toggle `🔄 Auto` off.
+- **Pure Voice-First Assistant Flow (`webapp_ui.py` + `tts.py`):** Zero chat walls or typing boxes — opens straight into a full-stage reactive voice orb in **Standby** (ignoring background noise until you call `"DeeDee"`), wakes with a harmonic chime and speaks back audibly via Windows built-in `Microsoft Zira` `/api/tts` WAV audio (echo-safe mic pause while speaking), stays awake for continuous multi-turn requests, and automatically returns to Standby on goodbye (*"That's all"* / *"Bye DeeDee"*) or 30s idle (+ 90s deep mic release).
 - **Program Assistant Actions (`desktop_actions.py` + `assistant.py`):**
   - Open allowlisted desktop apps & new IDE windows (*"DeeDee, can you open another Antigravity window?"*).
   - Fuzzy-find & open local project folders (*"Now open the project folder named trackqa"*).
@@ -182,7 +182,8 @@ KABOOM/
 │       ├── voice.py              # Pluggable VoiceTranscriber & Groq Whisper HTTPS multipart client
 │       ├── screen.py             # Pure-Win32 DPI-aware in-memory PNG screen capture (zero deps)
 │       ├── tunnel.py             # Hidden BelowNormal cloudflared HTTPS quick-tunnel supervisor
-│       ├── webapp_ui.py          # Dark mobile DeeDee HUD (hands-free auto-listen, TTS, chat & live screen)
+│       ├── webapp_ui.py          # Pure voice-first mobile DeeDee orb UI (Standby/Wake/TTS/Auto-Idle)
+│       ├── tts.py                # Zero-dependency Windows SAPI (Microsoft Zira) in-memory WAV TTS
 │       ├── webapp.py             # Localhost-only HMAC/Bearer-authenticated API server for DeeDee HUD
 │       ├── desktop_actions.py    # Allowlisted app launcher, project folder finder & IDE AI chat prompt sender
 │       ├── assistant.py          # DeeDee two-way conversational brain, multi-turn memory & Groq Llama 3.3

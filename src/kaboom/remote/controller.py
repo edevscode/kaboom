@@ -34,6 +34,7 @@ from kaboom.remote.screen import (
     capture_screen_png,
 )
 from kaboom.remote.telegram import TelegramAPIError, TelegramClient
+from kaboom.remote.tts import synthesize_wav_bytes
 from kaboom.remote.voice import (
     GroqWhisperTranscriber,
     MAX_VOICE_BYTES,
@@ -184,6 +185,7 @@ class KaboomRemoteController:
         open_app_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_project_fn: Optional[Callable[..., DesktopActionResult]] = None,
         send_ai_prompt_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        tts_fn: Optional[Callable[[str], bytes]] = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -203,6 +205,7 @@ class KaboomRemoteController:
         self._open_app_fn: Callable[..., DesktopActionResult] = open_app_fn or open_application
         self._open_project_fn: Callable[..., DesktopActionResult] = open_project_fn or open_project_folder
         self._send_ai_prompt_fn: Callable[..., DesktopActionResult] = send_ai_prompt_fn or send_prompt_to_ai_chat
+        self._tts_fn: Callable[[str], bytes] = tts_fn or synthesize_wav_bytes
         self._live_interval_seconds = max(0.05, float(live_interval_seconds))
         self._live_max_frames = max(1, int(live_max_frames))
         self._startup_hook = startup_hook
@@ -302,16 +305,35 @@ class KaboomRemoteController:
             if self._background_mode:
                 winapi.trim_working_set()
 
-    def handle_hud_voice(self, audio_bytes: bytes, mime_type: str) -> dict[str, Any]:
-        """Transcribe voice audio uploaded from the Web HUD and execute via the IntentParser."""
+    def synthesize_hud_tts_bytes(self, text: str) -> bytes:
+        """Synthesize spoken WAV bytes for DeeDee's audible phone voice."""
+        return self._tts_fn(text)
+
+    def handle_hud_voice(
+        self,
+        audio_bytes: bytes,
+        mime_type: str,
+        require_wake_word: bool = False,
+    ) -> dict[str, Any]:
+        """Transcribe voice audio uploaded from the Web HUD and execute via DeeDee."""
         self._maybe_reload_voice_config()
         if self._transcriber is None:
             reply = (
-                f"🎤 Groq Whisper isn't configured on this PC yet — run `.\\dist\\KABOOM-Remote.exe --setup-voice` "
-                "(or use your phone's built-in voice button)."
+                "Voice listening needs your free Groq key set up once on your PC. "
+                "Run KABOOM-Remote with setup voice, and I will be able to hear you right away."
             )
             self._set_hud_reply(reply)
-            return {"transcript": "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+            return {
+                "transcript": "",
+                "spoken_reply": reply,
+                "reply": reply,
+                "action": "none",
+                "awake": not require_wake_word,
+                "ignored": False,
+                "show_live": None,
+                "continue_listening": False,
+                "status": self.get_hud_status_dict(),
+            }
 
         prompt_hint = ""
         if isinstance(self._intent_parser, RuleBasedIntentParser):
@@ -327,16 +349,50 @@ class KaboomRemoteController:
         except VoiceTranscriptionError as exc:
             safe_err = redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,))
             self.logger.warning("HUD voice transcription failed: %s", safe_err)
-            reply = f"❌ Transcription failed: {safe_err}"
+            if require_wake_word:
+                return {
+                    "transcript": "",
+                    "spoken_reply": "",
+                    "reply": "",
+                    "action": "none",
+                    "awake": False,
+                    "ignored": True,
+                    "show_live": None,
+                    "continue_listening": True,
+                    "status": self.get_hud_status_dict(),
+                }
+            reply = "Sorry, I had trouble hearing that. Could you say it again?"
             self._set_hud_reply(reply)
-            return {"transcript": "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+            return {
+                "transcript": "",
+                "spoken_reply": reply,
+                "reply": reply,
+                "action": "none",
+                "awake": True,
+                "ignored": False,
+                "show_live": None,
+                "continue_listening": True,
+                "status": self.get_hud_status_dict(),
+            }
 
         if not transcript.strip():
-            reply = "🎤 Didn't catch any speech — tap the mic orb and try again."
-            self._set_hud_reply(reply)
-            return {"transcript": "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+            return {
+                "transcript": "",
+                "spoken_reply": "",
+                "reply": "",
+                "action": "none",
+                "awake": not require_wake_word,
+                "ignored": True,
+                "show_live": None,
+                "continue_listening": True,
+                "status": self.get_hud_status_dict(),
+            }
 
-        result = self.handle_hud_command(transcript.strip(), from_voice=True)
+        result = self.handle_hud_command(
+            transcript.strip(),
+            from_voice=True,
+            require_wake_word=require_wake_word,
+        )
         result["transcript"] = transcript.strip()
         return result
 
@@ -382,8 +438,13 @@ class KaboomRemoteController:
 
         return DesktopActionResult(ok=False, summary="Unsupported desktop action.")
 
-    def handle_hud_command(self, text: str, from_voice: bool = False) -> dict[str, Any]:
-        """Process a two-way conversational turn from the DeeDee Web HUD."""
+    def handle_hud_command(
+        self,
+        text: str,
+        from_voice: bool = False,
+        require_wake_word: bool = False,
+    ) -> dict[str, Any]:
+        """Process a two-way conversational turn from the DeeDee Voice HUD."""
         self._maybe_reload_voice_config()
         now = time.monotonic()
         with self._state_lock:
@@ -394,17 +455,32 @@ class KaboomRemoteController:
             user_text=text,
             confirm_pending=confirm_pending,
             busy_action=busy_action,
+            require_wake_word=require_wake_word,
         )
         action = turn.action
         spoken = turn.spoken_reply
         prefix = f'🎤 "{text}"\n' if from_voice else ""
         show_live_out: Optional[bool] = turn.show_live
 
+        if turn.ignored:
+            return {
+                "transcript": text if from_voice else "",
+                "spoken_reply": "",
+                "reply": "",
+                "action": "none",
+                "awake": False,
+                "ignored": True,
+                "show_live": None,
+                "continue_listening": True,
+                "status": self.get_hud_status_dict(),
+            }
+
         def _finish(
             reply_text: str,
             spoken_text: Optional[str] = None,
             live_flag: Optional[bool] = show_live_out,
             keep_listening: bool = turn.continue_listening,
+            awake_flag: bool = turn.awake,
         ) -> dict[str, Any]:
             final_spoken = spoken_text if spoken_text is not None else spoken
             self._set_hud_reply(reply_text)
@@ -413,6 +489,8 @@ class KaboomRemoteController:
                 "spoken_reply": final_spoken,
                 "reply": reply_text,
                 "action": action,
+                "awake": awake_flag,
+                "ignored": False,
                 "show_live": live_flag,
                 "continue_listening": keep_listening,
                 "status": self.get_hud_status_dict(),

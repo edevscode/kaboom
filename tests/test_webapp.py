@@ -163,6 +163,7 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.transcriber = _ScriptedTranscriber("DeeDee, wake up and show while doing it")
         self.shutdown_fn = mock.Mock(return_value=(True, "mock"))
         self.capture_fn = mock.Mock(side_effect=_fake_frame)
+        self.tts_fn = mock.Mock(return_value=b"RIFF" + b"\x00" * 44)
 
         self.ctrl = ctrl_mod.KaboomRemoteController(
             config=self.cfg,
@@ -175,6 +176,7 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
             hostname="TEST-PC",
             transcriber=self.transcriber,
             capture_screen_fn=self.capture_fn,
+            tts_fn=self.tts_fn,
         )
         self.server = webapp_mod.DeeDeeWebAppServer(
             backend=self.ctrl,
@@ -214,6 +216,8 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertIn("DeeDee", html)
         self.assertNotIn(FAKE_BOT_TOKEN, html)
         self.assertNotIn("test-session-token-xyz", html)
+        # Pure voice-first UI: no typing input box or chat log wall
+        self.assertNotIn("<input", html)
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
 
         # Unauthenticated API calls strictly rejected (401)
@@ -222,9 +226,21 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
             ("GET", "/api/screen"),
             ("POST", "/api/command"),
             ("POST", "/api/voice"),
+            ("POST", "/api/tts"),
         ]:
             st, _, _ = self._req(method, path, body=b"{}")
             self.assertEqual(st, 401, f"{method} {path} must require auth")
+
+        # Authenticated /api/tts returns audio/wav bytes
+        st_tts, wav_bytes, tts_hdrs = self._req(
+            "POST",
+            "/api/tts",
+            body=json.dumps({"text": "How are you?"}).encode("utf-8"),
+            headers={"Authorization": "Bearer test-session-token-xyz", "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_tts, 200)
+        self.assertEqual(tts_hdrs.get("content-type"), "audio/wav")
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
 
         # Bearer token succeeds
         st, raw, _ = self._req("GET", "/api/status", headers={"Authorization": "Bearer test-session-token-xyz"})
