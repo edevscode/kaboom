@@ -1132,13 +1132,24 @@ def _focus_ai_chat_input(
     key_combo_fn: Callable[[list[int]], bool],
     sleep_fn: Callable[[float], None],
 ) -> Optional[DesktopActionResult]:
-    """Blur any active code editor and idempotently focus the IDE's AI chat input box.
+    """Escape editor/terminal focus and idempotently focus the IDE's AI chat input box.
 
-    Sends `Ctrl+0` (Focus Primary Side Bar) before the AI chat shortcut (`Ctrl+L`) so:
-    1. Pasting never writes prompt text into an open source-code editor file.
-    2. An already-focused AI chat panel is never toggled closed by `Ctrl+L`.
+    Sends `Ctrl+1` (skip-shell escape from Integrated Terminal -> Editor Group 1),
+    followed by `Ctrl+0` (Focus Primary Side Bar -> blurs code editor or chat box),
+    then the AI chat shortcut (`Ctrl+L`) so:
+    1. Cursor in a code file never gets pasted into the codebase.
+    2. Cursor in the Integrated Terminal never swallows `Ctrl+0` or sends prompt text to shell.
+    3. An already-focused AI chat panel is never toggled closed by `Ctrl+L`.
     """
     if app_key in _IDE_APPS:
+        if not key_combo_fn([VK_CONTROL, ord("1")]):
+            return DesktopActionResult(
+                ok=False,
+                summary="Couldn't leave the active pane to focus the AI chat panel (is the PC locked?).",
+                detail="sendinput editor-group shortcut failed",
+                app_canonical=app_key,
+            )
+        sleep_fn(0.12)
         if not key_combo_fn([VK_CONTROL, ord("0")]):
             return DesktopActionResult(
                 ok=False,

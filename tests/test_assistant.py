@@ -126,10 +126,11 @@ class TestDesktopActions(unittest.TestCase):
         self.assertTrue(res_prompt.ok)
         self.assertEqual(focused, [12345])
         self.assertEqual(pasted, ["Explain the login flow"])
-        # Ctrl+0 leaves any open code file editor before Ctrl+L focuses AI chat -> never pastes into codebase!
+        # Ctrl+1 (escape terminal) -> Ctrl+0 (leave code file) -> Ctrl+L (focus AI chat) -> never pastes into codebase!
         self.assertEqual(
             combos,
             [
+                [desk_mod.VK_CONTROL, ord("1")],
                 [desk_mod.VK_CONTROL, ord("0")],
                 [desk_mod.VK_CONTROL, ord("L")],
                 [desk_mod.VK_CONTROL, ord("V")],
@@ -137,7 +138,7 @@ class TestDesktopActions(unittest.TestCase):
             ],
         )
 
-        # Standalone open_ai_chat_panel also blurs editor/chat via Ctrl+0 before Ctrl+L (idempotent!)
+        # Standalone open_ai_chat_panel also sends Ctrl+1 -> Ctrl+0 -> Ctrl+L cleanly (idempotent!)
         chat_combos: list[list[int]] = []
         res_chat = desk_mod.open_ai_chat_panel(
             app_name="antigravity",
@@ -151,7 +152,7 @@ class TestDesktopActions(unittest.TestCase):
         self.assertTrue(res_chat.ok)
         self.assertEqual(
             chat_combos,
-            [[desk_mod.VK_CONTROL, ord("0")], [desk_mod.VK_CONTROL, ord("L")]],
+            [[desk_mod.VK_CONTROL, ord("1")], [desk_mod.VK_CONTROL, ord("0")], [desk_mod.VK_CONTROL, ord("L")]],
         )
 
         # Safety guard: if focus_fn OR Ctrl+0/Ctrl+L fails, clipboard & Ctrl+V MUST NEVER run (protects open code files!)
