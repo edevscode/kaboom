@@ -7,6 +7,7 @@ live cancellation from both Telegram and laptop ESC, and never sends URLs or sec
 
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 from pathlib import Path
 import secrets
@@ -19,6 +20,12 @@ from kaboom import __version__, winapi
 from kaboom.app_manager import close_user_applications, discover_user_applications
 from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_config, redact_token
 from kaboom.remote.intents import IntentParser, RuleBasedIntentParser
+from kaboom.remote.screen import (
+    CapturedFrame,
+    ScreenCaptureError,
+    ScreenLockedError,
+    capture_screen_png,
+)
 from kaboom.remote.telegram import TelegramAPIError, TelegramClient
 from kaboom.remote.voice import (
     GroqWhisperTranscriber,
@@ -43,6 +50,8 @@ from kaboom.wakeup.restorer import restore_workspace
 
 CONFIRM_EXPIRY_SECONDS = 30.0
 REMOTE_MUTEX_NAME = "Local\\KABOOM_Remote_Singleton"
+LIVE_SCREEN_INTERVAL_SECONDS = 2.5
+LIVE_SCREEN_MAX_FRAMES = 24  # ~60s auto-stop safety cap
 
 
 def build_main_keyboard() -> dict[str, Any]:
@@ -55,6 +64,35 @@ def build_main_keyboard() -> dict[str, Any]:
             [
                 {"text": "📊 Status", "callback_data": "show_status"},
                 {"text": "🧪 Dry Run", "callback_data": "prompt_dry_run"},
+            ],
+            [
+                {"text": "📸 Screen", "callback_data": "snap_screen"},
+                {"text": "👁️ Live View", "callback_data": "start_live_screen"},
+            ],
+        ]
+    }
+
+
+def build_screen_snapshot_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Refresh", "callback_data": "snap_screen_refresh"},
+                {"text": "👁️ Start Live View", "callback_data": "start_live_screen"},
+            ],
+            [
+                {"text": "⬅️ Menu", "callback_data": "send_menu_new"},
+            ],
+        ]
+    }
+
+
+def build_live_screen_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Snap Now", "callback_data": "snap_screen_refresh"},
+                {"text": "⏹️ Stop Live View", "callback_data": "stop_live_screen"},
             ],
         ]
     }
@@ -120,6 +158,9 @@ class KaboomRemoteController:
         transcriber: Optional[VoiceTranscriber] = None,
         intent_parser: Optional[IntentParser] = None,
         config_path: Optional[Path] = None,
+        capture_screen_fn: Optional[Callable[[], CapturedFrame]] = None,
+        live_interval_seconds: float = LIVE_SCREEN_INTERVAL_SECONDS,
+        live_max_frames: int = LIVE_SCREEN_MAX_FRAMES,
     ) -> None:
         self.config = config
         self.client = client
@@ -134,6 +175,9 @@ class KaboomRemoteController:
         self._config_mtime: float = self._read_config_mtime()
         self._custom_transcriber = transcriber is not None
         self._custom_intent_parser = intent_parser is not None
+        self._capture_screen_fn: Callable[[], CapturedFrame] = capture_screen_fn or capture_screen_png
+        self._live_interval_seconds = max(0.05, float(live_interval_seconds))
+        self._live_max_frames = max(1, int(live_max_frames))
         if transcriber is not None:
             self._transcriber: Optional[VoiceTranscriber] = transcriber
         elif config.groq_api_key:
@@ -151,8 +195,16 @@ class KaboomRemoteController:
         self._busy_action: Optional[str] = None
         self._pending_confirm_nonce: Optional[str] = None
         self._pending_confirm_expires: float = 0.0
+        self._pending_confirm_visual: Optional[bool] = None
         self._cancel_shutdown_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+
+        # On-demand live visual monitoring state (0% idle overhead when inactive)
+        self._live_lock = threading.Lock()
+        self._live_stop_event: Optional[threading.Event] = None
+        self._live_thread: Optional[threading.Thread] = None
+        self._live_message_id: Optional[int] = None
+        self._visual_monitor_enabled: bool = False
 
     def _read_config_mtime(self) -> float:
         if self._config_path is None:
@@ -222,10 +274,19 @@ class KaboomRemoteController:
         with self._state_lock:
             busy = self._busy_action
 
+        with self._live_lock:
+            visual_on = self._visual_monitor_enabled
+            live_active = self._live_thread is not None and self._live_thread.is_alive()
+
         voice_state = (
             f"Ready ({self.config.voice_assistant_name} / Groq Whisper)"
             if self._transcriber is not None
             else f"Text ready (run --setup-voice for {self.config.voice_assistant_name} voice notes)"
+        )
+        monitor_state = (
+            "LIVE NOW"
+            if live_active
+            else ("ON (auto-show while operating)" if visual_on else "OFF (on-demand)")
         )
         lines = [
             f"💻 KABOOM Remote v{__version__}",
@@ -233,6 +294,7 @@ class KaboomRemoteController:
             f"Uptime: {_format_uptime()}",
             f"State: {f'Running {busy}' if busy else 'Ready'}",
             f"Voice: {voice_state}",
+            f"Visual Monitor: {monitor_state}",
         ]
         try:
             snap, _ = load_snapshot(snapshot_path=self.snapshot_path)
@@ -289,12 +351,244 @@ class KaboomRemoteController:
         except TelegramAPIError as exc:
             self.logger.debug("answerCallbackQuery failed: %s", redact_token(str(exc), self.config.bot_token))
 
+    # --- On-Demand Visual Monitoring (In-Memory Screen Capture + Live Card) ---
+
+    def _should_show_live_for_action(self, modifier: Optional[bool]) -> bool:
+        if modifier is not None:
+            return bool(modifier)
+        with self._live_lock:
+            return self._visual_monitor_enabled
+
+    def _send_single_screenshot(
+        self,
+        edit_message_id: Optional[int] = None,
+        caption_prefix: str = "",
+    ) -> Optional[int]:
+        try:
+            frame = self._capture_screen_fn()
+        except ScreenLockedError:
+            self._safe_send(
+                f"{caption_prefix}🔒 Screen on {self.hostname} appears locked or asleep — unlock Windows first to view screen.",
+                reply_markup=build_main_keyboard(),
+            )
+            return None
+        except ScreenCaptureError as exc:
+            self.logger.warning("Screen capture failed: %s", exc)
+            self._safe_send(
+                f"{caption_prefix}❌ Could not capture screen ({exc}).",
+                reply_markup=build_main_keyboard(),
+            )
+            return None
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        caption = f"{caption_prefix}📸 Screen ({self.hostname}) • {ts} ({frame.width}×{frame.height})"
+        try:
+            if edit_message_id is not None:
+                self.client.edit_message_media_photo(
+                    chat_id=self.config.authorized_chat_id,
+                    message_id=edit_message_id,
+                    photo_bytes=frame.png_bytes,
+                    caption=caption,
+                    reply_markup=build_screen_snapshot_keyboard(),
+                )
+                return edit_message_id
+            return self.client.send_photo(
+                chat_id=self.config.authorized_chat_id,
+                photo_bytes=frame.png_bytes,
+                caption=caption,
+                reply_markup=build_screen_snapshot_keyboard(),
+            )
+        except TelegramAPIError as exc:
+            self.logger.warning(
+                "Failed sending screenshot: %s",
+                redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,)),
+            )
+            self._safe_send("❌ Failed uploading screenshot to Telegram.", reply_markup=build_main_keyboard())
+            return None
+        finally:
+            if self._background_mode:
+                winapi.trim_working_set()
+
+    def stop_live_screen(self, wait: bool = False) -> bool:
+        """Stop any active live-screen updater thread cleanly."""
+        with self._live_lock:
+            ev = self._live_stop_event
+            th = self._live_thread
+            self._live_stop_event = None
+        if ev is not None:
+            ev.set()
+        if wait and th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=3.0)
+        return ev is not None
+
+    def start_live_screen(
+        self,
+        edit_message_id: Optional[int] = None,
+        label: str = "",
+        max_frames: Optional[int] = None,
+        caption_prefix: str = "",
+    ) -> Optional[int]:
+        """Start spam-free in-place live screen monitoring on a single Telegram photo card."""
+        self.stop_live_screen(wait=True)
+        total_frames = max(1, int(max_frames if max_frames is not None else self._live_max_frames))
+
+        try:
+            first_frame = self._capture_screen_fn()
+        except ScreenLockedError:
+            self._safe_send(
+                f"{caption_prefix}🔒 Screen on {self.hostname} appears locked or asleep — unlock Windows first for live view.",
+                reply_markup=build_main_keyboard(),
+            )
+            return None
+        except ScreenCaptureError as exc:
+            self.logger.warning("Live screen initial capture failed: %s", exc)
+            self._safe_send(
+                f"{caption_prefix}❌ Could not start live screen ({exc}).",
+                reply_markup=build_main_keyboard(),
+            )
+            return None
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        label_part = f"\n{label}" if label else ""
+        first_caption = f"{caption_prefix}👁️ Live Screen ({self.hostname}) • {ts} • Frame 1/{total_frames}{label_part}"
+        first_markup = build_live_screen_keyboard() if total_frames > 1 else build_screen_snapshot_keyboard()
+
+        try:
+            if edit_message_id is not None:
+                self.client.edit_message_media_photo(
+                    chat_id=self.config.authorized_chat_id,
+                    message_id=edit_message_id,
+                    photo_bytes=first_frame.png_bytes,
+                    caption=first_caption,
+                    reply_markup=first_markup,
+                )
+                msg_id: Optional[int] = edit_message_id
+            else:
+                msg_id = self.client.send_photo(
+                    chat_id=self.config.authorized_chat_id,
+                    photo_bytes=first_frame.png_bytes,
+                    caption=first_caption,
+                    reply_markup=first_markup,
+                )
+        except TelegramAPIError as exc:
+            self.logger.warning(
+                "Failed sending initial live screen frame: %s",
+                redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,)),
+            )
+            return None
+
+        if msg_id is None or total_frames <= 1:
+            if self._background_mode:
+                winapi.trim_working_set()
+            return msg_id
+
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=self._live_screen_loop,
+            args=(msg_id, stop_ev, total_frames, label, first_frame.png_bytes),
+            daemon=True,
+        )
+        with self._live_lock:
+            self._live_stop_event = stop_ev
+            self._live_thread = thread
+            self._live_message_id = msg_id
+        thread.start()
+        return msg_id
+
+    def _live_screen_loop(
+        self,
+        message_id: int,
+        stop_ev: threading.Event,
+        total_frames: int,
+        label: str,
+        initial_frame_bytes: Optional[bytes] = None,
+    ) -> None:
+        last_frame_bytes: Optional[bytes] = initial_frame_bytes
+        try:
+            for idx in range(2, total_frames + 1):
+                if stop_ev.wait(self._live_interval_seconds):
+                    break
+                try:
+                    frame = self._capture_screen_fn()
+                except ScreenLockedError:
+                    self._safe_send(
+                        f"🔒 Live view stopped — {self.hostname} screen is locked or asleep.",
+                        reply_markup=build_main_keyboard(),
+                    )
+                    break
+                except ScreenCaptureError as exc:
+                    self.logger.warning("Live screen capture error on frame %d: %s", idx, exc)
+                    break
+
+                last_frame_bytes = frame.png_bytes
+                ts = datetime.now().strftime("%H:%M:%S")
+                is_last = idx == total_frames
+                label_part = f"\n{label}" if label else ""
+                if is_last:
+                    caption = f"📸 Live Screen paused ({self.hostname}) • {ts} (tap Start Live View to continue){label_part}"
+                    markup = build_screen_snapshot_keyboard()
+                else:
+                    caption = f"👁️ Live Screen ({self.hostname}) • {ts} • Frame {idx}/{total_frames}{label_part}"
+                    markup = build_live_screen_keyboard()
+
+                try:
+                    self.client.edit_message_media_photo(
+                        chat_id=self.config.authorized_chat_id,
+                        message_id=message_id,
+                        photo_bytes=frame.png_bytes,
+                        caption=caption,
+                        reply_markup=markup,
+                    )
+                except TelegramAPIError as exc:
+                    if exc.status_code == 429:
+                        # Respect Telegram flood-control gracefully
+                        if stop_ev.wait(2.5):
+                            break
+                        continue
+                    self.logger.warning(
+                        "Live screen edit failed: %s",
+                        redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,)),
+                    )
+                    break
+            else:
+                return
+
+            # If stopped early by user, swap buttons cleanly back to snapshot controls
+            if stop_ev.is_set() and last_frame_bytes is not None:
+                ts = datetime.now().strftime("%H:%M:%S")
+                try:
+                    self.client.edit_message_media_photo(
+                        chat_id=self.config.authorized_chat_id,
+                        message_id=message_id,
+                        photo_bytes=last_frame_bytes,
+                        caption=f"📸 Live Screen stopped ({self.hostname}) • {ts}",
+                        reply_markup=build_screen_snapshot_keyboard(),
+                    )
+                except TelegramAPIError:
+                    pass
+        finally:
+            with self._live_lock:
+                if self._live_stop_event is stop_ev:
+                    self._live_stop_event = None
+                    self._live_thread = None
+            if self._background_mode:
+                winapi.trim_working_set()
+
+    def wait_for_live_screen(self, timeout: float = 5.0) -> None:
+        """Wait for an active live-screen thread to finish (used by tests & shutdown)."""
+        with self._live_lock:
+            th = self._live_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=timeout)
+
     # --- Action Workers ---
 
-    def _run_wake_up_worker(self, message_id: Optional[int], dry_run: bool) -> None:
+    def _run_wake_up_worker(self, message_id: Optional[int], dry_run: bool, show_live: bool = False) -> None:
         label = "Dry Run (Wake Up preview)" if dry_run else "Wake Up"
         if self._background_mode:
             winapi.set_efficiency_mode(False)
+        if show_live and not dry_run:
+            self.start_live_screen(label="🟢 Monitoring Wake Up...", max_frames=min(10, self._live_max_frames))
         try:
             try:
                 snap, resolved_path = load_snapshot(snapshot_path=self.snapshot_path, logger=self.logger)
@@ -419,9 +713,11 @@ class KaboomRemoteController:
                 winapi.set_efficiency_mode(True)
                 winapi.trim_working_set()
 
-    def _run_rest_well_worker(self, message_id: Optional[int]) -> None:
+    def _run_rest_well_worker(self, message_id: Optional[int], show_live: bool = False) -> None:
         if self._background_mode:
             winapi.set_efficiency_mode(False)
+        if show_live:
+            self.start_live_screen(label="🔴 Monitoring Rest Well...", max_frames=min(12, self._live_max_frames))
         try:
             self._safe_edit(
                 message_id,
@@ -532,6 +828,7 @@ class KaboomRemoteController:
                 )
                 return
 
+            self.stop_live_screen(wait=False)
             self._safe_edit(
                 message_id,
                 f"🔴 Shutting down {self.hostname} now… Rest well!\n" + "\n".join(summary_lines),
@@ -604,6 +901,10 @@ class KaboomRemoteController:
             )
         elif cmd == "/status":
             self._safe_send(self.build_status_text(), reply_markup=build_main_keyboard())
+        elif cmd == "/screen":
+            self._send_single_screenshot()
+        elif cmd == "/live":
+            self.start_live_screen()
         elif cmd == "/cancel":
             self._cancel_pending_or_active_shutdown(prefix="")
         elif cmd.startswith("/"):
@@ -727,11 +1028,14 @@ class KaboomRemoteController:
             now = time.monotonic()
             expired = False
             busy_name: Optional[str] = None
+            confirm_visual: Optional[bool] = None
             with self._state_lock:
                 expected = self._pending_confirm_nonce
                 expires = self._pending_confirm_expires
+                confirm_visual = self._pending_confirm_visual
                 self._pending_confirm_nonce = None
                 self._pending_confirm_expires = 0.0
+                self._pending_confirm_visual = None
                 if not expected or now > expires:
                     expired = True
                 elif self._busy_action is not None:
@@ -753,11 +1057,12 @@ class KaboomRemoteController:
                 )
                 return
 
+            show_live = self._should_show_live_for_action(confirm_visual)
             msg_id = self._safe_send(
                 f"{heard_prefix}🔄 Starting KABOOM - Rest Well on {self.hostname}...",
                 reply_markup=build_cancel_shutdown_keyboard(),
             )
-            self._start_worker(target=self._run_rest_well_worker, args=(msg_id,))
+            self._start_worker(target=self._run_rest_well_worker, args=(msg_id, show_live))
             return
 
         if action == "rest_well":
@@ -770,6 +1075,8 @@ class KaboomRemoteController:
                     nonce = secrets.token_hex(8)
                     self._pending_confirm_nonce = nonce
                     self._pending_confirm_expires = time.monotonic() + CONFIRM_EXPIRY_SECONDS
+                    self._pending_confirm_visual = None
+                    self._pending_confirm_visual = plan.visual_monitor
 
             if busy_name is not None:
                 self._safe_send(
@@ -778,10 +1085,12 @@ class KaboomRemoteController:
                 )
                 return
 
+            live_note = "\n👁️ Live screen monitoring will run while Rest Well executes." if self._should_show_live_for_action(plan.visual_monitor) else ""
             self._safe_send(
                 f"{heard_prefix}⚠️ Confirm KABOOM - Rest Well on {self.hostname}?\n\n"
                 "This will save your workspace snapshot (including browser tabs), "
-                "gracefully close apps, clean temp files, and shut down Windows.\n\n"
+                "gracefully close apps, clean temp files, and shut down Windows."
+                f"{live_note}\n\n"
                 "Tap ✅ Confirm below or say \"confirm\" / \"oo\" within 30s.",
                 reply_markup=build_confirm_rest_well_keyboard(nonce),
             )
@@ -797,11 +1106,41 @@ class KaboomRemoteController:
             if busy_name is not None:
                 self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=build_main_keyboard())
                 return
+            show_live = self._should_show_live_for_action(plan.visual_monitor)
             msg_id = self._safe_send(
                 f"{heard_prefix}🔄 Running KABOOM Wake Up on {self.hostname}...",
                 reply_markup=None,
             )
-            self._start_worker(target=self._run_wake_up_worker, args=(msg_id, False))
+            self._start_worker(target=self._run_wake_up_worker, args=(msg_id, False, show_live))
+            return
+
+        if action == "visual_monitor_on":
+            with self._live_lock:
+                self._visual_monitor_enabled = True
+            self.start_live_screen(
+                label="👁️ Visual Monitoring Mode ON (auto-shows while operating)",
+                caption_prefix=heard_prefix,
+            )
+            return
+
+        if action == "visual_monitor_off":
+            with self._live_lock:
+                self._visual_monitor_enabled = False
+            was_running = self.stop_live_screen(wait=True)
+            msg = (
+                f"{heard_prefix}🙈 Live screen stopped & Visual Monitoring Mode turned OFF."
+                if was_running
+                else f"{heard_prefix}🙈 Visual Monitoring Mode turned OFF (on-demand only)."
+            )
+            self._safe_send(msg, reply_markup=build_main_keyboard())
+            return
+
+        if action == "live_screen":
+            self.start_live_screen(caption_prefix=heard_prefix)
+            return
+
+        if action == "screenshot":
+            self._send_single_screenshot(caption_prefix=heard_prefix)
             return
 
         if action == "dry_run_rest_well":
@@ -878,6 +1217,37 @@ class KaboomRemoteController:
             self._safe_edit(message_id, self.build_status_text(), reply_markup=build_main_keyboard())
             return
 
+        if data == "send_menu_new":
+            self._safe_answer_cb(cb_id)
+            self._safe_send(
+                self.build_status_text() + "\n\nChoose an action:",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        if data == "snap_screen":
+            self._safe_answer_cb(cb_id, "Capturing screen...")
+            self._send_single_screenshot()
+            return
+
+        if data == "snap_screen_refresh":
+            self._safe_answer_cb(cb_id, "Refreshing screen...")
+            self.stop_live_screen(wait=True)
+            self._send_single_screenshot(edit_message_id=message_id)
+            return
+
+        if data == "start_live_screen":
+            self._safe_answer_cb(cb_id, "Starting live screen...")
+            # Only edit in-place if tapped from an existing photo message (has 'photo' key)
+            edit_id = message_id if isinstance(msg.get("photo"), list) else None
+            self.start_live_screen(edit_message_id=edit_id)
+            return
+
+        if data == "stop_live_screen":
+            was_running = self.stop_live_screen(wait=True)
+            self._safe_answer_cb(cb_id, "Live view stopped" if was_running else "Live view not active")
+            return
+
         if data == "back_to_menu":
             self._safe_answer_cb(cb_id)
             self._safe_edit(
@@ -930,6 +1300,7 @@ class KaboomRemoteController:
                     nonce = secrets.token_hex(8)
                     self._pending_confirm_nonce = nonce
                     self._pending_confirm_expires = time.monotonic() + CONFIRM_EXPIRY_SECONDS
+                    self._pending_confirm_visual = None
 
             if busy_name is not None:
                 self._safe_answer_cb(cb_id, f"Busy running {busy_name}", show_alert=True)
@@ -950,12 +1321,15 @@ class KaboomRemoteController:
             now = time.monotonic()
             expired = False
             busy_name = None
+            confirm_visual: Optional[bool] = None
             with self._state_lock:
                 expected = self._pending_confirm_nonce
                 expires = self._pending_confirm_expires
+                confirm_visual = self._pending_confirm_visual
                 # Always invalidate nonce on any attempt (single-use)
                 self._pending_confirm_nonce = None
                 self._pending_confirm_expires = 0.0
+                self._pending_confirm_visual = None
 
                 if not expected or now > expires or not secrets.compare_digest(supplied_nonce, expected):
                     expired = True
@@ -973,8 +1347,9 @@ class KaboomRemoteController:
                 self._safe_answer_cb(cb_id, f"Busy running {busy_name}", show_alert=True)
                 return
 
+            show_live = self._should_show_live_for_action(confirm_visual)
             self._safe_answer_cb(cb_id, "Starting Rest Well...")
-            self._start_worker(target=self._run_rest_well_worker, args=(message_id,))
+            self._start_worker(target=self._run_rest_well_worker, args=(message_id, show_live))
             return
 
         if data == "run_dry_run_rest_well":
@@ -1012,13 +1387,14 @@ class KaboomRemoteController:
                 self._safe_answer_cb(cb_id, f"Busy running {busy_name}", show_alert=True)
                 return
 
+            show_live = (not dry_run) and self._should_show_live_for_action(None)
             self._safe_answer_cb(cb_id, f"Starting {action_name}...")
             self._safe_edit(
                 message_id,
                 f"🔄 Running KABOOM {action_name} on {self.hostname}...",
                 reply_markup=None,
             )
-            self._start_worker(target=self._run_wake_up_worker, args=(message_id, dry_run))
+            self._start_worker(target=self._run_wake_up_worker, args=(message_id, dry_run, show_live))
             return
 
         self._safe_answer_cb(cb_id, "Unknown action")
@@ -1068,6 +1444,8 @@ class KaboomRemoteController:
                     self.client.set_my_commands(
                         [
                             {"command": "menu", "description": "Show KABOOM control buttons"},
+                            {"command": "screen", "description": "Take an instant screen snapshot"},
+                            {"command": "live", "description": "Start live-updating screen view"},
                             {"command": "status", "description": "Check laptop & snapshot status"},
                             {"command": "cancel", "description": "Cancel active shutdown countdown"},
                         ]

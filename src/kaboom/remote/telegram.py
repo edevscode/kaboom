@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import secrets
 import socket
 import ssl
 import threading
@@ -86,7 +87,26 @@ class _KeepAliveChannel:
         read_timeout: float,
         max_attempts: int,
     ) -> tuple[int, str, str]:
-        """POST JSON over a reused TLS socket, reconnecting automatically on transient drops.
+        """POST JSON over a reused TLS socket, reconnecting automatically on transient drops."""
+        return self.post_raw(
+            path=path,
+            body=body,
+            content_type="application/json",
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            max_attempts=max_attempts,
+        )
+
+    def post_raw(
+        self,
+        path: str,
+        body: bytes,
+        content_type: str,
+        connect_timeout: float,
+        read_timeout: float,
+        max_attempts: int,
+    ) -> tuple[int, str, str]:
+        """POST an arbitrary payload (JSON or multipart/form-data) over a reused TLS socket.
 
         Returns `(status_code, reason, response_body_text)`.
         """
@@ -118,8 +138,9 @@ class _KeepAliveChannel:
                         path,
                         body=body,
                         headers={
-                            "Content-Type": "application/json",
-                            "User-Agent": "KABOOM-Remote/1.3",
+                            "Content-Type": content_type,
+                            "Content-Length": str(len(body)),
+                            "User-Agent": "KABOOM-Remote/1.4",
                             "Connection": "keep-alive",
                         },
                     )
@@ -434,3 +455,139 @@ class TelegramClient:
             safe_msg = redact_token(f"Telegram file download HTTP {status}: {reason}", self._token)
             raise TelegramAPIError(safe_msg, status_code=status) from None
         return data
+
+    def _request_multipart(
+        self,
+        method: str,
+        fields: dict[str, str],
+        file_field_name: str,
+        filename: str,
+        file_bytes: bytes,
+        file_mime: str = "image/png",
+        timeout: float = 20.0,
+        max_attempts: int = 2,
+    ) -> Any:
+        bnd = f"----KaboomTg{secrets.token_hex(12)}"
+        chunks: list[bytes] = []
+        for key, val in fields.items():
+            chunks.append(f"--{bnd}\r\n".encode("ascii"))
+            chunks.append(f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode("utf-8"))
+            chunks.append(f"{val}\r\n".encode("utf-8"))
+        chunks.append(f"--{bnd}\r\n".encode("ascii"))
+        chunks.append(
+            (
+                f'Content-Disposition: form-data; name="{file_field_name}"; filename="{filename}"\r\n'
+                f"Content-Type: {file_mime}\r\n\r\n"
+            ).encode("utf-8")
+        )
+        chunks.append(file_bytes)
+        chunks.append(f"\r\n--{bnd}--\r\n".encode("ascii"))
+        body = b"".join(chunks)
+
+        path = f"{self._base_path}/bot{self._token}/{method}"
+        try:
+            status, reason, raw = self._api_channel.post_raw(
+                path=path,
+                body=body,
+                content_type=f"multipart/form-data; boundary={bnd}",
+                connect_timeout=self._connect_timeout,
+                read_timeout=float(timeout),
+                max_attempts=max_attempts,
+            )
+        except (http.client.HTTPException, OSError, TimeoutError, ssl.SSLError) as exc:
+            safe_msg = redact_token(f"Telegram API {method} network error: {exc}", self._token)
+            raise TelegramAPIError(safe_msg) from None
+
+        if status >= 400:
+            detail = reason
+            try:
+                parsed_err = json.loads(raw)
+                if isinstance(parsed_err, dict) and parsed_err.get("description"):
+                    detail = str(parsed_err["description"])
+            except Exception:
+                pass
+            safe_msg = redact_token(f"Telegram API {method} HTTP {status}: {detail}", self._token)
+            raise TelegramAPIError(safe_msg, status_code=status) from None
+
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise TelegramAPIError(f"Telegram API {method} returned invalid JSON ({exc}).") from None
+
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            desc = parsed.get("description", "unknown error") if isinstance(parsed, dict) else "malformed response"
+            code = parsed.get("error_code") if isinstance(parsed, dict) else None
+            safe_msg = redact_token(f"Telegram API {method} error: {desc}", self._token)
+            raise TelegramAPIError(safe_msg, status_code=code if isinstance(code, int) else None)
+
+        return parsed.get("result")
+
+    def send_photo(
+        self,
+        chat_id: int,
+        photo_bytes: bytes,
+        caption: str = "",
+        reply_markup: Optional[dict[str, Any]] = None,
+        filename: str = "screen.png",
+        timeout: float = 20.0,
+    ) -> Optional[int]:
+        """Upload an in-memory PNG screenshot to Telegram and return its `message_id`."""
+        fields: dict[str, str] = {"chat_id": str(int(chat_id))}
+        if caption:
+            fields["caption"] = caption[:1024]
+        if reply_markup is not None:
+            fields["reply_markup"] = json.dumps(reply_markup)
+        result = self._request_multipart(
+            method="sendPhoto",
+            fields=fields,
+            file_field_name="photo",
+            filename=filename,
+            file_bytes=photo_bytes,
+            file_mime="image/png",
+            timeout=timeout,
+            max_attempts=2,
+        )
+        if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            return int(result["message_id"])
+        return None
+
+    def edit_message_media_photo(
+        self,
+        chat_id: int,
+        message_id: int,
+        photo_bytes: bytes,
+        caption: str = "",
+        reply_markup: Optional[dict[str, Any]] = None,
+        filename: str = "screen.png",
+        timeout: float = 20.0,
+    ) -> bool:
+        """Replace an existing photo message in-place for spam-free live visual monitoring."""
+        media_obj: dict[str, Any] = {
+            "type": "photo",
+            "media": "attach://photo",
+        }
+        if caption:
+            media_obj["caption"] = caption[:1024]
+        fields: dict[str, str] = {
+            "chat_id": str(int(chat_id)),
+            "message_id": str(int(message_id)),
+            "media": json.dumps(media_obj),
+        }
+        if reply_markup is not None:
+            fields["reply_markup"] = json.dumps(reply_markup)
+        try:
+            self._request_multipart(
+                method="editMessageMedia",
+                fields=fields,
+                file_field_name="photo",
+                filename=filename,
+                file_bytes=photo_bytes,
+                file_mime="image/png",
+                timeout=timeout,
+                max_attempts=2,
+            )
+            return True
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            raise

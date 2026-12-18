@@ -36,6 +36,7 @@ class IntentPlan:
     steps: tuple[ActionStep, ...] = ()
     matched_rule: str = ""
     addressed_assistant: bool = False
+    visual_monitor: Optional[bool] = None  # True = show live while operating, False = hide, None = default
 
     @property
     def primary_action(self) -> Optional[str]:
@@ -221,6 +222,44 @@ _MENU_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# --- Visual Monitoring Modifiers & Intents (English + Taglish) ---
+
+_VISUAL_MONITOR_OFF_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(stop|end|off|turn\s+off|disable|close|hide|tama\s+na)\b.*\b(live\s*(?:screen|view|monitor)?|watching|screen|visual\s*monitor)\b"),
+    re.compile(r"\b(don'?t|do\s+not|dont|no|without|wag|huwag)\b.*\b(show|live|screen|pakita|ipakita|tingin|view)\b"),
+)
+
+_VISUAL_WHILE_DOING_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(show|watch|monitor)\b.*\b(while\s+(?:doing|running|operating|working)|live)\b"),
+    re.compile(r"\b(with\s+(?:live\s+)?screen|with\s+live\s+view|live\s+while\s+doing)\b"),
+    re.compile(r"\b(pakita|ipakita|patingin|makita|tingnan)\b.*\b(habang\s+(?:ginagawa|tumatakbo|nag)|live)\b"),
+    re.compile(r"\b(turn\s+on|enable)\b.*\b(live\s*(?:screen|view)|visual\s*monitor|screen\s*monitor)\b"),
+    re.compile(r"\b(gusto\s+ko\s+makita)\b"),
+)
+
+_LIVE_SCREEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(live\s+screen|live\s+view|live\s+monitor|watch\s+(?:my\s+)?screen|panoorin\s+(?:ang\s+|yung\s+)?screen|start\s+live)\b"),
+)
+
+_SCREENSHOT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(screen\s*shot|snap\s*screen|capture\s+screen)\b"),
+    re.compile(r"\b(show|check|see|view)\b.*\b(screen|desktop|monitor)\b"),
+    re.compile(r"\b(patingin|silip|silipin|pakita|ipakita|tingin)\b.*\b(screen|desktop|monitor)\b"),
+    re.compile(r"\b(what'?s\s+on\s+(?:my\s+)?screen|ano(?:ng)?\s+nasa\s+screen|patingin\s+nga)\b"),
+)
+
+
+def _detect_visual_modifier(norm: str) -> Optional[bool]:
+    """Detect inline visual-monitoring requests such as 'show while doing it' or 'hide screen'."""
+    for pat in _VISUAL_MONITOR_OFF_PATTERNS:
+        if pat.search(norm):
+            return False
+    for pat in _VISUAL_WHILE_DOING_PATTERNS:
+        if pat.search(norm):
+            return True
+    return None
+
+
 class RuleBasedIntentParser:
     """Fast, zero-dependency English + Taglish intent parser for KABOOM Core."""
 
@@ -231,7 +270,8 @@ class RuleBasedIntentParser:
         """Hint prompt for Groq Whisper so wake-name and KABOOM terms transcribe cleanly."""
         return (
             f"{self.assistant_name}, KABOOM, Rest Well, Wake Up, Dry Run, Preview, "
-            "Status, Cancel, Confirm, Antigravity, TrackQA, patayin pc, buksan apps, wag na."
+            "Status, Cancel, Confirm, Live Screen, Screenshot, Show while doing it, "
+            "Stop live view, Antigravity, TrackQA, pakita habang ginagawa, patayin pc, buksan apps."
         )
 
     def parse(self, text: str) -> IntentPlan:
@@ -251,9 +291,37 @@ class RuleBasedIntentParser:
                 )
             return IntentPlan(raw_text=raw, normalized_text="", addressed_assistant=addressed)
 
-        # 1. Cancel (highest safety precedence)
+        visual_mod = _detect_visual_modifier(norm)
+
+        # 0. Explicit "stop/hide live screen" checked before generic cancel so
+        #    "wag na ipakita screen" disables visual monitor cleanly.
+        if visual_mod is False:
+            # Only return standalone visual_monitor_off if no primary action like rest_well/wake_up is also requested
+            has_primary = any(
+                pat.search(norm)
+                for pat in (*_REST_WELL_PATTERNS, *_WAKE_UP_PATTERNS, *_DRY_RUN_REST_WELL_PATTERNS, *_DRY_RUN_WAKE_UP_PATTERNS)
+            )
+            if not has_primary:
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="visual_monitor_off"),),
+                    matched_rule="visual_monitor_off",
+                    addressed_assistant=addressed,
+                    visual_monitor=False,
+                )
+
+        # 1. Cancel (highest safety precedence over rest_well/shutdown).
+        #    When an inline visual-off phrase ("wag ipakita screen") is paired with another
+        #    command ("wake up, wag ipakita screen"), strip the visual-off clause first so
+        #    bare "wag" doesn't hijack the primary command as a cancel.
+        cancel_text = norm
+        if visual_mod is False:
+            for vpat in _VISUAL_MONITOR_OFF_PATTERNS:
+                cancel_text = vpat.sub(" ", cancel_text)
+            cancel_text = re.sub(r"\s+", " ", cancel_text).strip()
         for pat in _CANCEL_PATTERNS:
-            if pat.search(norm):
+            if pat.search(cancel_text):
                 return IntentPlan(
                     raw_text=raw,
                     normalized_text=norm,
@@ -271,6 +339,7 @@ class RuleBasedIntentParser:
                     steps=(ActionStep(action="dry_run_rest_well"),),
                     matched_rule="dry_run_rest_well",
                     addressed_assistant=addressed,
+                    visual_monitor=visual_mod,
                 )
 
         # 3. Dry Run Wake Up
@@ -282,6 +351,7 @@ class RuleBasedIntentParser:
                     steps=(ActionStep(action="dry_run_wake_up"),),
                     matched_rule="dry_run_wake_up",
                     addressed_assistant=addressed,
+                    visual_monitor=visual_mod,
                 )
 
         # 4. Generic Dry Run menu
@@ -314,6 +384,7 @@ class RuleBasedIntentParser:
                     steps=(ActionStep(action="rest_well", requires_confirmation=True),),
                     matched_rule="rest_well",
                     addressed_assistant=addressed,
+                    visual_monitor=visual_mod,
                 )
 
         # 7. Wake Up
@@ -325,9 +396,42 @@ class RuleBasedIntentParser:
                     steps=(ActionStep(action="wake_up"),),
                     matched_rule="wake_up",
                     addressed_assistant=addressed,
+                    visual_monitor=visual_mod,
                 )
 
-        # 8. Status
+        # 8. Standalone visual monitoring intents ("show while doing it", "live screen", "screenshot")
+        if visual_mod is True:
+            return IntentPlan(
+                raw_text=raw,
+                normalized_text=norm,
+                steps=(ActionStep(action="visual_monitor_on"),),
+                matched_rule="visual_monitor_on",
+                addressed_assistant=addressed,
+                visual_monitor=True,
+            )
+
+        for pat in _LIVE_SCREEN_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="live_screen"),),
+                    matched_rule="live_screen",
+                    addressed_assistant=addressed,
+                    visual_monitor=True,
+                )
+
+        for pat in _SCREENSHOT_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="screenshot"),),
+                    matched_rule="screenshot",
+                    addressed_assistant=addressed,
+                )
+
+        # 9. Status
         for pat in _STATUS_PATTERNS:
             if pat.search(norm):
                 return IntentPlan(
@@ -338,7 +442,7 @@ class RuleBasedIntentParser:
                     addressed_assistant=addressed,
                 )
 
-        # 9. Menu / Help
+        # 10. Menu / Help
         for pat in _MENU_PATTERNS:
             if pat.search(norm):
                 return IntentPlan(
@@ -355,4 +459,5 @@ class RuleBasedIntentParser:
             steps=(),
             matched_rule="",
             addressed_assistant=addressed,
+            visual_monitor=visual_mod,
         )

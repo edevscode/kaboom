@@ -76,6 +76,12 @@ Hold the mic in Telegram to send voice notes (or dictate text with your phone ke
   2. Run `.\dist\KABOOM-Remote.exe --setup-voice` on your PC, paste the key, and confirm your wake name (default **`DeeDee`**). The running background agent hot-reloads the new config automatically!
 - **Extensible Architecture:** Built around a pluggable `VoiceTranscriber` (`voice.py`) and multi-step `IntentPlan` / `ActionStep` router (`intents.py`), ready for future multi-step PC/IDE voice automation.
 
+### On-Demand Live Visual Monitoring (`📸 Screen` / `👁️ Live View`)
+Verify what your PC is doing right from Telegram whenever you want — with **0% idle CPU/RAM** when off and **zero screenshot files written to disk**:
+- **Spam-Free Live Screen Card:** Uses Telegram `editMessageMedia` to refresh a **single photo message in-place** every ~2.5s (auto-pauses after ~60s, or tap **`⏹️ Stop Live View`** anytime).
+- **Show While Operating:** Say *"DeeDee, wake up and show me while doing it"* / *"pakita habang ginagawa"* to watch apps launch live, or toggle persistent mode with *"DeeDee, can you show while doing it?"* (ON) and *"DeeDee, stop live screen"* / *"wag na ipakita"* (OFF).
+- **Pure-Stdlib DPI-Aware Capture:** Uses Win32 GDI `StretchBlt` (`HALFTONE`, 1280px HD, `SetProcessDpiAwarenessContext`) + stdlib `zlib` PNG encoding strictly in memory (`screen.py`), detects locked/asleep desktops cleanly, and trims RAM back to idle afterwards.
+
 ---
 
 ## Known Limitations (Honest Assessment)
@@ -163,6 +169,7 @@ KABOOM/
 │       ├── config.py             # Local-only remote_config.json validation, atomic I/O & secret redaction
 │       ├── telegram.py           # Zero-dependency Keep-Alive HTTPS Telegram Bot API & file download client
 │       ├── voice.py              # Pluggable VoiceTranscriber & Groq Whisper HTTPS multipart client
+│       ├── screen.py             # Pure-Win32 DPI-aware in-memory PNG screen capture (zero deps)
 │       ├── intents.py            # Extensible English + Taglish "DeeDee" IntentPlan/ActionStep router
 │       ├── controller.py         # Single-owner auth, inline buttons, voice/text dispatch & hot-reload
 │       ├── autostart.py          # Delayed Windows Task Scheduler auto-start (+ conhost --headless)
@@ -185,7 +192,8 @@ KABOOM/
 │   ├── test_stage_ab.py          # Browser exit, Virtual Desktop, backup, correlation & lock tests
 │   ├── test_stage_cd.py          # Multi-window IDE, Chromium SNSS, Firefox mozLz4 & hybrid tests
 │   ├── test_remote.py            # Telegram auth, Keep-Alive, nonce confirm, live cancel & autostart tests
-│   └── test_voice.py             # Groq Whisper STT, DeeDee English/Taglish intents, voice safety & hot-reload tests
+│   ├── test_voice.py             # Groq Whisper STT, DeeDee English/Taglish intents, voice safety & hot-reload tests
+│   └── test_visual.py            # Win32 PNG encoder, multipart photo edit, visual intents & live monitor tests
 ├── dist/                         # Generated locally by build.ps1 (git-ignored)
 │   ├── KABOOM-RestWell.exe       # Standalone Rest Well executable
 │   ├── KABOOM-WakeUp.exe         # Standalone Wake Up executable
