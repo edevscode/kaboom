@@ -16,6 +16,7 @@ executes arbitrary shell commands.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -27,7 +28,8 @@ import shutil
 import string
 import subprocess
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
+import uuid
 
 import psutil
 
@@ -508,8 +510,19 @@ SW_RESTORE = 9
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 
+INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+_GA_ROOT = 2
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
 
 VK_RETURN = 0x0D
 VK_SHIFT = 0x10
@@ -585,6 +598,18 @@ _user32.IsIconic.argtypes = [wintypes.HWND]
 _user32.IsIconic.restype = wintypes.BOOL
 _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
 _user32.SendInput.restype = wintypes.UINT
+_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.GetWindowRect.restype = wintypes.BOOL
+_user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+_user32.GetCursorPos.restype = wintypes.BOOL
+_user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+_user32.SetCursorPos.restype = wintypes.BOOL
+_user32.WindowFromPoint.argtypes = [wintypes.POINT]
+_user32.WindowFromPoint.restype = wintypes.HWND
+_user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+_user32.GetAncestor.restype = wintypes.HWND
+_user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+_user32.GetSystemMetrics.restype = ctypes.c_int
 
 _user32.OpenClipboard.argtypes = [wintypes.HWND]
 _user32.OpenClipboard.restype = wintypes.BOOL
@@ -1170,6 +1195,621 @@ def _focus_ai_chat_input(
     return None
 
 
+_CANONICAL_APP_LABELS: dict[str, str] = {
+    "antigravity": "Antigravity",
+    "vscode": "VS Code",
+    "cursor": "Cursor",
+    "windsurf": "Windsurf",
+    "chrome": "Google Chrome",
+    "edge": "Microsoft Edge",
+    "firefox": "Firefox",
+    "notepad": "Notepad",
+    "terminal": "Windows Terminal",
+    "explorer": "File Explorer",
+    "spotify": "Spotify",
+    "discord": "Discord",
+}
+
+_AI_CHAT_INPUT_NAMES: dict[str, tuple[str, ...]] = {
+    "antigravity": ("Message input",),
+    "cursor": ("Message input", "Chat Input"),
+    "vscode": ("Chat Input", "Message input"),
+    "windsurf": ("Chat Input", "Message input"),
+}
+
+
+@dataclass(frozen=True)
+class AIChatBoxInfo:
+    """Located UIA chat input control within a specific foreground IDE HWND."""
+
+    hwnd: int
+    name: str
+    rect: tuple[int, int, int, int]
+    has_focus: bool = False
+    control_type: int = 0
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _VARIANT(ctypes.Structure):
+    _fields_ = [
+        ("vt", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+        ("wReserved2", wintypes.WORD),
+        ("wReserved3", wintypes.WORD),
+        ("ptr_val", ctypes.c_void_p),
+        ("pad_val", ctypes.c_void_p),
+    ]
+
+
+def _make_guid(guid_str: str) -> _GUID:
+    return _GUID.from_buffer_copy(uuid.UUID(guid_str).bytes_le)
+
+
+_CLSID_CUIAutomation = _make_guid("ff48dba4-60ef-4201-aa87-54103eef594e")
+_IID_IUIAutomation = _make_guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
+_UIA_NAME_PROPERTY_ID = 30005
+_UIA_TREESCOPE_DESCENDANTS = 4
+_VT_BSTR = 8
+
+_ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+_oleaut32 = ctypes.WinDLL("oleaut32", use_last_error=True)
+_ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+_ole32.CoInitializeEx.restype = ctypes.c_long
+_ole32.CoUninitialize.argtypes = []
+_ole32.CoUninitialize.restype = None
+_ole32.CoCreateInstance.argtypes = [
+    ctypes.POINTER(_GUID),
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(_GUID),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+_ole32.CoCreateInstance.restype = ctypes.c_long
+_oleaut32.SysAllocString.argtypes = [wintypes.LPCWSTR]
+_oleaut32.SysAllocString.restype = ctypes.c_void_p
+_oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+_oleaut32.SysFreeString.restype = None
+
+
+def _uia_vt(obj: ctypes.c_void_p, idx: int, restype: object, *argtypes: object):
+    vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])
+
+
+def _uia_release(obj: ctypes.c_void_p) -> None:
+    if obj and obj.value:
+        try:
+            _uia_vt(obj, 2, wintypes.ULONG)(obj)
+        except Exception:
+            pass
+        obj.value = None
+
+
+def _uia_read_bstr_prop(elem: ctypes.c_void_p, vt_idx: int) -> str:
+    bstr = ctypes.c_void_p()
+    hr = int(_uia_vt(elem, vt_idx, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(elem, ctypes.byref(bstr)))
+    val = ctypes.wstring_at(bstr.value) if (hr >= 0 and bstr.value) else ""
+    if bstr.value:
+        _oleaut32.SysFreeString(bstr)
+    return val
+
+
+@contextlib.contextmanager
+def _uia_session() -> Iterator[Optional[ctypes.c_void_p]]:
+    """Open an apartment-threaded COM UIAutomation session and release cleanly."""
+    co_hr = int(_ole32.CoInitializeEx(None, 2))
+    uia = ctypes.c_void_p()
+    try:
+        if co_hr not in (0, 1, -2147417850):  # S_OK, S_FALSE, RPC_E_CHANGED_MODE
+            yield None
+            return
+        hr = int(
+            _ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_CUIAutomation),
+                None,
+                1,  # CLSCTX_INPROC_SERVER
+                ctypes.byref(_IID_IUIAutomation),
+                ctypes.byref(uia),
+            )
+        )
+        if hr < 0 or not uia.value:
+            yield None
+            return
+        yield uia
+    finally:
+        _uia_release(uia)
+        if co_hr in (0, 1):
+            _ole32.CoUninitialize()
+
+
+def _find_visible_uia_element_by_names(
+    uia: ctypes.c_void_p,
+    hwnd: int,
+    candidate_names: tuple[str, ...],
+) -> tuple[ctypes.c_void_p, Optional[AIChatBoxInfo]]:
+    """Locate a visible, on-screen UIA element inside `hwnd` matching one of `candidate_names`."""
+    win_rect = wintypes.RECT()
+    has_win_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(win_rect)))
+
+    root = ctypes.c_void_p()
+    hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+    if hr < 0 or not root.value:
+        return ctypes.c_void_p(), None
+
+    try:
+        for cand_name in candidate_names:
+            bstr = _oleaut32.SysAllocString(cand_name)
+            cond = ctypes.c_void_p()
+            arr = ctypes.c_void_p()
+            try:
+                if not bstr:
+                    continue
+                var = _VARIANT(vt=_VT_BSTR, ptr_val=bstr)
+                hr_c = int(
+                    _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                        uia, _UIA_NAME_PROPERTY_ID, var, ctypes.byref(cond)
+                    )
+                )
+                if hr_c < 0 or not cond.value:
+                    continue
+                hr_f = int(
+                    _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                        root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                    )
+                )
+                if hr_f < 0 or not arr.value:
+                    continue
+                length = ctypes.c_int(0)
+                _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+                for idx in range(max(0, int(length.value))):
+                    item = ctypes.c_void_p()
+                    _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                        arr, idx, ctypes.byref(item)
+                    )
+                    if not item.value:
+                        continue
+                    keep_item = False
+                    try:
+                        offscreen = wintypes.BOOL(0)
+                        _uia_vt(item, 38, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
+                            item, ctypes.byref(offscreen)
+                        )
+                        if offscreen.value:
+                            continue
+
+                        rect = wintypes.RECT()
+                        hr_r = int(
+                            _uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(
+                                item, ctypes.byref(rect)
+                            )
+                        )
+                        if hr_r < 0:
+                            continue
+                        width = int(rect.right) - int(rect.left)
+                        height = int(rect.bottom) - int(rect.top)
+                        if width < 40 or height < 16:
+                            continue
+                        if has_win_rect and (
+                            rect.left < win_rect.left - 16
+                            or rect.top < win_rect.top - 16
+                            or rect.right > win_rect.right + 16
+                            or rect.bottom > win_rect.bottom + 16
+                        ):
+                            continue
+
+                        has_focus = wintypes.BOOL(0)
+                        _uia_vt(item, 26, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
+                            item, ctypes.byref(has_focus)
+                        )
+                        ctrl_type = ctypes.c_int(0)
+                        _uia_vt(item, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                            item, ctypes.byref(ctrl_type)
+                        )
+                        info = AIChatBoxInfo(
+                            hwnd=int(hwnd),
+                            name=_uia_read_bstr_prop(item, 23) or cand_name,
+                            rect=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+                            has_focus=bool(has_focus.value),
+                            control_type=int(ctrl_type.value),
+                        )
+                        keep_item = True
+                        return item, info
+                    finally:
+                        if not keep_item:
+                            _uia_release(item)
+            finally:
+                _uia_release(arr)
+                _uia_release(cond)
+                if bstr:
+                    _oleaut32.SysFreeString(bstr)
+    finally:
+        _uia_release(root)
+
+    return ctypes.c_void_p(), None
+
+
+def locate_ai_chat_box(hwnd: int, app_key: str = "antigravity") -> Optional[AIChatBoxInfo]:
+    """Locate the visible AI chat input element inside a top-level IDE window via Windows UIA."""
+    if not hwnd or app_key not in _IDE_APPS:
+        return None
+    names = _AI_CHAT_INPUT_NAMES.get(app_key, ("Message input", "Chat Input"))
+    with _uia_session() as uia:
+        if uia is None:
+            return None
+        elem, info = _find_visible_uia_element_by_names(uia, hwnd, names)
+        _uia_release(elem)
+        return info
+
+
+def _point_hits_window(x: int, y: int, hwnd: int) -> bool:
+    """Confirm screen coordinate (x, y) visually lands on `hwnd` (not covered by another window)."""
+    pt_hwnd = int(_user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
+    if not pt_hwnd:
+        return False
+    if pt_hwnd == hwnd:
+        return True
+    root_hwnd = int(_user32.GetAncestor(pt_hwnd, _GA_ROOT) or 0)
+    return root_hwnd == hwnd
+
+
+def _click_screen_point_and_restore(x: int, y: int) -> bool:
+    """Click (x, y) via Win32 SendInput and immediately restore the user's previous mouse cursor."""
+    old_pos = wintypes.POINT()
+    has_old = bool(_user32.GetCursorPos(ctypes.byref(old_pos)))
+    vx = int(_user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+    vy = int(_user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+    vw = int(_user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)) or int(_user32.GetSystemMetrics(0)) or 1920
+    vh = int(_user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)) or int(_user32.GetSystemMetrics(1)) or 1080
+    abs_x = max(0, min(65535, int(((x - vx) + 0.5) * 65536.0 / vw)))
+    abs_y = max(0, min(65535, int(((y - vy) + 0.5) * 65536.0 / vh)))
+    move_flags = _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK
+
+    _user32.SetCursorPos(int(x), int(y))
+    events: list[_INPUT] = []
+    for dw_flags, dx, dy in (
+        (move_flags, abs_x, abs_y),
+        (_MOUSEEVENTF_LEFTDOWN, 0, 0),
+        (_MOUSEEVENTF_LEFTUP, 0, 0),
+    ):
+        inp = _INPUT(type=INPUT_MOUSE)
+        inp.union.mi = _MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=dw_flags, time=0, dwExtraInfo=0)
+        events.append(inp)
+    arr = (_INPUT * len(events))(*events)
+    sent = int(_user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT)))
+    if has_old:
+        _user32.SetCursorPos(old_pos.x, old_pos.y)
+    return sent == len(events)
+
+
+def _uia_element_or_ancestor_matches(
+    uia: ctypes.c_void_p,
+    elem: ctypes.c_void_p,
+    target_pid: int,
+    candidate_names: tuple[str, ...],
+    max_depth: int = 3,
+) -> bool:
+    """Return True if `elem` or a direct UIA ControlView ancestor (<= `max_depth`) matches `candidate_names`."""
+    if not elem or not elem.value:
+        return False
+
+    walker = ctypes.c_void_p()
+    hr_w = int(_uia_vt(uia, 14, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(uia, ctypes.byref(walker)))
+    cur = elem
+    owns_cur = False
+    try:
+        for _ in range(max_depth + 1):
+            if not cur or not cur.value:
+                break
+            c_pid = ctypes.c_int(0)
+            _uia_vt(cur, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(cur, ctypes.byref(c_pid))
+            c_name = _uia_read_bstr_prop(cur, 23)
+            if c_name in candidate_names and (not target_pid or int(c_pid.value) == target_pid):
+                return True
+            if hr_w < 0 or not walker.value:
+                break
+            nxt = ctypes.c_void_p()
+            hr_p = int(
+                _uia_vt(walker, 3, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    walker, cur, ctypes.byref(nxt)
+                )
+            )
+            if owns_cur:
+                _uia_release(cur)
+            if hr_p < 0 or not nxt.value:
+                cur = ctypes.c_void_p()
+                owns_cur = False
+                break
+            cur = nxt
+            owns_cur = True
+    finally:
+        if owns_cur:
+            _uia_release(cur)
+        _uia_release(walker)
+    return False
+
+
+def _uia_confirm_chat_box_focused(
+    uia: ctypes.c_void_p,
+    hwnd: int,
+    target_pid: int,
+    candidate_names: tuple[str, ...],
+) -> bool:
+    """Verify UIA keyboard focus belongs to the AI chat input control inside `target_pid`."""
+    focused = ctypes.c_void_p()
+    hr = int(_uia_vt(uia, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(uia, ctypes.byref(focused)))
+    if hr >= 0 and focused.value:
+        try:
+            if _uia_element_or_ancestor_matches(uia, focused, target_pid, candidate_names):
+                return True
+        finally:
+            _uia_release(focused)
+
+    # Fallback check directly against the target box's CurrentHasKeyboardFocus property
+    elem, info = _find_visible_uia_element_by_names(uia, hwnd, candidate_names)
+    _uia_release(elem)
+    return bool(info is not None and info.has_focus)
+
+
+def focus_ai_chat_box(
+    hwnd: int,
+    box: AIChatBoxInfo,
+    app_key: str = "antigravity",
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Verify the target chat box is unoccluded, click & SetFocus into it, and confirm UIA focus."""
+    if not hwnd or not box.rect:
+        return False
+    fg_hwnd = int(_user32.GetForegroundWindow() or 0)
+    if fg_hwnd != hwnd:
+        return False
+
+    pid_val = wintypes.DWORD(0)
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+    target_pid = int(pid_val.value or 0)
+
+    left, top, right, bottom = box.rect
+    click_x = left + max(20, (right - left) // 3)
+    click_y = (top + bottom) // 2
+    if not _point_hits_window(click_x, click_y, hwnd):
+        return False
+
+    names = _AI_CHAT_INPUT_NAMES.get(app_key, (box.name,) if box.name else ("Message input", "Chat Input"))
+    if box.name and box.name not in names:
+        names = (box.name,) + names
+
+    with _uia_session() as uia:
+        if uia is None:
+            return False
+
+        # Confirm the hit point under Windows actually belongs to our chat box element
+        pt_elem = ctypes.c_void_p()
+        hr_pt = int(
+            _uia_vt(uia, 7, ctypes.c_long, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(
+                uia, wintypes.POINT(click_x, click_y), ctypes.byref(pt_elem)
+            )
+        )
+        if hr_pt < 0 or not pt_elem.value:
+            return False
+        try:
+            if not _uia_element_or_ancestor_matches(uia, pt_elem, target_pid, names):
+                return False
+        finally:
+            _uia_release(pt_elem)
+
+        for attempt in range(2):
+            if int(_user32.GetForegroundWindow() or 0) != hwnd:
+                return False
+            if attempt == 1:
+                elem, _ = _find_visible_uia_element_by_names(uia, hwnd, names)
+                if elem.value:
+                    try:
+                        _uia_vt(elem, 3, ctypes.c_long)(elem)  # IUIAutomationElement::SetFocus
+                    finally:
+                        _uia_release(elem)
+                    sleep_fn(0.06)
+            if not _click_screen_point_and_restore(click_x, click_y):
+                return False
+            sleep_fn(0.1)
+            if _uia_confirm_chat_box_focused(uia, hwnd, target_pid, names):
+                return True
+
+    return False
+
+
+def _human_foreground_label(canon: str, pname: str, title: str = "") -> str:
+    """Return a clean human/TTS-friendly label describing the currently focused window."""
+    if canon and canon in _CANONICAL_APP_LABELS:
+        return _CANONICAL_APP_LABELS[canon]
+    if pname:
+        stem = Path(pname).stem.strip()
+        if stem:
+            return stem.replace("-", " ").replace("_", " ").title()
+    clean_title = (title or "").strip()
+    if clean_title:
+        return clean_title[:40]
+    return "another window"
+
+
+def _ensure_foreground_ide_chat_focused(
+    app_name: str,
+    shortcut: str,
+    allow_open_shortcut: bool,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]],
+    proc_name_fn: Callable[[int], str],
+    key_combo_fn: Callable[[list[int]], bool],
+    sleep_fn: Callable[[float], None],
+    chat_locator_fn: Callable[[int, str], Optional[AIChatBoxInfo]],
+    chat_focus_fn: Callable[[int, AIChatBoxInfo, str], bool],
+) -> tuple[Optional[DesktopActionResult], Optional[int], Optional[AIChatBoxInfo], str]:
+    """Strictly validate foreground IDE ownership and locate + focus its live AI chat input box."""
+    key = normalize_app_key(app_name) or "antigravity"
+    if key not in _IDE_APPS:
+        bad_label = _human_foreground_label(key, "")
+        return (
+            DesktopActionResult(
+                ok=False,
+                summary=f"AI chat panel typing is only supported in Antigravity or another code IDE, not {bad_label}.",
+                detail="unsupported_chat_app",
+                app_canonical=key,
+            ),
+            None,
+            None,
+            key,
+        )
+
+    target_label = "Antigravity" if key == "antigravity" else _CANONICAL_APP_LABELS.get(key, key.title())
+    fg = foreground_fn()
+    if fg is None or not fg.hwnd or fg.pid == os.getpid() or not (fg.title or "").strip():
+        return (
+            DesktopActionResult(
+                ok=False,
+                summary=f"No {target_label} window is currently focused on your screen. Click your {target_label} window first.",
+                detail="no_foreground_ide",
+                app_canonical=key,
+            ),
+            None,
+            None,
+            key,
+        )
+
+    cls = fg.class_name or ""
+    pname = proc_name_fn(fg.pid)
+    is_shell = (
+        cls in winapi.SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES
+        or (pname in _PROTECTED_CLOSE_PROCESSES and not (pname == "explorer.exe" and cls == "CabinetWClass"))
+    )
+    if is_shell:
+        return (
+            DesktopActionResult(
+                ok=False,
+                summary=f"No {target_label} window is currently focused on your screen. Click your {target_label} window first.",
+                detail=f"shell_foreground hwnd={fg.hwnd}",
+                app_canonical=key,
+            ),
+            None,
+            None,
+            key,
+        )
+
+    fg_canon = _canonical_app_for_process_name(pname)
+    if fg_canon != key:
+        fg_label = _human_foreground_label(fg_canon, pname, fg.title)
+        return (
+            DesktopActionResult(
+                ok=False,
+                summary=f"Rejected because {fg_label} is currently focused, not {target_label}. Switch to your {target_label} window first.",
+                detail=f"foreground_mismatch hwnd={fg.hwnd} proc={pname or '?'} fg_canon={fg_canon or '?'} expected={key}",
+                app_canonical=key,
+            ),
+            None,
+            None,
+            key,
+        )
+
+    target_hwnd = int(fg.hwnd)
+    box = chat_locator_fn(target_hwnd, key)
+    if box is None:
+        if not allow_open_shortcut:
+            return (
+                DesktopActionResult(
+                    ok=False,
+                    summary=f"I couldn't find an open AI chat panel in this {target_label} window. Ask me to open the AI chat panel first.",
+                    detail=f"chat_box_not_visible hwnd={target_hwnd}",
+                    app_canonical=key,
+                ),
+                None,
+                None,
+                key,
+            )
+
+        focus_err = _focus_ai_chat_input(key, shortcut, key_combo_fn, sleep_fn)
+        if focus_err is not None:
+            return focus_err, None, None, key
+
+        fg_after = foreground_fn()
+        if fg_after is None or int(fg_after.hwnd) != target_hwnd:
+            return (
+                DesktopActionResult(
+                    ok=False,
+                    summary=f"Focus moved away from {target_label} while opening the chat panel, so I cancelled safely.",
+                    detail=f"foreground_changed_after_shortcut expected={target_hwnd}",
+                    app_canonical=key,
+                ),
+                None,
+                None,
+                key,
+            )
+
+        box = chat_locator_fn(target_hwnd, key)
+        if box is None:
+            sleep_fn(0.25)
+            fg_retry = foreground_fn()
+            if fg_retry is None or int(fg_retry.hwnd) != target_hwnd:
+                return (
+                    DesktopActionResult(
+                        ok=False,
+                        summary=f"Focus moved away from {target_label}, so I cancelled safely.",
+                        detail=f"foreground_changed_before_retry expected={target_hwnd}",
+                        app_canonical=key,
+                    ),
+                    None,
+                    None,
+                    key,
+                )
+            box = chat_locator_fn(target_hwnd, key)
+
+    if box is None:
+        return (
+            DesktopActionResult(
+                ok=False,
+                summary=f"I couldn't locate the AI chat input box in the current {target_label} window, so I didn't type anything to keep your files safe.",
+                detail=f"chat_box_not_found hwnd={target_hwnd}",
+                app_canonical=key,
+            ),
+            None,
+            None,
+            key,
+        )
+
+    fg_now = foreground_fn()
+    if fg_now is None or int(fg_now.hwnd) != target_hwnd:
+        return (
+            DesktopActionResult(
+                ok=False,
+                summary=f"Focus moved away from {target_label}, so I cancelled safely.",
+                detail=f"foreground_lost_before_box_focus expected={target_hwnd}",
+                app_canonical=key,
+            ),
+            None,
+            None,
+            key,
+        )
+
+    if not box.has_focus:
+        if not chat_focus_fn(target_hwnd, box, key):
+            return (
+                DesktopActionResult(
+                    ok=False,
+                    summary=f"I found {target_label}'s AI chat panel, but couldn't safely focus its input box, so I didn't paste into your files.",
+                    detail=f"chat_box_focus_failed hwnd={target_hwnd} box={box.name!r}",
+                    app_canonical=key,
+                ),
+                None,
+                None,
+                key,
+            )
+
+    return None, target_hwnd, box, key
+
+
 def open_ai_chat_panel(
     app_name: str = "antigravity",
     project_hint: str = "",
@@ -1178,38 +1818,32 @@ def open_ai_chat_panel(
     focus_fn: Callable[[int], bool] = focus_window,
     key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
     sleep_fn: Callable[[float], None] = time.sleep,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    chat_locator_fn: Callable[[int, str], Optional[AIChatBoxInfo]] = locate_ai_chat_box,
+    chat_focus_fn: Callable[[int, AIChatBoxInfo, str], bool] = focus_ai_chat_box,
 ) -> DesktopActionResult:
-    """Focus the target IDE window and idempotently open/focus its AI chat panel."""
-    key = normalize_app_key(app_name) or "antigravity"
-    win = window_finder(key, project_hint)
-    if win is None:
-        label = "Antigravity" if key == "antigravity" else key.title()
-        return DesktopActionResult(
-            ok=False,
-            summary=f"I couldn't find an open {label} window right now. Ask me to open {label} first!",
-            detail="window not found",
-            app_canonical=key,
-        )
+    """Strictly verify the active window is the target IDE, then locate and focus its AI chat panel."""
+    del project_hint, window_finder, focus_fn
+    err, target_hwnd, _box, key = _ensure_foreground_ide_chat_focused(
+        app_name=app_name,
+        shortcut=shortcut,
+        allow_open_shortcut=True,
+        foreground_fn=foreground_fn,
+        proc_name_fn=proc_name_fn,
+        key_combo_fn=key_combo_fn,
+        sleep_fn=sleep_fn,
+        chat_locator_fn=chat_locator_fn,
+        chat_focus_fn=chat_focus_fn,
+    )
+    if err is not None or target_hwnd is None:
+        return err  # type: ignore[return-value]
 
-    if not focus_fn(win.hwnd):
-        label = "Antigravity" if key == "antigravity" else key.title()
-        return DesktopActionResult(
-            ok=False,
-            summary=f"Couldn't bring {label} into focus (is the PC locked?).",
-            detail="focus_window failed",
-            app_canonical=key,
-        )
-    sleep_fn(0.25)
-
-    focus_err = _focus_ai_chat_input(key, shortcut, key_combo_fn, sleep_fn)
-    if focus_err is not None:
-        return focus_err
-
-    label = "Antigravity" if key == "antigravity" else key.title()
+    label = "Antigravity" if key == "antigravity" else _CANONICAL_APP_LABELS.get(key, key.title())
     return DesktopActionResult(
         ok=True,
-        summary=f"Done! The chat panel is open in {label}. Ready for your prompt.",
-        detail=f"focused hwnd={win.hwnd}, shortcut={shortcut}",
+        summary=f"Done! The chat panel is focused in {label}. Ready for your prompt.",
+        detail=f"focused hwnd={target_hwnd}, shortcut={shortcut}",
         app_canonical=key,
     )
 
@@ -1226,44 +1860,56 @@ def send_prompt_to_ai_chat(
     clipboard_fn: Callable[[str], bool] = _set_clipboard_unicode_text,
     key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
     sleep_fn: Callable[[float], None] = time.sleep,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    chat_locator_fn: Callable[[int, str], Optional[AIChatBoxInfo]] = locate_ai_chat_box,
+    chat_focus_fn: Callable[[int, AIChatBoxInfo, str], bool] = focus_ai_chat_box,
 ) -> DesktopActionResult:
-    """Focus the IDE window, force focus into the AI chat box, paste prompt text, and press Enter."""
+    """Strictly validate foreground IDE, locate and focus its AI chat input box, paste prompt, and submit."""
     clean_prompt = (prompt_text or "").strip()
     if not clean_prompt:
         return DesktopActionResult(ok=False, summary="You didn't give me a prompt to type yet.")
 
-    key = normalize_app_key(app_name) or "antigravity"
-    win = window_finder(key, project_hint)
-    if win is None:
-        label = "Antigravity" if key == "antigravity" else key.title()
+    del project_hint, window_finder, focus_fn
+    err, target_hwnd, _box, key = _ensure_foreground_ide_chat_focused(
+        app_name=app_name,
+        shortcut=shortcut,
+        allow_open_shortcut=open_panel,
+        foreground_fn=foreground_fn,
+        proc_name_fn=proc_name_fn,
+        key_combo_fn=key_combo_fn,
+        sleep_fn=sleep_fn,
+        chat_locator_fn=chat_locator_fn,
+        chat_focus_fn=chat_focus_fn,
+    )
+    if err is not None or target_hwnd is None:
+        return err  # type: ignore[return-value]
+
+    label = "Antigravity" if key == "antigravity" else _CANONICAL_APP_LABELS.get(key, key.title())
+
+    fg_pre = foreground_fn()
+    if fg_pre is None or int(fg_pre.hwnd) != target_hwnd:
         return DesktopActionResult(
             ok=False,
-            summary=f"I couldn't find an open {label} window right now. Ask me to open {label} first!",
-            detail="window not found",
+            summary=f"Your active window switched away from {label} before I copied your prompt, so I cancelled safely.",
+            detail=f"foreground_changed_pre_clipboard expected={target_hwnd}",
             app_canonical=key,
         )
-
-    if not focus_fn(win.hwnd):
-        label = "Antigravity" if key == "antigravity" else key.title()
-        return DesktopActionResult(
-            ok=False,
-            summary=f"Couldn't bring {label} into focus before pasting (is the PC locked?).",
-            detail="focus_window failed",
-            app_canonical=key,
-        )
-    sleep_fn(0.25)
-
-    # Always focus the AI chat panel safely before pasting when open_panel=True (idempotent via Ctrl+0 -> Ctrl+L)
-    if open_panel:
-        focus_err = _focus_ai_chat_input(key, shortcut, key_combo_fn, sleep_fn)
-        if focus_err is not None:
-            return focus_err
 
     if not clipboard_fn(clean_prompt):
         return DesktopActionResult(
             ok=False,
             summary="Couldn't copy your prompt to the Windows clipboard.",
             detail="clipboard failed",
+            app_canonical=key,
+        )
+
+    fg_paste = foreground_fn()
+    if fg_paste is None or int(fg_paste.hwnd) != target_hwnd:
+        return DesktopActionResult(
+            ok=False,
+            summary=f"Your active window switched away from {label} before pasting, so I cancelled safely.",
+            detail=f"foreground_changed_pre_paste expected={target_hwnd}",
             app_canonical=key,
         )
 
@@ -1277,12 +1923,19 @@ def send_prompt_to_ai_chat(
 
     if submit:
         sleep_fn(0.2)
+        fg_submit = foreground_fn()
+        if fg_submit is None or int(fg_submit.hwnd) != target_hwnd:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Pasted your prompt, then stopped before pressing Enter because focus left {label}.",
+                detail=f"foreground_changed_pre_submit expected={target_hwnd}",
+                app_canonical=key,
+            )
         key_combo_fn([VK_RETURN])
 
-    label = "Antigravity" if key == "antigravity" else key.title()
     return DesktopActionResult(
         ok=True,
         summary=f"Done! I sent your prompt to {label}'s chat panel.",
-        detail=f"focused hwnd={win.hwnd}, chars={len(clean_prompt)}, open_panel={open_panel}",
+        detail=f"focused hwnd={target_hwnd}, chars={len(clean_prompt)}, open_panel={open_panel}",
         app_canonical=key,
     )

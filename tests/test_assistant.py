@@ -102,33 +102,67 @@ class TestDesktopActions(unittest.TestCase):
                 self.assertEqual(res_proj.resolved_path, str(proj))
                 self.assertEqual(launched[-1][0], [str(fake_ag), "--reuse-window", str(proj)])
 
-        # send_prompt_to_ai_chat focuses window, sends shortcut, copies Unicode text, pastes, and submits
-        fake_win = winapi.WindowInfo(
-            hwnd=12345, pid=999, title="trackqa - Antigravity IDE", class_name="Chrome_WidgetWin_1",
+        # send_prompt_to_ai_chat strictly requires foreground Antigravity, locates AI chat box,
+        # focuses it even when cursor is elsewhere, copies Unicode text, pastes, and submits
+        fake_ag_win = winapi.WindowInfo(
+            hwnd=12345, pid=999, title="KABOOM - Antigravity IDE - paths.py", class_name="Chrome_WidgetWin_1",
             is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
         )
+        fake_chrome_win = winapi.WindowInfo(
+            hwnd=67890, pid=888, title="GitHub - Google Chrome", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        fake_box = desk_mod.AIChatBoxInfo(
+            hwnd=12345, name="Message input", rect=(980, 550, 1260, 595), has_focus=False, control_type=50003,
+        )
+
+        # Case 1: Cursor is inside paths.py, panel ALREADY visible -> locates & focuses chat box directly without Ctrl+L
         combos: list[list[int]] = []
         pasted: list[str] = []
-        focused: list[int] = []
-
-        res_prompt = desk_mod.send_prompt_to_ai_chat(
+        box_focused: list[tuple[int, str, str]] = []
+        res_direct = desk_mod.send_prompt_to_ai_chat(
             "Explain the login flow",
             app_name="antigravity",
-            project_hint="trackqa",
             shortcut="ctrl+l",
             submit=True,
-            window_finder=lambda _app, _hint: fake_win,
-            focus_fn=lambda hwnd: (focused.append(hwnd) or True),
+            foreground_fn=lambda: fake_ag_win,
+            proc_name_fn=lambda _pid: "antigravity ide.exe",
+            chat_locator_fn=lambda _hwnd, _key: fake_box,
+            chat_focus_fn=lambda hwnd, box, key: (box_focused.append((hwnd, box.name, key)) or True),
             clipboard_fn=lambda txt: (pasted.append(txt) or True),
             key_combo_fn=lambda vks: (combos.append(vks) or True),
             sleep_fn=lambda _s: None,
         )
-        self.assertTrue(res_prompt.ok)
-        self.assertEqual(focused, [12345])
+        self.assertTrue(res_direct.ok)
+        self.assertEqual(box_focused, [(12345, "Message input", "antigravity")])
         self.assertEqual(pasted, ["Explain the login flow"])
-        # Ctrl+1 (escape terminal) -> Ctrl+0 (leave code file) -> Ctrl+L (focus AI chat) -> never pastes into codebase!
+        self.assertEqual(combos, [[desk_mod.VK_CONTROL, ord("V")], [desk_mod.VK_RETURN]])
+
+        # Case 2: Chat panel currently closed inside Antigravity -> opens via Ctrl+1 -> Ctrl+0 -> Ctrl+L, then focuses & pastes
+        loc_calls = {"n": 0}
+        def locator_after_open(_hwnd: int, _key: str) -> Optional[desk_mod.AIChatBoxInfo]:
+            loc_calls["n"] += 1
+            return None if loc_calls["n"] == 1 else fake_box
+
+        combos_open: list[list[int]] = []
+        pasted_open: list[str] = []
+        res_open_and_send = desk_mod.send_prompt_to_ai_chat(
+            "Run diagnostics",
+            app_name="antigravity",
+            shortcut="ctrl+l",
+            submit=True,
+            foreground_fn=lambda: fake_ag_win,
+            proc_name_fn=lambda _pid: "antigravity ide.exe",
+            chat_locator_fn=locator_after_open,
+            chat_focus_fn=lambda _hwnd, _box, _key: True,
+            clipboard_fn=lambda txt: (pasted_open.append(txt) or True),
+            key_combo_fn=lambda vks: (combos_open.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res_open_and_send.ok)
+        self.assertEqual(pasted_open, ["Run diagnostics"])
         self.assertEqual(
-            combos,
+            combos_open,
             [
                 [desk_mod.VK_CONTROL, ord("1")],
                 [desk_mod.VK_CONTROL, ord("0")],
@@ -138,14 +172,20 @@ class TestDesktopActions(unittest.TestCase):
             ],
         )
 
-        # Standalone open_ai_chat_panel also sends Ctrl+1 -> Ctrl+0 -> Ctrl+L cleanly (idempotent!)
+        # Standalone open_ai_chat_panel also respects strict foreground + locates & focuses chat panel cleanly
         chat_combos: list[list[int]] = []
+        open_calls = {"n": 0}
+        def locator_for_open_cmd(_hwnd: int, _key: str) -> Optional[desk_mod.AIChatBoxInfo]:
+            open_calls["n"] += 1
+            return None if open_calls["n"] == 1 else fake_box
+
         res_chat = desk_mod.open_ai_chat_panel(
             app_name="antigravity",
-            project_hint="trackqa",
             shortcut="ctrl+l",
-            window_finder=lambda _app, _hint: fake_win,
-            focus_fn=lambda _hwnd: True,
+            foreground_fn=lambda: fake_ag_win,
+            proc_name_fn=lambda _pid: "antigravity ide.exe",
+            chat_locator_fn=locator_for_open_cmd,
+            chat_focus_fn=lambda _hwnd, _box, _key: True,
             key_combo_fn=lambda vks: (chat_combos.append(vks) or True),
             sleep_fn=lambda _s: None,
         )
@@ -155,39 +195,106 @@ class TestDesktopActions(unittest.TestCase):
             [[desk_mod.VK_CONTROL, ord("1")], [desk_mod.VK_CONTROL, ord("0")], [desk_mod.VK_CONTROL, ord("L")]],
         )
 
-        # Safety guard: if focus_fn OR Ctrl+0/Ctrl+L fails, clipboard & Ctrl+V MUST NEVER run (protects open code files!)
+        # STRICT REJECTION: Foreground is Google Chrome (not Antigravity) -> rejects BOTH prompt & open_chat without clipboard/keys!
         aborted_paste: list[str] = []
         aborted_combos: list[list[int]] = []
-        res_focus_fail = desk_mod.send_prompt_to_ai_chat(
-            "Do not touch my code file",
-            window_finder=lambda _app, _hint: fake_win,
-            focus_fn=lambda _hwnd: False,
+        res_chrome_reject = desk_mod.send_prompt_to_ai_chat(
+            "Do not paste in Chrome!",
+            foreground_fn=lambda: fake_chrome_win,
+            proc_name_fn=lambda _pid: "chrome.exe",
+            chat_locator_fn=lambda _hwnd, _key: fake_box,
+            chat_focus_fn=lambda _hwnd, _box, _key: True,
             clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
             key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
             sleep_fn=lambda _s: None,
         )
-        self.assertFalse(res_focus_fail.ok)
+        self.assertFalse(res_chrome_reject.ok)
+        self.assertIn("Google Chrome", res_chrome_reject.summary)
         self.assertEqual(aborted_paste, [])
         self.assertEqual(aborted_combos, [])
 
-        res_sidebar_fail = desk_mod.send_prompt_to_ai_chat(
-            "Do not touch my code file",
-            window_finder=lambda _app, _hint: fake_win,
-            focus_fn=lambda _hwnd: True,
-            clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
-            key_combo_fn=lambda vks: False,
+        res_chrome_open = desk_mod.open_ai_chat_panel(
+            foreground_fn=lambda: fake_chrome_win,
+            proc_name_fn=lambda _pid: "chrome.exe",
+            chat_locator_fn=lambda _hwnd, _key: fake_box,
+            chat_focus_fn=lambda _hwnd, _box, _key: True,
+            key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
             sleep_fn=lambda _s: None,
         )
-        self.assertFalse(res_sidebar_fail.ok)
+        self.assertFalse(res_chrome_open.ok)
+        self.assertIn("Google Chrome", res_chrome_open.summary)
+        self.assertEqual(aborted_combos, [])
+
+        # Missing foreground window (e.g. desktop / lock screen) cleanly rejects with zero clipboard/keys
+        res_no_fg = desk_mod.send_prompt_to_ai_chat(
+            "Hello",
+            foreground_fn=lambda: None,
+            clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
+            key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_no_fg.ok)
+        self.assertIn("No Antigravity window", res_no_fg.summary)
+        self.assertEqual(aborted_paste, [])
+        self.assertEqual(aborted_combos, [])
+
+        # Safety guard: if UIA cannot locate chat box OR cannot focus chat box, NEVER copy or paste into open files!
+        res_unlocated = desk_mod.send_prompt_to_ai_chat(
+            "Do not touch my code file",
+            foreground_fn=lambda: fake_ag_win,
+            proc_name_fn=lambda _pid: "antigravity ide.exe",
+            chat_locator_fn=lambda _hwnd, _key: None,
+            clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
+            key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_unlocated.ok)
         self.assertEqual(aborted_paste, [])
 
-        # Missing Antigravity window returns clean guidance without crashing
-        res_missing = desk_mod.send_prompt_to_ai_chat(
-            "Hello",
-            window_finder=lambda _app, _hint: None,
+        aborted_combos.clear()
+        res_box_focus_fail = desk_mod.send_prompt_to_ai_chat(
+            "Do not touch my code file",
+            foreground_fn=lambda: fake_ag_win,
+            proc_name_fn=lambda _pid: "antigravity ide.exe",
+            chat_locator_fn=lambda _hwnd, _key: fake_box,
+            chat_focus_fn=lambda _hwnd, _box, _key: False,
+            clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
+            key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
         )
-        self.assertFalse(res_missing.ok)
-        self.assertIn("open Antigravity first", res_missing.summary)
+        self.assertFalse(res_box_focus_fail.ok)
+        self.assertEqual(aborted_paste, [])
+        self.assertEqual(aborted_combos, [])
+
+        # Mid-flight switch to Chrome right before pasting aborts BEFORE sending Ctrl+V!
+        fg_seq = [fake_ag_win, fake_ag_win, fake_ag_win, fake_chrome_win]
+        mid_combos: list[list[int]] = []
+        mid_paste: list[str] = []
+        res_mid_switch = desk_mod.send_prompt_to_ai_chat(
+            "Abort before paste",
+            foreground_fn=lambda: fg_seq.pop(0) if fg_seq else fake_chrome_win,
+            proc_name_fn=lambda pid: "antigravity ide.exe" if pid == 999 else "chrome.exe",
+            chat_locator_fn=lambda _hwnd, _key: fake_box,
+            chat_focus_fn=lambda _hwnd, _box, _key: True,
+            clipboard_fn=lambda txt: (mid_paste.append(txt) or True),
+            key_combo_fn=lambda vks: (mid_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_mid_switch.ok)
+        self.assertEqual(mid_combos, [])
+
+        # Non-IDE target app is strictly rejected even if requested directly
+        res_non_ide = desk_mod.send_prompt_to_ai_chat(
+            "Hello browser",
+            app_name="chrome",
+            foreground_fn=lambda: fake_chrome_win,
+            proc_name_fn=lambda _pid: "chrome.exe",
+            clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
+            key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_non_ide.ok)
+        self.assertEqual(aborted_paste, [])
 
 
 class TestDeeDeeConversationalAssistant(unittest.TestCase):
@@ -224,6 +331,13 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
         self.assertEqual(t4.action, "send_ai_prompt")
         self.assertEqual(t4.params["prompt"], "fix the unit tests")
         self.assertEqual(t4.params["app"], "antigravity")
+
+        # Even if user previously opened Chrome, AI chat actions target IDE ("antigravity") cleanly
+        deedee.note_action_context(app="chrome")
+        t4_after_chrome = deedee.respond('type this prompt "check tests"')
+        self.assertEqual(t4_after_chrome.action, "send_ai_prompt")
+        self.assertEqual(t4_after_chrome.params["app"], "antigravity")
+        deedee.note_action_context(app="antigravity")
 
         # Turn 5: Farewell returns cleanly to Standby (awake=False)
         t6 = deedee.respond("Bye DeeDee")

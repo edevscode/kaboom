@@ -108,9 +108,10 @@ class TestWebAppAuthAndTunnelHelpers(unittest.TestCase):
         self.assertFalse(
             webapp_mod.verify_telegram_init_data(other_user, FAKE_BOT_TOKEN, OWNER_UID, now_ts=now)
         )
-        # Tampered signature rejected
+        # Tampered signature rejected (swap last hex byte away from whatever HMAC ended with)
+        bad_tail = "00" if valid.endswith("ff") else "ff"
         self.assertFalse(
-            webapp_mod.verify_telegram_init_data(valid[:-2] + "ff", FAKE_BOT_TOKEN, OWNER_UID, now_ts=now)
+            webapp_mod.verify_telegram_init_data(valid[:-2] + bad_tail, FAKE_BOT_TOKEN, OWNER_UID, now_ts=now)
         )
         # Expired auth_date (>24h old) rejected
         stale = _build_signed_init_data(FAKE_BOT_TOKEN, OWNER_UID, auth_date=int(now - 90000))

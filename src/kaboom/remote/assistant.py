@@ -504,6 +504,11 @@ class DeeDeeAssistant:
             if chat_panel_open is not None:
                 self.memory.chat_panel_open = bool(chat_panel_open)
 
+    def _target_ide_app_locked(self) -> str:
+        """Return the last-used IDE key when directing AI chat actions (never leak Chrome/non-IDE)."""
+        last = (self.memory.last_app or "").strip().lower()
+        return last if last in {"antigravity", "vscode", "cursor", "windsurf"} else "antigravity"
+
     def build_greeting(self) -> str:
         who = self._owner_suffix()
         return f"Hi{who}, I'm {self.assistant_name}! How are you? How may I help you?"
@@ -581,7 +586,7 @@ class DeeDeeAssistant:
 
         with self._lock:
             p_stage = self.memory.prompt_stage
-            mem_app = self.memory.last_app or "antigravity"
+            mem_app = self._target_ide_app_locked()
 
         # 0A. Active Prompt Collection Mode ("collecting"):
         #     Accumulate spoken prompt chunks silently until 15s idle (or explicit cancel/done)!
@@ -853,7 +858,7 @@ class DeeDeeAssistant:
                             stripped_prompt = _clean_prompt_value(prompt_val[: m_inline_done.start()])
                             if stripped_prompt:
                                 with self._lock:
-                                    target_app = self.memory.last_app or "antigravity"
+                                    target_app = self._target_ide_app_locked()
                                     self.memory.prompt_stage = "idle"
                                     self.memory.prompt_chunks.clear()
                                 reply = f"Okay{who}, I will now type and send your prompt."
@@ -882,7 +887,7 @@ class DeeDeeAssistant:
                             prompt_has_text=True,
                         )
                     with self._lock:
-                        target_app = self.memory.last_app or "antigravity"
+                        target_app = self._target_ide_app_locked()
                         already_open = self.memory.chat_panel_open
                     open_now = bool(should_open_panel and not already_open)
                     reply = (
@@ -902,7 +907,7 @@ class DeeDeeAssistant:
         #    4c. Standalone "open chat panel" / "open AI chat panel"
         if _OPEN_CHAT_ONLY_RE.search(clean_body):
             with self._lock:
-                target_app = self.memory.last_app or "antigravity"
+                target_app = self._target_ide_app_locked()
             reply = f"Okay{who}, I will open the AI chat panel now."
             self._remember(raw, reply)
             return AssistantTurnResult(

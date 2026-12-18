@@ -536,7 +536,8 @@ class KaboomRemoteController:
             return res
 
         if action == "open_chat_panel":
-            app_name = str(params.get("app") or self._assistant.memory.last_app or "antigravity")
+            raw_app = str(params.get("app") or self._assistant.memory.last_app or "antigravity").lower()
+            app_name = raw_app if raw_app in {"antigravity", "vscode", "cursor", "windsurf"} else "antigravity"
             res = self._open_chat_fn(
                 app_name=app_name,
                 project_hint=self._assistant.memory.last_project_name,
@@ -589,7 +590,8 @@ class KaboomRemoteController:
 
         if action == "send_ai_prompt":
             prompt_txt = str(params.get("prompt") or "").strip()
-            app_name = str(params.get("app") or self._assistant.memory.last_app or "antigravity")
+            raw_app = str(params.get("app") or self._assistant.memory.last_app or "antigravity").lower()
+            app_name = raw_app if raw_app in {"antigravity", "vscode", "cursor", "windsurf"} else "antigravity"
             submit = bool(params.get("submit", True))
             open_panel = bool(params.get("open_panel", True))
             kwargs: dict[str, Any] = {
