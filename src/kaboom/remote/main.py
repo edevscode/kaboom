@@ -631,7 +631,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 assert webapp_server is not None
                 local_port = webapp_server.start()
                 tunnel = CloudflareQuickTunnel(local_port=local_port, logger=logger)
-                pub_url = tunnel.start(timeout_seconds=25.0)
+                pub_url = tunnel.start(timeout_seconds=22.0, max_attempts=3)
                 if not pub_url:
                     return None
                 return f"{pub_url}/#token={webapp_server.session_token}"

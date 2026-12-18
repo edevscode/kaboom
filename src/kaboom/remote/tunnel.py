@@ -79,16 +79,33 @@ class CloudflareQuickTunnel:
         proc = self._proc
         return proc is not None and proc.poll() is None
 
-    def start(self, timeout_seconds: float = 25.0) -> Optional[str]:
-        """Start cloudflared and wait until the HTTPS `trycloudflare.com` URL is ready."""
+    def start(self, timeout_seconds: float = 22.0, max_attempts: int = 3) -> Optional[str]:
+        """Start cloudflared with automatic retry on transient ISP/API timeouts."""
         if self._exe is None or not self._exe.is_file():
             self._logger.info("cloudflared not found; DeeDee Mini App HTTPS tunnel disabled.")
             return None
 
+        attempts = max(1, int(max_attempts))
+        for attempt in range(1, attempts + 1):
+            url = self._start_once(timeout_seconds=timeout_seconds)
+            if url:
+                return url
+            if attempt < attempts:
+                self._logger.info(
+                    "Retrying cloudflared HTTPS tunnel (%d/%d)...",
+                    attempt + 1,
+                    attempts,
+                )
+                time.sleep(1.0)
+        return None
+
+    def _start_once(self, timeout_seconds: float = 22.0) -> Optional[str]:
+        """Spawn a single cloudflared attempt and wait for an assigned trycloudflare.com URL."""
         self.stop()
         self._url_ready.clear()
         with self._lock:
             self._public_url = None
+            self._last_error_line = ""
 
         cmd = [
             str(self._exe),
@@ -126,7 +143,7 @@ class CloudflareQuickTunnel:
         )
         self._drain_thread.start()
 
-        deadline = time.monotonic() + max(3.0, float(timeout_seconds))
+        deadline = time.monotonic() + max(5.0, float(timeout_seconds))
         while time.monotonic() < deadline:
             if self._url_ready.wait(timeout=0.25):
                 url = self.public_url
@@ -136,7 +153,12 @@ class CloudflareQuickTunnel:
             if self._proc.poll() is not None:
                 break
 
-        self._logger.warning("Timed out waiting for cloudflared HTTPS tunnel URL.")
+        with self._lock:
+            err_detail = getattr(self, "_last_error_line", "")
+        if err_detail:
+            self._logger.warning("cloudflared quick tunnel failed: %s", err_detail)
+        else:
+            self._logger.warning("Timed out waiting for cloudflared HTTPS tunnel URL.")
         self.stop()
         return None
 
@@ -147,8 +169,12 @@ class CloudflareQuickTunnel:
             return
         try:
             for line in stream:
+                stripped = line.strip()
+                if "failed to request" in stripped.lower() or "err " in stripped.lower():
+                    with self._lock:
+                        self._last_error_line = stripped[:200]
                 if not self._url_ready.is_set():
-                    url = extract_tunnel_url(line)
+                    url = extract_tunnel_url(stripped)
                     if url:
                         with self._lock:
                             self._public_url = url
