@@ -155,6 +155,7 @@ class TestDesktopActions(unittest.TestCase):
             proc_name_fn=lambda _pid: "antigravity ide.exe",
             chat_locator_fn=locator_after_open,
             chat_focus_fn=lambda _hwnd, _box, _key: True,
+            panel_toggle_state_fn=lambda _hwnd: None,
             clipboard_fn=lambda txt: (pasted_open.append(txt) or True),
             key_combo_fn=lambda vks: (combos_open.append(vks) or True),
             sleep_fn=lambda _s: None,
@@ -167,6 +168,38 @@ class TestDesktopActions(unittest.TestCase):
                 [desk_mod.VK_CONTROL, ord("1")],
                 [desk_mod.VK_CONTROL, ord("0")],
                 [desk_mod.VK_CONTROL, ord("L")],
+                [desk_mod.VK_CONTROL, ord("V")],
+                [desk_mod.VK_RETURN],
+            ],
+        )
+
+        # Case 3: Antigravity Agent panel toggle is OFF (0) -> uses Ctrl+Alt+B directly and polls until box mounts!
+        toggle_calls = {"n": 0}
+        def locator_after_toggle_agent(_hwnd: int, _key: str) -> Optional[desk_mod.AIChatBoxInfo]:
+            toggle_calls["n"] += 1
+            return None if toggle_calls["n"] < 3 else fake_box
+
+        toggle_combos: list[list[int]] = []
+        toggle_pasted: list[str] = []
+        res_toggle_open = desk_mod.send_prompt_to_ai_chat(
+            "Check live tests",
+            app_name="antigravity",
+            submit=True,
+            foreground_fn=lambda: fake_ag_win,
+            proc_name_fn=lambda _pid: "antigravity ide.exe",
+            chat_locator_fn=locator_after_toggle_agent,
+            chat_focus_fn=lambda _hwnd, _box, _key: True,
+            panel_toggle_state_fn=lambda _hwnd: 0,
+            clipboard_fn=lambda txt: (toggle_pasted.append(txt) or True),
+            key_combo_fn=lambda vks: (toggle_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res_toggle_open.ok)
+        self.assertEqual(toggle_pasted, ["Check live tests"])
+        self.assertEqual(
+            toggle_combos,
+            [
+                [desk_mod.VK_CONTROL, desk_mod.VK_MENU, ord("B")],
                 [desk_mod.VK_CONTROL, ord("V")],
                 [desk_mod.VK_RETURN],
             ],
@@ -186,6 +219,7 @@ class TestDesktopActions(unittest.TestCase):
             proc_name_fn=lambda _pid: "antigravity ide.exe",
             chat_locator_fn=locator_for_open_cmd,
             chat_focus_fn=lambda _hwnd, _box, _key: True,
+            panel_toggle_state_fn=lambda _hwnd: 1,
             key_combo_fn=lambda vks: (chat_combos.append(vks) or True),
             sleep_fn=lambda _s: None,
         )
@@ -244,6 +278,7 @@ class TestDesktopActions(unittest.TestCase):
             foreground_fn=lambda: fake_ag_win,
             proc_name_fn=lambda _pid: "antigravity ide.exe",
             chat_locator_fn=lambda _hwnd, _key: None,
+            panel_toggle_state_fn=lambda _hwnd: 1,
             clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
             key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
             sleep_fn=lambda _s: None,

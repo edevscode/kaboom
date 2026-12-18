@@ -543,6 +543,13 @@ class KaboomRemoteController:
                 project_hint=self._assistant.memory.last_project_name,
                 shortcut=self.config.ai_chat_shortcut,
             )
+            self.logger.info(
+                "HUD desktop action open_chat_panel: ok=%s, app=%s, detail=%s, summary=%s",
+                res.ok,
+                app_name,
+                res.detail,
+                res.summary,
+            )
             if res.ok:
                 self._assistant.note_action_context(
                     app=res.app_canonical or app_name,
@@ -603,6 +610,13 @@ class KaboomRemoteController:
             if self._send_ai_prompt_fn is send_prompt_to_ai_chat or "open_panel" in params:
                 kwargs["open_panel"] = open_panel
             res = self._send_ai_prompt_fn(prompt_txt, **kwargs)
+            self.logger.info(
+                "HUD desktop action send_ai_prompt: ok=%s, app=%s, detail=%s, summary=%s",
+                res.ok,
+                app_name,
+                res.detail,
+                res.summary,
+            )
             if res.ok:
                 self._assistant.note_action_context(
                     app=res.app_canonical or app_name,

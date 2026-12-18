@@ -1238,13 +1238,20 @@ class _GUID(ctypes.Structure):
     ]
 
 
+class _VARIANT_VAL(ctypes.Union):
+    _fields_ = [
+        ("i4_val", ctypes.c_long),
+        ("ptr_val", ctypes.c_void_p),
+    ]
+
+
 class _VARIANT(ctypes.Structure):
     _fields_ = [
         ("vt", wintypes.WORD),
         ("wReserved1", wintypes.WORD),
         ("wReserved2", wintypes.WORD),
         ("wReserved3", wintypes.WORD),
-        ("ptr_val", ctypes.c_void_p),
+        ("val", _VARIANT_VAL),
         ("pad_val", ctypes.c_void_p),
     ]
 
@@ -1255,8 +1262,17 @@ def _make_guid(guid_str: str) -> _GUID:
 
 _CLSID_CUIAutomation = _make_guid("ff48dba4-60ef-4201-aa87-54103eef594e")
 _IID_IUIAutomation = _make_guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
+_UIA_CONTROL_TYPE_PROPERTY_ID = 30003
 _UIA_NAME_PROPERTY_ID = 30005
 _UIA_TREESCOPE_DESCENDANTS = 4
+_UIA_TOGGLE_PATTERN_ID = 10015
+_UIA_CTRL_COMBOBOX = 50003
+_UIA_CTRL_EDIT = 50004
+_UIA_CTRL_TEXT = 50020
+_UIA_CTRL_DOCUMENT = 50030
+_UIA_CHAT_INPUT_CTRL_TYPES: frozenset[int] = frozenset({_UIA_CTRL_COMBOBOX, _UIA_CTRL_EDIT, _UIA_CTRL_DOCUMENT})
+_UIA_PRIMARY_INPUT_CTRL_TYPES: frozenset[int] = frozenset({_UIA_CTRL_COMBOBOX, _UIA_CTRL_EDIT})
+_VT_I4 = 3
 _VT_BSTR = 8
 
 _ole32 = ctypes.WinDLL("ole32", use_last_error=True)
@@ -1330,19 +1346,77 @@ def _uia_session() -> Iterator[Optional[ctypes.c_void_p]]:
             _ole32.CoUninitialize()
 
 
+def _inspect_uia_chat_candidate(
+    item: ctypes.c_void_p,
+    hwnd: int,
+    win_rect: wintypes.RECT,
+    has_win_rect: bool,
+    fallback_name: str,
+) -> Optional[AIChatBoxInfo]:
+    """Extract AIChatBoxInfo if `item` is a visible, keyboard-focusable input box inside `hwnd`."""
+    offscreen = wintypes.BOOL(0)
+    _uia_vt(item, 38, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(offscreen))
+    if offscreen.value:
+        return None
+
+    kb_focusable = wintypes.BOOL(0)
+    _uia_vt(item, 27, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(kb_focusable))
+    if not kb_focusable.value:
+        return None
+
+    ctrl_type = ctypes.c_int(0)
+    _uia_vt(item, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(item, ctypes.byref(ctrl_type))
+    if int(ctrl_type.value) not in _UIA_CHAT_INPUT_CTRL_TYPES:
+        return None
+
+    rect = wintypes.RECT()
+    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+    if hr_r < 0:
+        return None
+    width = int(rect.right) - int(rect.left)
+    height = int(rect.bottom) - int(rect.top)
+    if width < 40 or height < 16:
+        return None
+    if has_win_rect and (
+        rect.left < win_rect.left - 24
+        or rect.top < win_rect.top - 24
+        or rect.right > win_rect.right + 24
+        or rect.bottom > win_rect.bottom + 24
+    ):
+        return None
+
+    has_focus = wintypes.BOOL(0)
+    _uia_vt(item, 26, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(has_focus))
+    return AIChatBoxInfo(
+        hwnd=int(hwnd),
+        name=_uia_read_bstr_prop(item, 23) or fallback_name,
+        rect=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+        has_focus=bool(has_focus.value),
+        control_type=int(ctrl_type.value),
+    )
+
+
 def _find_visible_uia_element_by_names(
     uia: ctypes.c_void_p,
     hwnd: int,
     candidate_names: tuple[str, ...],
+    scope_root: Optional[ctypes.c_void_p] = None,
 ) -> tuple[ctypes.c_void_p, Optional[AIChatBoxInfo]]:
-    """Locate a visible, on-screen UIA element inside `hwnd` matching one of `candidate_names`."""
+    """Locate a visible, keyboard-focusable chat input UIA element inside `hwnd` (never static Text nodes)."""
     win_rect = wintypes.RECT()
     has_win_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(win_rect)))
 
-    root = ctypes.c_void_p()
-    hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
-    if hr < 0 or not root.value:
-        return ctypes.c_void_p(), None
+    owns_root = scope_root is None
+    if scope_root is not None and scope_root.value:
+        root = scope_root
+    else:
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return ctypes.c_void_p(), None
+
+    fallback_doc_elem = ctypes.c_void_p()
+    fallback_doc_info: Optional[AIChatBoxInfo] = None
 
     try:
         for cand_name in candidate_names:
@@ -1352,7 +1426,7 @@ def _find_visible_uia_element_by_names(
             try:
                 if not bstr:
                     continue
-                var = _VARIANT(vt=_VT_BSTR, ptr_val=bstr)
+                var = _VARIANT(vt=_VT_BSTR, val=_VARIANT_VAL(ptr_val=bstr))
                 hr_c = int(
                     _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
                         uia, _UIA_NAME_PROPERTY_ID, var, ctypes.byref(cond)
@@ -1378,50 +1452,17 @@ def _find_visible_uia_element_by_names(
                         continue
                     keep_item = False
                     try:
-                        offscreen = wintypes.BOOL(0)
-                        _uia_vt(item, 38, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
-                            item, ctypes.byref(offscreen)
-                        )
-                        if offscreen.value:
+                        info = _inspect_uia_chat_candidate(item, hwnd, win_rect, has_win_rect, cand_name)
+                        if info is None:
                             continue
-
-                        rect = wintypes.RECT()
-                        hr_r = int(
-                            _uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(
-                                item, ctypes.byref(rect)
-                            )
-                        )
-                        if hr_r < 0:
-                            continue
-                        width = int(rect.right) - int(rect.left)
-                        height = int(rect.bottom) - int(rect.top)
-                        if width < 40 or height < 16:
-                            continue
-                        if has_win_rect and (
-                            rect.left < win_rect.left - 16
-                            or rect.top < win_rect.top - 16
-                            or rect.right > win_rect.right + 16
-                            or rect.bottom > win_rect.bottom + 16
-                        ):
-                            continue
-
-                        has_focus = wintypes.BOOL(0)
-                        _uia_vt(item, 26, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
-                            item, ctypes.byref(has_focus)
-                        )
-                        ctrl_type = ctypes.c_int(0)
-                        _uia_vt(item, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
-                            item, ctypes.byref(ctrl_type)
-                        )
-                        info = AIChatBoxInfo(
-                            hwnd=int(hwnd),
-                            name=_uia_read_bstr_prop(item, 23) or cand_name,
-                            rect=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
-                            has_focus=bool(has_focus.value),
-                            control_type=int(ctrl_type.value),
-                        )
-                        keep_item = True
-                        return item, info
+                        if info.control_type in _UIA_PRIMARY_INPUT_CTRL_TYPES:
+                            keep_item = True
+                            _uia_release(fallback_doc_elem)
+                            return item, info
+                        if fallback_doc_info is None:
+                            keep_item = True
+                            fallback_doc_elem = item
+                            fallback_doc_info = info
                     finally:
                         if not keep_item:
                             _uia_release(item)
@@ -1431,9 +1472,161 @@ def _find_visible_uia_element_by_names(
                 if bstr:
                     _oleaut32.SysFreeString(bstr)
     finally:
+        if owns_root:
+            _uia_release(root)
+
+    if fallback_doc_info is not None:
+        return fallback_doc_elem, fallback_doc_info
+    _uia_release(fallback_doc_elem)
+    return ctypes.c_void_p(), None
+
+
+def _find_chat_input_inside_agent_pane(
+    uia: ctypes.c_void_p,
+    hwnd: int,
+) -> tuple[ctypes.c_void_p, Optional[AIChatBoxInfo]]:
+    """Fallback: scan inside Antigravity's open `'Agent'` pane for any visible focusable ComboBox or Edit."""
+    win_rect = wintypes.RECT()
+    has_win_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(win_rect)))
+
+    root = ctypes.c_void_p()
+    hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+    if hr < 0 or not root.value:
+        return ctypes.c_void_p(), None
+
+    bstr_agent = _oleaut32.SysAllocString("Agent")
+    cond_agent = ctypes.c_void_p()
+    pane = ctypes.c_void_p()
+    try:
+        if not bstr_agent:
+            return ctypes.c_void_p(), None
+        hr_c = int(
+            _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                uia,
+                _UIA_NAME_PROPERTY_ID,
+                _VARIANT(vt=_VT_BSTR, val=_VARIANT_VAL(ptr_val=bstr_agent)),
+                ctypes.byref(cond_agent),
+            )
+        )
+        if hr_c < 0 or not cond_agent.value:
+            return ctypes.c_void_p(), None
+        hr_p = int(
+            _uia_vt(root, 5, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                root, _UIA_TREESCOPE_DESCENDANTS, cond_agent, ctypes.byref(pane)
+            )
+        )
+        if hr_p < 0 or not pane.value:
+            return ctypes.c_void_p(), None
+
+        for target_ct in (_UIA_CTRL_COMBOBOX, _UIA_CTRL_EDIT):
+            cond_ct = ctypes.c_void_p()
+            arr = ctypes.c_void_p()
+            try:
+                hr_ct = int(
+                    _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                        uia,
+                        _UIA_CONTROL_TYPE_PROPERTY_ID,
+                        _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=target_ct)),
+                        ctypes.byref(cond_ct),
+                    )
+                )
+                if hr_ct < 0 or not cond_ct.value:
+                    continue
+                hr_a = int(
+                    _uia_vt(pane, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                        pane, _UIA_TREESCOPE_DESCENDANTS, cond_ct, ctypes.byref(arr)
+                    )
+                )
+                if hr_a < 0 or not arr.value:
+                    continue
+                length = ctypes.c_int(0)
+                _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+                # Inspect bottom-most matching input control inside Agent pane (prompt input sits at bottom)
+                for idx in range(max(0, int(length.value)) - 1, -1, -1):
+                    item = ctypes.c_void_p()
+                    _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                        arr, idx, ctypes.byref(item)
+                    )
+                    if not item.value:
+                        continue
+                    keep_item = False
+                    try:
+                        info = _inspect_uia_chat_candidate(item, hwnd, win_rect, has_win_rect, "Agent input")
+                        if info is not None:
+                            keep_item = True
+                            return item, info
+                    finally:
+                        if not keep_item:
+                            _uia_release(item)
+            finally:
+                _uia_release(arr)
+                _uia_release(cond_ct)
+    finally:
+        _uia_release(pane)
+        _uia_release(cond_agent)
+        if bstr_agent:
+            _oleaut32.SysFreeString(bstr_agent)
         _uia_release(root)
 
     return ctypes.c_void_p(), None
+
+
+def _antigravity_agent_toggle_state(hwnd: int) -> Optional[int]:
+    """Read Antigravity titlebar `'Toggle Agent (Ctrl+Alt+B)'` UIA state (0=closed, 1=open)."""
+    if not hwnd:
+        return None
+    with _uia_session() as uia:
+        if uia is None:
+            return None
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return None
+        try:
+            for btn_name in ("Toggle Agent (Ctrl+Alt+B)", "Toggle Agent"):
+                bstr = _oleaut32.SysAllocString(btn_name)
+                cond = ctypes.c_void_p()
+                el = ctypes.c_void_p()
+                pat = ctypes.c_void_p()
+                try:
+                    if not bstr:
+                        continue
+                    hr_c = int(
+                        _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                            uia,
+                            _UIA_NAME_PROPERTY_ID,
+                            _VARIANT(vt=_VT_BSTR, val=_VARIANT_VAL(ptr_val=bstr)),
+                            ctypes.byref(cond),
+                        )
+                    )
+                    if hr_c < 0 or not cond.value:
+                        continue
+                    hr_e = int(
+                        _uia_vt(root, 5, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                            root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(el)
+                        )
+                    )
+                    if hr_e < 0 or not el.value:
+                        continue
+                    hr_p = int(
+                        _uia_vt(el, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                            el, _UIA_TOGGLE_PATTERN_ID, ctypes.byref(pat)
+                        )
+                    )
+                    if hr_p >= 0 and pat.value:
+                        st = ctypes.c_int(-1)
+                        hr_s = int(_uia_vt(pat, 4, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(pat, ctypes.byref(st)))
+                        if hr_s >= 0 and st.value in (0, 1):
+                            return int(st.value)
+                finally:
+                    _uia_release(pat)
+                    _uia_release(el)
+                    _uia_release(cond)
+                    if bstr:
+                        _oleaut32.SysFreeString(bstr)
+        finally:
+            _uia_release(root)
+    return None
 
 
 def locate_ai_chat_box(hwnd: int, app_key: str = "antigravity") -> Optional[AIChatBoxInfo]:
@@ -1446,7 +1639,13 @@ def locate_ai_chat_box(hwnd: int, app_key: str = "antigravity") -> Optional[AICh
             return None
         elem, info = _find_visible_uia_element_by_names(uia, hwnd, names)
         _uia_release(elem)
-        return info
+        if info is not None:
+            return info
+        if app_key == "antigravity":
+            pane_el, pane_info = _find_chat_input_inside_agent_pane(uia, hwnd)
+            _uia_release(pane_el)
+            return pane_info
+    return None
 
 
 def _point_hits_window(x: int, y: int, hwnd: int) -> bool:
@@ -1589,7 +1788,8 @@ def focus_ai_chat_box(
         if uia is None:
             return False
 
-        # Confirm the hit point under Windows actually belongs to our chat box element
+        # Confirm the hit point under Windows belongs to our chat box element
+        # OR a same-PID visual placeholder overlay (e.g. "Ask anything...") sitting inside it.
         pt_elem = ctypes.c_void_p()
         hr_pt = int(
             _uia_vt(uia, 7, ctypes.c_long, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(
@@ -1600,7 +1800,17 @@ def focus_ai_chat_box(
             return False
         try:
             if not _uia_element_or_ancestor_matches(uia, pt_elem, target_pid, names):
-                return False
+                pt_pid = ctypes.c_int(0)
+                _uia_vt(pt_elem, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(pt_elem, ctypes.byref(pt_pid))
+                pt_ct = ctypes.c_int(0)
+                _uia_vt(pt_elem, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(pt_elem, ctypes.byref(pt_ct))
+                pt_name = _uia_read_bstr_prop(pt_elem, 23)
+                is_placeholder_overlay = (
+                    (not target_pid or int(pt_pid.value) == target_pid)
+                    and (int(pt_ct.value) == _UIA_CTRL_TEXT or not pt_name)
+                )
+                if not is_placeholder_overlay:
+                    return False
         finally:
             _uia_release(pt_elem)
 
@@ -1638,6 +1848,37 @@ def _human_foreground_label(canon: str, pname: str, title: str = "") -> str:
     return "another window"
 
 
+def _poll_located_ai_chat_box(
+    target_hwnd: int,
+    app_key: str,
+    target_label: str,
+    attempts: int,
+    interval_sec: float,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]],
+    chat_locator_fn: Callable[[int, str], Optional[AIChatBoxInfo]],
+    sleep_fn: Callable[[float], None],
+) -> tuple[Optional[DesktopActionResult], Optional[AIChatBoxInfo]]:
+    """Poll UIA for the AI chat input box while verifying `target_hwnd` keeps foreground focus."""
+    for idx in range(max(1, attempts)):
+        fg_cur = foreground_fn()
+        if fg_cur is None or int(fg_cur.hwnd) != target_hwnd:
+            return (
+                DesktopActionResult(
+                    ok=False,
+                    summary=f"Focus moved away from {target_label}, so I cancelled safely.",
+                    detail=f"foreground_changed_during_poll expected={target_hwnd}",
+                    app_canonical=app_key,
+                ),
+                None,
+            )
+        found = chat_locator_fn(target_hwnd, app_key)
+        if found is not None:
+            return None, found
+        if idx + 1 < attempts:
+            sleep_fn(interval_sec)
+    return None, None
+
+
 def _ensure_foreground_ide_chat_focused(
     app_name: str,
     shortcut: str,
@@ -1648,6 +1889,7 @@ def _ensure_foreground_ide_chat_focused(
     sleep_fn: Callable[[float], None],
     chat_locator_fn: Callable[[int, str], Optional[AIChatBoxInfo]],
     chat_focus_fn: Callable[[int, AIChatBoxInfo, str], bool],
+    panel_toggle_state_fn: Callable[[int], Optional[int]] = _antigravity_agent_toggle_state,
 ) -> tuple[Optional[DesktopActionResult], Optional[int], Optional[AIChatBoxInfo], str]:
     """Strictly validate foreground IDE ownership and locate + focus its live AI chat input box."""
     key = normalize_app_key(app_name) or "antigravity"
@@ -1730,41 +1972,38 @@ def _ensure_foreground_ide_chat_focused(
                 key,
             )
 
-        focus_err = _focus_ai_chat_input(key, shortcut, key_combo_fn, sleep_fn)
-        if focus_err is not None:
-            return focus_err, None, None, key
-
-        fg_after = foreground_fn()
-        if fg_after is None or int(fg_after.hwnd) != target_hwnd:
-            return (
-                DesktopActionResult(
-                    ok=False,
-                    summary=f"Focus moved away from {target_label} while opening the chat panel, so I cancelled safely.",
-                    detail=f"foreground_changed_after_shortcut expected={target_hwnd}",
-                    app_canonical=key,
-                ),
-                None,
-                None,
-                key,
-            )
-
-        box = chat_locator_fn(target_hwnd, key)
-        if box is None:
-            sleep_fn(0.25)
-            fg_retry = foreground_fn()
-            if fg_retry is None or int(fg_retry.hwnd) != target_hwnd:
+        # If Antigravity's Agent side panel toggle is explicitly OFF (0), Ctrl+Alt+B opens it
+        # reliably regardless of cursor location (editor, terminal, explorer, diff view).
+        if key == "antigravity" and panel_toggle_state_fn(target_hwnd) == 0:
+            if not key_combo_fn([VK_CONTROL, VK_MENU, ord("B")]):
                 return (
                     DesktopActionResult(
                         ok=False,
-                        summary=f"Focus moved away from {target_label}, so I cancelled safely.",
-                        detail=f"foreground_changed_before_retry expected={target_hwnd}",
+                        summary=f"Couldn't open the Agent panel in {target_label} (is the PC locked?).",
+                        detail="sendinput toggle_agent failed",
                         app_canonical=key,
                     ),
                     None,
                     None,
                     key,
                 )
-            box = chat_locator_fn(target_hwnd, key)
+            sleep_fn(0.45)
+            poll_err, box = _poll_located_ai_chat_box(
+                target_hwnd, key, target_label, 3, 0.35, foreground_fn, chat_locator_fn, sleep_fn
+            )
+            if poll_err is not None:
+                return poll_err, None, None, key
+
+        if box is None:
+            focus_err = _focus_ai_chat_input(key, shortcut, key_combo_fn, sleep_fn)
+            if focus_err is not None:
+                return focus_err, None, None, key
+
+            poll_err, box = _poll_located_ai_chat_box(
+                target_hwnd, key, target_label, 3, 0.25, foreground_fn, chat_locator_fn, sleep_fn
+            )
+            if poll_err is not None:
+                return poll_err, None, None, key
 
     if box is None:
         return (
@@ -1822,6 +2061,7 @@ def open_ai_chat_panel(
     proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
     chat_locator_fn: Callable[[int, str], Optional[AIChatBoxInfo]] = locate_ai_chat_box,
     chat_focus_fn: Callable[[int, AIChatBoxInfo, str], bool] = focus_ai_chat_box,
+    panel_toggle_state_fn: Callable[[int], Optional[int]] = _antigravity_agent_toggle_state,
 ) -> DesktopActionResult:
     """Strictly verify the active window is the target IDE, then locate and focus its AI chat panel."""
     del project_hint, window_finder, focus_fn
@@ -1835,6 +2075,7 @@ def open_ai_chat_panel(
         sleep_fn=sleep_fn,
         chat_locator_fn=chat_locator_fn,
         chat_focus_fn=chat_focus_fn,
+        panel_toggle_state_fn=panel_toggle_state_fn,
     )
     if err is not None or target_hwnd is None:
         return err  # type: ignore[return-value]
@@ -1864,6 +2105,7 @@ def send_prompt_to_ai_chat(
     proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
     chat_locator_fn: Callable[[int, str], Optional[AIChatBoxInfo]] = locate_ai_chat_box,
     chat_focus_fn: Callable[[int, AIChatBoxInfo, str], bool] = focus_ai_chat_box,
+    panel_toggle_state_fn: Callable[[int], Optional[int]] = _antigravity_agent_toggle_state,
 ) -> DesktopActionResult:
     """Strictly validate foreground IDE, locate and focus its AI chat input box, paste prompt, and submit."""
     clean_prompt = (prompt_text or "").strip()
@@ -1881,6 +2123,7 @@ def send_prompt_to_ai_chat(
         sleep_fn=sleep_fn,
         chat_locator_fn=chat_locator_fn,
         chat_focus_fn=chat_focus_fn,
+        panel_toggle_state_fn=panel_toggle_state_fn,
     )
     if err is not None or target_hwnd is None:
         return err  # type: ignore[return-value]
