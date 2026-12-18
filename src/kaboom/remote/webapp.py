@@ -44,6 +44,8 @@ class HudBackend(Protocol):
         from_voice: bool = False,
         require_wake_word: bool = False,
         defer_execution: bool = False,
+        strict_keywords: bool = False,
+        multi_chunk_prompt: bool = False,
     ) -> dict[str, Any]: ...
     def handle_hud_voice(
         self,
@@ -51,7 +53,10 @@ class HudBackend(Protocol):
         mime_type: str,
         require_wake_word: bool = False,
         defer_execution: bool = False,
+        strict_keywords: bool = False,
+        multi_chunk_prompt: bool = False,
     ) -> dict[str, Any]: ...
+    def handle_hud_prompt_idle(self) -> dict[str, Any]: ...
     def execute_pending_hud_action(self, action_id: str) -> dict[str, Any]: ...
 
 
@@ -274,6 +279,8 @@ class DeeDeeWebAppServer:
                     text = parsed.get("text") if isinstance(parsed, dict) else None
                     require_wake = bool(parsed.get("require_wake_word", False)) if isinstance(parsed, dict) else False
                     defer_exec = bool(parsed.get("defer_execution", False)) if isinstance(parsed, dict) else False
+                    strict_kw = bool(parsed.get("strict_keywords", False)) if isinstance(parsed, dict) else False
+                    multi_prompt = bool(parsed.get("multi_chunk_prompt", False)) if isinstance(parsed, dict) else False
                     if not isinstance(text, str) or not text.strip():
                         self._send_json(400, {"error": "Missing command text"})
                         return
@@ -283,6 +290,8 @@ class DeeDeeWebAppServer:
                             from_voice=False,
                             require_wake_word=require_wake,
                             defer_execution=defer_exec,
+                            strict_keywords=strict_kw,
+                            multi_chunk_prompt=multi_prompt,
                         )
                         self._send_json(200, result)
                     except Exception as exc:
@@ -304,17 +313,36 @@ class DeeDeeWebAppServer:
                     require_wake = standby_hdr in ("1", "true", "yes")
                     defer_hdr = (self.headers.get("X-DeeDee-Defer", "") or "").strip().lower()
                     defer_exec = defer_hdr in ("1", "true", "yes")
+                    strict_hdr = (self.headers.get("X-DeeDee-Strict", "") or "").strip().lower()
+                    strict_kw = strict_hdr in ("1", "true", "yes")
+                    pmode_hdr = (self.headers.get("X-DeeDee-Prompt-Mode", "") or "").strip().lower()
+                    multi_prompt = pmode_hdr in ("multi", "1", "true")
                     try:
                         result = owner_server._backend.handle_hud_voice(
                             body,
                             mime_type,
                             require_wake_word=require_wake,
                             defer_execution=defer_exec,
+                            strict_keywords=strict_kw,
+                            multi_chunk_prompt=multi_prompt,
                         )
                         self._send_json(200, result)
                     except Exception as exc:
                         owner_server._logger.exception("HUD /api/voice error: %s", exc)
                         self._send_json(500, {"error": "Failed to process voice audio"})
+                    return
+
+                if path == "/api/prompt_idle":
+                    if not self._require_auth():
+                        return
+                    # Drain optional empty/small body cleanly
+                    _ = self._read_body(MAX_COMMAND_BODY_BYTES)
+                    try:
+                        result = owner_server._backend.handle_hud_prompt_idle()
+                        self._send_json(200, result)
+                    except Exception as exc:
+                        owner_server._logger.exception("HUD /api/prompt_idle error: %s", exc)
+                        self._send_json(500, {"error": "Failed to finalize prompt"})
                     return
 
                 if path == "/api/execute":

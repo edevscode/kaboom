@@ -414,7 +414,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             prompt_mock.assert_called_once()
             self.assertEqual(prompt_mock.call_args.args[0], "Fix the login bug in auth.py")
             self.assertFalse(prompt_mock.call_args.kwargs["open_panel"])
-            self.assertIn("Prompt sent", t4b_done["spoken_reply"])
+            self.assertIn("prompt has been sent", t4b_done["spoken_reply"].lower())
 
             # Cancel during awaiting_prompt clears prompt state cleanly
             t_ask = ctrl.handle_hud_command("kung naka open na, type this prompt", from_voice=True, defer_execution=True)
@@ -431,6 +431,195 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             # Status speaks real PC status aloud
             t_st = ctrl.handle_hud_command("status", from_voice=True, defer_execution=True)
             self.assertIn("online and ready", t_st["spoken_reply"].lower())
+
+    def test_strict_standby_15s_prompt_collector_add_more_and_close_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.strict.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            # Create dynamic folders in temp dir to verify dynamic discovery & fuzzy match
+            (tmp_dir / "portfolio-site").mkdir()
+            (tmp_dir / "trackqa").mkdir()
+            self.assertEqual(
+                desk_mod.find_project_folder("portfolio site", search_dirs=[tmp_dir]),
+                tmp_dir / "portfolio-site",
+            )
+            # Fuzzy fallback handles single-letter Whisper slip ("truck QA" -> "trackqa")
+            self.assertEqual(
+                desk_mod.find_project_folder("truck QA", search_dirs=[tmp_dir]),
+                tmp_dir / "trackqa",
+            )
+            names = desk_mod.list_available_project_folder_names(search_dirs=[tmp_dir])
+            self.assertIn("portfolio-site", names)
+            self.assertIn("trackqa", names)
+
+            # Verify winapi.enumerate_windows exists (regression guard for AttributeError)
+            self.assertTrue(hasattr(desk_mod.winapi, "enumerate_windows"))
+
+            # Verify close_current_window protects shell/desktop and closes real user windows via WM_CLOSE
+            shell_win = desk_mod.winapi.WindowInfo(
+                hwnd=111, pid=999999, title="Program Manager", class_name="Progman",
+                is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+            )
+            post_mock = mock.Mock(return_value=True)
+            res_shell = desk_mod.close_current_window(
+                foreground_fn=lambda: shell_win,
+                proc_name_fn=lambda _p: "explorer.exe",
+                post_close_fn=post_mock,
+            )
+            self.assertFalse(res_shell.ok)
+            post_mock.assert_not_called()
+
+            app_win = desk_mod.winapi.WindowInfo(
+                hwnd=222, pid=999998, title="portfolio-site - Antigravity IDE", class_name="Chrome_WidgetWin_1",
+                is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+            )
+            res_close = desk_mod.close_current_window(
+                foreground_fn=lambda: app_win,
+                proc_name_fn=lambda _p: "antigravity ide.exe",
+                post_close_fn=post_mock,
+            )
+            self.assertTrue(res_close.ok)
+            post_mock.assert_called_once_with(222)
+
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            close_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Closed Antigravity.")
+            )
+            prompt_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Sent prompt.", app_canonical="antigravity")
+            )
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                close_window_fn=close_mock,
+                send_ai_prompt_fn=prompt_mock,
+            )
+
+            # Strict keyword-only Standby ignores random background speech completely!
+            for chatter in [
+                "I have no other work to do.",
+                "We're going to do the first part.",
+                "Yeah, you should be there.",
+                "open the door please",
+            ]:
+                r_chatter = ctrl.handle_hud_command(
+                    chatter,
+                    from_voice=True,
+                    require_wake_word=True,
+                    defer_execution=True,
+                    strict_keywords=True,
+                    multi_chunk_prompt=True,
+                )
+                self.assertTrue(r_chatter["ignored"], f"Must ignore background chatter: {chatter!r}")
+                self.assertEqual(r_chatter["spoken_reply"], "")
+
+            # Exact command "close current window" triggers Speak-First -> execute!
+            r_cw = ctrl.handle_hud_command(
+                "close current window",
+                from_voice=True,
+                require_wake_word=True,
+                defer_execution=True,
+                strict_keywords=True,
+                multi_chunk_prompt=True,
+            )
+            self.assertFalse(r_cw["ignored"])
+            self.assertEqual(r_cw["action"], "close_window")
+            self.assertTrue(r_cw["pending_action_id"])
+            close_mock.assert_not_called()
+            r_cw_done = ctrl.execute_pending_hud_action(r_cw["pending_action_id"])
+            self.assertTrue(r_cw_done["ok"])
+            close_mock.assert_called_once()
+
+            # Multi-chunk 15s prompt collector flow:
+            # 1. "type this prompt" -> asks "Okay Tester, what's your prompt?"
+            p1 = ctrl.handle_hud_command(
+                "type this prompt",
+                from_voice=True,
+                require_wake_word=True,
+                defer_execution=True,
+                strict_keywords=True,
+                multi_chunk_prompt=True,
+            )
+            self.assertEqual(p1["action"], "await_prompt")
+            self.assertEqual(p1["prompt_mode"], "collecting")
+            self.assertFalse(p1["prompt_has_text"])
+
+            # 2. User says "Hello" -> appended silently (no interruption yet!)
+            p2 = ctrl.handle_hud_command(
+                "Hello",
+                from_voice=True,
+                require_wake_word=False,
+                defer_execution=True,
+                strict_keywords=True,
+                multi_chunk_prompt=True,
+            )
+            self.assertEqual(p2["action"], "prompt_append")
+            self.assertEqual(p2["spoken_reply"], "")
+            self.assertEqual(p2["prompt_mode"], "collecting")
+            self.assertTrue(p2["prompt_has_text"])
+            prompt_mock.assert_not_called()
+
+            # 3. After 15s idle -> DeeDee asks "Do you have anything else to add to your prompt?"
+            p_idle = ctrl.handle_hud_prompt_idle()
+            self.assertEqual(p_idle["action"], "prompt_confirm")
+            self.assertEqual(p_idle["prompt_mode"], "confirming")
+            self.assertIn("anything else to add", p_idle["spoken_reply"].lower())
+
+            # 4. User says "Yes" -> resumes collecting, adds chunk 2, 15s idle asks again
+            p_yes = ctrl.handle_hud_command(
+                "Yes",
+                from_voice=True,
+                require_wake_word=False,
+                defer_execution=True,
+                strict_keywords=True,
+                multi_chunk_prompt=True,
+            )
+            self.assertEqual(p_yes["prompt_mode"], "collecting")
+            p_chunk2 = ctrl.handle_hud_command(
+                "fix the login bug",
+                from_voice=True,
+                require_wake_word=False,
+                defer_execution=True,
+                strict_keywords=True,
+                multi_chunk_prompt=True,
+            )
+            self.assertEqual(p_chunk2["action"], "prompt_append")
+            p_idle2 = ctrl.handle_hud_prompt_idle()
+            self.assertEqual(p_idle2["prompt_mode"], "confirming")
+
+            # 5. User says "No" -> Speak-First ("Okay Tester, I will now type and send your prompt.") -> executes FULL combined prompt!
+            p_send = ctrl.handle_hud_command(
+                "No",
+                from_voice=True,
+                require_wake_word=False,
+                defer_execution=True,
+                strict_keywords=True,
+                multi_chunk_prompt=True,
+            )
+            self.assertEqual(p_send["action"], "send_ai_prompt")
+            self.assertTrue(p_send["pending_action_id"])
+            self.assertIn("type and send your prompt", p_send["spoken_reply"].lower())
+            prompt_mock.assert_not_called()
+
+            p_exec = ctrl.execute_pending_hud_action(p_send["pending_action_id"])
+            self.assertTrue(p_exec["ok"])
+            prompt_mock.assert_called_once()
+            self.assertEqual(prompt_mock.call_args.args[0], "Hello fix the login bug")
+            self.assertFalse(prompt_mock.call_args.kwargs["open_panel"])
 
 
 if __name__ == "__main__":

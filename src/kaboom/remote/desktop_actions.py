@@ -19,10 +19,12 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 import os
 from pathlib import Path
 import re
 import shutil
+import string
 import subprocess
 import time
 from typing import Callable, Optional
@@ -107,6 +109,35 @@ _IGNORED_DIR_NAMES: frozenset[str] = frozenset(
         "my music",
         "my pictures",
         "my videos",
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "appdata",
+        "$recycle.bin",
+        "system volume information",
+        "perflogs",
+        "recovery",
+        "msocache",
+        "intel",
+        "amd",
+        "nvidia",
+    }
+)
+
+_PROTECTED_CLOSE_PROCESSES: frozenset[str] = frozenset(
+    {
+        "kaboom-remote.exe",
+        "kaboom-restwell.exe",
+        "kaboom-wakeup.exe",
+        "explorer.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe",
+        "lockapp.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "winlogon.exe",
     }
 )
 
@@ -186,16 +217,37 @@ def resolve_app_executable(app_key: str) -> Optional[Path]:
 
 
 def get_default_project_search_dirs() -> list[Path]:
-    """Return standard user project root folders dynamically from the current user profile."""
+    """Return user project & workspace folders dynamically across this PC."""
     home = Path.home()
-    candidates = [
+    candidates: list[Path] = [
         home / "Documents",
         home / "Projects",
         home / "projects",
         home / "Dev",
+        home / "Code",
+        home / "Workspace",
+        home / "Workspaces",
+        home / "Repos",
+        home / "GitHub",
         home / "source" / "repos",
         home / "Desktop",
+        home / "Downloads",
+        home / "OneDrive" / "Documents",
+        home / "OneDrive" / "Desktop",
+        Path("C:\\Projects"),
+        Path("C:\\Dev"),
+        Path("C:\\Code"),
+        Path("C:\\Workspace"),
     ]
+    # Also scan secondary local drives (D:\ .. Z:\) dynamically if present
+    for drive_letter in string.ascii_uppercase[3:]:
+        drive_root = Path(f"{drive_letter}:\\")
+        try:
+            if drive_root.is_dir():
+                candidates.append(drive_root)
+        except OSError:
+            continue
+
     seen: set[str] = set()
     result: list[Path] = []
     for p in candidates:
@@ -210,6 +262,40 @@ def get_default_project_search_dirs() -> list[Path]:
     return result
 
 
+def list_available_project_folder_names(
+    max_names: int = 12,
+    search_dirs: Optional[list[Path]] = None,
+) -> list[str]:
+    """Return top-level real user folder names dynamically (for Whisper vocabulary hints)."""
+    roots = search_dirs if search_dirs is not None else get_default_project_search_dirs()
+    names: list[str] = []
+    seen_low: set[str] = set()
+    for root in roots:
+        if len(names) >= max_names:
+            break
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if len(names) >= max_names:
+                break
+            try:
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+            except OSError:
+                continue
+            name = entry.name.strip()
+            low = name.lower()
+            if not name or name.startswith(".") or name.startswith("$") or low in _IGNORED_DIR_NAMES:
+                continue
+            if len(name) > 28 or low in seen_low:
+                continue
+            seen_low.add(low)
+            names.append(name)
+    return names
+
+
 def _norm_folder_token(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
@@ -217,15 +303,16 @@ def _norm_folder_token(text: str) -> str:
 def find_project_folder(
     query: str,
     search_dirs: Optional[list[Path]] = None,
-    max_depth: int = 2,
+    max_depth: int = 3,
 ) -> Optional[Path]:
-    """Find the best matching project directory for a spoken folder name.
+    """Find the best matching project directory dynamically across the user's PC.
 
     Ranking priority:
     1. Exact case-insensitive directory name match
-    2. Exact alphanumeric-normalized match (`"track qa"` -> `"trackqa"`)
-    3. Prefix match (preferring shallowest, then shortest name so `"trackqa"` beats `"TrackQA-backup"`)
+    2. Exact alphanumeric-normalized match (`"my app"` -> `"my-app"`)
+    3. Prefix match (preferring shallowest, then shortest name)
     4. Substring match (preferring shallowest, then shortest name)
+    5. Fuzzy phonetic/edit-distance match (`SequenceMatcher >= 0.78`) for minor Whisper slips
     """
     q_raw = (query or "").strip().strip('"\'.,!?')
     q_norm = _norm_folder_token(q_raw)
@@ -234,11 +321,13 @@ def find_project_folder(
     q_lower = q_raw.lower()
 
     roots = search_dirs if search_dirs is not None else get_default_project_search_dirs()
-    best: Optional[tuple[int, int, int, Path]] = None
+    best: Optional[tuple[int, int, int, int, Path]] = None
+    visited_dirs = 0
+    max_dirs_cap = 2500
 
-    def _scan(directory: Path, depth: int) -> None:
-        nonlocal best
-        if depth > max_depth:
+    def _scan(directory: Path, depth: int, depth_limit: int) -> None:
+        nonlocal best, visited_dirs
+        if depth > depth_limit or visited_dirs >= max_dirs_cap:
             return
         try:
             entries = list(directory.iterdir())
@@ -246,6 +335,8 @@ def find_project_folder(
             return
 
         for entry in entries:
+            if visited_dirs >= max_dirs_cap:
+                return
             try:
                 if not entry.is_dir() or entry.is_symlink():
                     continue
@@ -254,11 +345,13 @@ def find_project_folder(
 
             name = entry.name
             low = name.lower()
-            if name.startswith(".") or low in _IGNORED_DIR_NAMES:
+            if name.startswith(".") or name.startswith("$") or low in _IGNORED_DIR_NAMES:
                 continue
+            visited_dirs += 1
 
             n_norm = _norm_folder_token(name)
             rank: Optional[int] = None
+            sim_penalty = 0
             if low == q_lower:
                 rank = 0
             elif n_norm == q_norm:
@@ -267,19 +360,26 @@ def find_project_folder(
                 rank = 2
             elif len(q_norm) >= 3 and q_norm in n_norm:
                 rank = 3
+            elif len(q_norm) >= 4 and n_norm:
+                ratio = SequenceMatcher(None, q_norm, n_norm).ratio()
+                if ratio >= 0.78:
+                    rank = 4
+                    sim_penalty = int(round((1.0 - ratio) * 1000))
 
             if rank is not None:
-                score = (rank, depth, len(name), entry)
-                if best is None or score[:3] < best[:3]:
+                score = (rank, sim_penalty, depth, len(name), entry)
+                if best is None or score[:4] < best[:4]:
                     best = score
 
-            if depth < max_depth:
-                _scan(entry, depth + 1)
+            if depth < depth_limit:
+                _scan(entry, depth + 1, depth_limit)
 
     for root in roots:
-        _scan(root, 1)
+        # Keep drive-root scans shallow (depth 2) so scanning D:\ stays fast; user dirs scan up to max_depth
+        is_drive_root = len(root.parts) == 1
+        _scan(root, 1, min(max_depth, 2) if is_drive_root else max_depth)
 
-    return best[3] if best is not None else None
+    return best[4] if best is not None else None
 
 
 def _launch_detached_normal(cmd: list[str], cwd: Optional[str] = None) -> None:
@@ -585,7 +685,7 @@ def find_target_app_window(
 
     windows = [
         w
-        for w in winapi.enumerate_top_level_windows()
+        for w in winapi.enumerate_windows()
         if w.pid in matching_pids and w.is_visible and w.title.strip()
     ]
     if not windows:
@@ -606,26 +706,129 @@ def focus_window(hwnd: int) -> bool:
     if _user32.IsIconic(hwnd):
         _user32.ShowWindow(hwnd, SW_RESTORE)
 
-    fg_hwnd = _user32.GetForegroundWindow()
-    my_tid = int(_kernel32.GetCurrentThreadId())
-    fg_tid = int(_user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
-    target_tid = int(_user32.GetWindowThreadProcessId(hwnd, None))
+    for attempt in range(2):
+        fg_hwnd = _user32.GetForegroundWindow()
+        if fg_hwnd == hwnd:
+            return True
+        my_tid = int(_kernel32.GetCurrentThreadId())
+        fg_tid = int(_user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+        target_tid = int(_user32.GetWindowThreadProcessId(hwnd, None))
 
-    attached_fg = False
-    attached_target = False
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid and fg_tid != my_tid:
+                attached_fg = bool(_user32.AttachThreadInput(my_tid, fg_tid, True))
+            if target_tid and target_tid != my_tid and target_tid != fg_tid:
+                attached_target = bool(_user32.AttachThreadInput(my_tid, target_tid, True))
+            _user32.BringWindowToTop(hwnd)
+            ok = bool(_user32.SetForegroundWindow(hwnd))
+            if ok or _user32.GetForegroundWindow() == hwnd:
+                return True
+        finally:
+            if attached_target:
+                _user32.AttachThreadInput(my_tid, target_tid, False)
+            if attached_fg:
+                _user32.AttachThreadInput(my_tid, fg_tid, False)
+        if attempt == 0:
+            time.sleep(0.08)
+    return bool(_user32.GetForegroundWindow() == hwnd)
+
+
+def _get_foreground_window_info() -> Optional[winapi.WindowInfo]:
+    """Return WindowInfo for the currently focused foreground window, if valid."""
+    hwnd = int(_user32.GetForegroundWindow() or 0)
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD(0)
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return None
+    return winapi.WindowInfo(
+        hwnd=hwnd,
+        pid=int(pid.value),
+        title=winapi.get_window_text(hwnd),
+        class_name=winapi.get_window_class(hwnd),
+        is_visible=True,
+        is_enabled=True,
+        owner_hwnd=0,
+        is_cloaked=False,
+        ex_style=0,
+    )
+
+
+def _default_post_close(hwnd: int) -> bool:
+    return bool(winapi.user32.PostMessageW(hwnd, winapi.WM_CLOSE, 0, 0))
+
+
+def _default_proc_name_for_pid(pid: int) -> str:
     try:
-        if fg_tid and fg_tid != my_tid:
-            attached_fg = bool(_user32.AttachThreadInput(my_tid, fg_tid, True))
-        if target_tid and target_tid != my_tid and target_tid != fg_tid:
-            attached_target = bool(_user32.AttachThreadInput(my_tid, target_tid, True))
-        _user32.BringWindowToTop(hwnd)
-        ok = bool(_user32.SetForegroundWindow(hwnd))
-        return ok
-    finally:
-        if attached_target:
-            _user32.AttachThreadInput(my_tid, target_tid, False)
-        if attached_fg:
-            _user32.AttachThreadInput(my_tid, fg_tid, False)
+        return (psutil.Process(pid).name() or "").lower()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return ""
+
+
+def close_current_window(
+    app_name: str = "",
+    project_hint: str = "",
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    window_finder: Callable[[str, str], Optional[winapi.WindowInfo]] = find_target_app_window,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    post_close_fn: Callable[[int], bool] = _default_post_close,
+) -> DesktopActionResult:
+    """Gracefully close the active foreground user window (or named app window) via WM_CLOSE.
+
+    Safety: Never sends WM_CLOSE to Windows Shell/desktop/taskbar, system processes,
+    or KABOOM itself. Uses graceful WM_CLOSE so unsaved-work dialogs still protect files.
+    """
+    target: Optional[winapi.WindowInfo] = None
+    explicit_key = normalize_app_key(app_name) if app_name else None
+    if explicit_key:
+        target = window_finder(explicit_key, project_hint)
+        if target is None:
+            label = "Antigravity" if explicit_key == "antigravity" else explicit_key.title()
+            return DesktopActionResult(
+                ok=False,
+                summary=f"I couldn't find an open {label} window to close.",
+                detail="named window not found",
+                app_canonical=explicit_key,
+            )
+    else:
+        fg = foreground_fn()
+        if fg is not None and fg.hwnd and fg.pid != os.getpid():
+            cls = fg.class_name or ""
+            pname = proc_name_fn(fg.pid)
+            is_shell_or_protected = (
+                cls in winapi.SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES
+                or pname in _PROTECTED_CLOSE_PROCESSES
+                or (pname == "explorer.exe" and cls != "CabinetWClass")
+            )
+            if not is_shell_or_protected and fg.title.strip():
+                target = fg
+
+    if target is None:
+        return DesktopActionResult(
+            ok=False,
+            summary="There is no active app window focused to close right now.",
+            detail="no closable foreground window",
+        )
+
+    if not post_close_fn(target.hwnd):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't send the close request to that window.",
+            detail=f"postmessage failed hwnd={target.hwnd}",
+        )
+
+    short_title = target.title.strip()
+    if len(short_title) > 48:
+        short_title = short_title[:45].rsplit(" ", 1)[0] + "..."
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Closed {short_title}.",
+        detail=f"wm_close hwnd={target.hwnd} pid={target.pid}",
+        app_canonical=explicit_key or "",
+    )
 
 
 def open_ai_chat_panel(

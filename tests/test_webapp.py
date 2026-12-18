@@ -218,13 +218,17 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertNotIn("test-session-token-xyz", html)
         # Pure voice-first UI: no typing input box or chat log wall
         self.assertNotIn("<input", html)
-        # Mobile WebView regressions: single persistent mic stream + Web Audio decodeAudioData + Speak-First execute
+        # Mobile WebView regressions: single persistent mic stream + loud Web Audio + Speak-First + 15s prompt idle
         self.assertIn("ensurePersistentMicStream", html)
         self.assertIn("t.enabled = !muted", html)
+        self.assertIn("echoCancellation: false", html)
         self.assertIn("decodeAudioData", html)
         self.assertIn("createBufferSource", html)
+        self.assertIn("createDynamicsCompressor", html)
         self.assertIn("X-DeeDee-Defer", html)
+        self.assertIn("X-DeeDee-Strict", html)
         self.assertIn("/api/execute", html)
+        self.assertIn("/api/prompt_idle", html)
         # Never auto-request microphone on status load before user's first orb tap
         self.assertNotIn("startListening(true)", html)
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
@@ -237,6 +241,7 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
             ("POST", "/api/voice"),
             ("POST", "/api/tts"),
             ("POST", "/api/execute"),
+            ("POST", "/api/prompt_idle"),
         ]:
             st, _, _ = self._req(method, path, body=b"{}")
             self.assertEqual(st, 401, f"{method} {path} must require auth")

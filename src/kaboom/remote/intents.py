@@ -266,13 +266,27 @@ class RuleBasedIntentParser:
     def __init__(self, assistant_name: str = "DeeDee") -> None:
         self.assistant_name = assistant_name or "DeeDee"
 
-    def build_whisper_prompt_hint(self) -> str:
-        """Hint prompt for Whisper so wake-name, IDE workflow, and KABOOM terms transcribe cleanly."""
-        return (
-            f"{self.assistant_name}, open Antigravity, open project folder trackQA, "
-            "open chat panel, type this prompt, KABOOM, Rest Well, Wake Up, Dry Run, "
-            "Preview, Status, Cancel, Confirm, Live Screen, Show while doing it."
+    def build_whisper_prompt_hint(self, extra_folder_names: Optional[list[str]] = None) -> str:
+        """Hint prompt for Whisper with core workflow keywords plus dynamic PC folder names."""
+        base = (
+            f"{self.assistant_name}, open Antigravity, open project folder, open chat panel, "
+            "type this prompt, close current window, KABOOM, Rest Well, Wake Up, Dry Run, "
+            "Status, Cancel, Confirm, Live Screen"
         )
+        if extra_folder_names:
+            extras: list[str] = []
+            budget = 236 - len(base)
+            for name in extra_folder_names:
+                clean = (name or "").strip()
+                if not clean:
+                    continue
+                part = f", {clean}"
+                if len(part) <= budget:
+                    extras.append(part)
+                    budget -= len(part)
+            if extras:
+                base += "".join(extras)
+        return base + "."
 
     def parse(self, text: str) -> IntentPlan:
         raw = (text or "").strip()

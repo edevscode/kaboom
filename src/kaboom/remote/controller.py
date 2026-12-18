@@ -22,6 +22,8 @@ from kaboom.remote.assistant import DeeDeeAssistant
 from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_config, redact_token
 from kaboom.remote.desktop_actions import (
     DesktopActionResult,
+    close_current_window,
+    list_available_project_folder_names,
     open_ai_chat_panel,
     open_application,
     open_project_folder,
@@ -188,6 +190,7 @@ class KaboomRemoteController:
         open_app_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_project_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_chat_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        close_window_fn: Optional[Callable[..., DesktopActionResult]] = None,
         send_ai_prompt_fn: Optional[Callable[..., DesktopActionResult]] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
     ) -> None:
@@ -209,6 +212,7 @@ class KaboomRemoteController:
         self._open_app_fn: Callable[..., DesktopActionResult] = open_app_fn or open_application
         self._open_project_fn: Callable[..., DesktopActionResult] = open_project_fn or open_project_folder
         self._open_chat_fn: Callable[..., DesktopActionResult] = open_chat_fn or open_ai_chat_panel
+        self._close_window_fn: Callable[..., DesktopActionResult] = close_window_fn or close_current_window
         self._send_ai_prompt_fn: Callable[..., DesktopActionResult] = send_ai_prompt_fn or send_prompt_to_ai_chat
         self._tts_fn: Callable[[str], bytes] = tts_fn or synthesize_wav_bytes
         self._live_interval_seconds = max(0.05, float(live_interval_seconds))
@@ -351,6 +355,8 @@ class KaboomRemoteController:
         mime_type: str,
         require_wake_word: bool = False,
         defer_execution: bool = False,
+        strict_keywords: bool = False,
+        multi_chunk_prompt: bool = False,
     ) -> dict[str, Any]:
         """Transcribe voice audio uploaded from the Web HUD and execute via DeeDee."""
         self._maybe_reload_voice_config()
@@ -370,13 +376,19 @@ class KaboomRemoteController:
                 "show_live": None,
                 "continue_listening": False,
                 "expecting_long_speech": False,
+                "prompt_mode": "idle",
+                "prompt_has_text": False,
                 "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
 
         prompt_hint = ""
         if isinstance(self._intent_parser, RuleBasedIntentParser):
-            prompt_hint = self._intent_parser.build_whisper_prompt_hint()
+            try:
+                folder_hints = list_available_project_folder_names(max_names=10)
+            except Exception:
+                folder_hints = []
+            prompt_hint = self._intent_parser.build_whisper_prompt_hint(extra_folder_names=folder_hints)
         filename = filename_for_mime_type(mime_type)
         try:
             transcript = self._transcriber.transcribe(
@@ -388,7 +400,7 @@ class KaboomRemoteController:
         except VoiceTranscriptionError as exc:
             safe_err = redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,))
             self.logger.warning("HUD voice transcription failed: %s", safe_err)
-            if require_wake_word:
+            if require_wake_word or strict_keywords:
                 return {
                     "transcript": "",
                     "spoken_reply": "",
@@ -399,6 +411,8 @@ class KaboomRemoteController:
                     "show_live": None,
                     "continue_listening": True,
                     "expecting_long_speech": False,
+                    "prompt_mode": self._assistant.memory.prompt_stage,
+                    "prompt_has_text": bool(self._assistant.memory.prompt_chunks),
                     "pending_action_id": "",
                     "status": self.get_hud_status_dict(),
                 }
@@ -414,6 +428,8 @@ class KaboomRemoteController:
                 "show_live": None,
                 "continue_listening": True,
                 "expecting_long_speech": False,
+                "prompt_mode": self._assistant.memory.prompt_stage,
+                "prompt_has_text": bool(self._assistant.memory.prompt_chunks),
                 "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
@@ -424,11 +440,13 @@ class KaboomRemoteController:
                 "spoken_reply": "",
                 "reply": "",
                 "action": "none",
-                "awake": not require_wake_word,
+                "awake": not (require_wake_word or strict_keywords),
                 "ignored": True,
                 "show_live": None,
                 "continue_listening": True,
                 "expecting_long_speech": False,
+                "prompt_mode": self._assistant.memory.prompt_stage,
+                "prompt_has_text": bool(self._assistant.memory.prompt_chunks),
                 "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
@@ -438,18 +456,46 @@ class KaboomRemoteController:
             from_voice=True,
             require_wake_word=require_wake_word,
             defer_execution=defer_execution,
+            strict_keywords=strict_keywords,
+            multi_chunk_prompt=multi_chunk_prompt,
         )
         result["transcript"] = transcript.strip()
         preview = redact_token(transcript.strip()[:80], self.config.bot_token, (self.config.groq_api_key,))
         self.logger.info(
-            "HUD voice turn: standby=%s, heard=%r, action=%s, deferred=%s, ignored=%s",
-            require_wake_word,
+            "HUD voice turn: strict=%s, pmode=%s, heard=%r, action=%s, deferred=%s, ignored=%s",
+            strict_keywords,
+            result.get("prompt_mode", "idle"),
             preview,
             result.get("action"),
             bool(result.get("pending_action_id")),
             bool(result.get("ignored")),
         )
         return result
+
+    def handle_hud_prompt_idle(self) -> dict[str, Any]:
+        """Finalize buffered prompt after 15s idle and ask user if they want to add anything else."""
+        turn = self._assistant.finalize_prompt_after_idle()
+        self.logger.info(
+            "HUD prompt 15s idle finalized: action=%s, pmode=%s, ignored=%s",
+            turn.action,
+            turn.prompt_mode,
+            turn.ignored,
+        )
+        return {
+            "transcript": "",
+            "spoken_reply": turn.spoken_reply,
+            "reply": turn.spoken_reply,
+            "action": turn.action,
+            "awake": turn.awake,
+            "ignored": turn.ignored,
+            "show_live": None,
+            "continue_listening": True,
+            "expecting_long_speech": False,
+            "prompt_mode": turn.prompt_mode,
+            "prompt_has_text": turn.prompt_has_text,
+            "pending_action_id": "",
+            "status": self.get_hud_status_dict(),
+        }
 
     def _execute_desktop_assistant_action(
         self,
@@ -492,6 +538,16 @@ class KaboomRemoteController:
                     app=res.app_canonical or app_name,
                     chat_panel_open=True,
                 )
+            return res
+
+        if action == "close_window":
+            app_name = str(params.get("app") or "")
+            res = self._close_window_fn(
+                app_name=app_name,
+                project_hint=self._assistant.memory.last_project_name,
+            )
+            if res.ok:
+                self._assistant.note_action_context(chat_panel_open=False)
             return res
 
         if action == "send_ai_prompt":
@@ -537,8 +593,10 @@ class KaboomRemoteController:
             return f"Done! Opened {proj} in {ide_label}. What's next?"
         if action == "open_chat_panel":
             return res.summary
+        if action == "close_window":
+            return res.summary
         if action == "send_ai_prompt":
-            return "Prompt sent! What would you like to do next?"
+            return "Done! Your prompt has been sent."
         return res.summary or "Done!"
 
     def _build_spoken_status_summary(self) -> str:
@@ -623,7 +681,7 @@ class KaboomRemoteController:
         params = dict(pending.get("params") or {})
         live_flag: Optional[bool] = pending.get("show_live")
 
-        if action in ("open_app", "open_project", "open_chat_panel", "send_ai_prompt"):
+        if action in ("open_app", "open_project", "open_chat_panel", "close_window", "send_ai_prompt"):
             res = self._execute_desktop_assistant_action(action, params)
             done_spoken = self._build_desktop_done_reply(action, params, res)
             self._set_hud_reply(done_spoken)
@@ -749,6 +807,8 @@ class KaboomRemoteController:
         from_voice: bool = False,
         require_wake_word: bool = False,
         defer_execution: bool = False,
+        strict_keywords: bool = False,
+        multi_chunk_prompt: bool = False,
     ) -> dict[str, Any]:
         """Process a two-way conversational turn from the DeeDee Voice HUD."""
         self._maybe_reload_voice_config()
@@ -762,6 +822,8 @@ class KaboomRemoteController:
             confirm_pending=confirm_pending,
             busy_action=busy_action,
             require_wake_word=require_wake_word,
+            strict_keywords=strict_keywords,
+            multi_chunk_prompt=multi_chunk_prompt,
         )
         action = turn.action
         spoken = turn.spoken_reply
@@ -774,11 +836,13 @@ class KaboomRemoteController:
                 "spoken_reply": "",
                 "reply": "",
                 "action": "none",
-                "awake": False,
+                "awake": turn.awake,
                 "ignored": True,
                 "show_live": None,
                 "continue_listening": True,
                 "expecting_long_speech": False,
+                "prompt_mode": turn.prompt_mode,
+                "prompt_has_text": turn.prompt_has_text,
                 "pending_action_id": "",
                 "status": self.get_hud_status_dict(),
             }
@@ -803,16 +867,18 @@ class KaboomRemoteController:
                 "show_live": live_flag,
                 "continue_listening": keep_listening,
                 "expecting_long_speech": bool(turn.expecting_long_speech),
+                "prompt_mode": turn.prompt_mode,
+                "prompt_has_text": bool(turn.prompt_has_text),
                 "pending_action_id": pending_action_id,
                 "status": self.get_hud_status_dict(),
             }
 
-        # Pure conversation / greeting / prompt question ("Okay, what's your prompt?") / standby
-        if action in ("none", "stop_conversation", "await_prompt"):
+        # Pure conversation / greeting / prompt collection & confirm / standby
+        if action in ("none", "stop_conversation", "await_prompt", "prompt_append", "prompt_confirm"):
             return _finish(f"{prefix}{spoken}", spoken_text=spoken)
 
-        # Program Assistant Actions (One Task At A Time: open_app / open_project / open_chat_panel / send_ai_prompt)
-        if action in ("open_app", "open_project", "open_chat_panel", "send_ai_prompt"):
+        # Program Assistant Actions (One Task At A Time: open_app / open_project / open_chat_panel / close_window / send_ai_prompt)
+        if action in ("open_app", "open_project", "open_chat_panel", "close_window", "send_ai_prompt"):
             live_flag = True if self._should_show_live_for_action(turn.show_live) else turn.show_live
             if live_flag:
                 with self._state_lock:

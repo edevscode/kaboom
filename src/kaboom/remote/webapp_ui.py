@@ -287,13 +287,17 @@ function authHeaders(extra = {{}}) {{
 }}
 
 // Assistant state machine: "stopped" | "standby" | "awake"
-const AWAKE_IDLE_MS = 30000;    // 30s quiet while awake -> return to standby
-const STANDBY_IDLE_MS = 90000;  // 90s quiet in standby -> release mic cleanly
+// Prompt sub-state: "idle" | "collecting" (15s silence timer) | "confirming" ("anything else?")
+const PROMPT_IDLE_MS = 15000;   // 15s quiet after dictating -> ask "anything else to add?"
+const STANDBY_IDLE_MS = 180000; // 3 min quiet in standby -> release mic to save battery
 
 let assistantName = "{safe_name}";
 let serverGreeting = "Hi! I'm {safe_name}. How are you? How may I help you?";
 let voiceReadyServer = false;
 let sessionMode = "stopped";
+let promptMode = "idle";        // "idle" | "collecting" | "confirming"
+let promptHasText = false;
+let lastPromptSpeechTs = 0;
 let isRecordingTurn = false;
 let isSpeaking = false;
 let isThinking = false;
@@ -402,9 +406,11 @@ async function ensurePersistentMicStream() {{
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
     throw new Error("Microphone unavailable in this WebView");
   }}
+  // echoCancellation: false keeps Android WebView on the LOUD main media speaker
+  // instead of switching to quiet VoIP earpiece mode (we mute mic tracks while DeeDee speaks!)
   const stream = await navigator.mediaDevices.getUserMedia({{
     audio: {{
-      echoCancellation: true,
+      echoCancellation: false,
       noiseSuppression: true,
       autoGainControl: true
     }}
@@ -521,10 +527,17 @@ async function speakAloud(text, onDone) {{
         if (!isSpeaking) return;
         const src = ctx.createBufferSource();
         const gain = ctx.createGain();
-        gain.gain.value = 1.45;
+        gain.gain.value = 1.65;
+        const compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.setValueAtTime(-6, ctx.currentTime);
+        compressor.knee.setValueAtTime(12, ctx.currentTime);
+        compressor.ratio.setValueAtTime(6, ctx.currentTime);
+        compressor.attack.setValueAtTime(0.003, ctx.currentTime);
+        compressor.release.setValueAtTime(0.15, ctx.currentTime);
         src.buffer = decoded;
         src.connect(gain);
-        gain.connect(ctx.destination);
+        gain.connect(compressor);
+        compressor.connect(ctx.destination);
         activeAudioSource = src;
         src.onended = finish;
         const safetyMs = Math.min(20000, Math.max(1800, Math.ceil(decoded.duration * 1000) + 1200));
@@ -582,14 +595,19 @@ function scheduleListenLoop(delayMs) {{
 
 function enterStandby(withChime) {{
   sessionMode = "standby";
+  promptMode = "idle";
+  promptHasText = false;
+  expectingLongSpeech = false;
   lastActivityTs = Date.now();
   if (withChime) playChime("sleep");
-  setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" whenever you need me');
-  scheduleListenLoop(350);
+  setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
+  scheduleListenLoop(300);
 }}
 
 function enterStopped(reason) {{
   sessionMode = "stopped";
+  promptMode = "idle";
+  promptHasText = false;
   isStartingSession = false;
   expectingLongSpeech = false;
   stopSpeaking();
@@ -613,13 +631,15 @@ async function beginVoiceSession() {{
   if (playbackAudioCtx && playbackAudioCtx.state === "suspended") {{
     await playbackAudioCtx.resume().catch(() => {{}});
   }}
-  sessionMode = "awake";
+  sessionMode = "standby";
+  promptMode = "idle";
+  promptHasText = false;
   lastActivityTs = Date.now();
   playChime("wake");
-  // Immediately speak greeting aloud through unlocked Web Audio so user hears DeeDee right away!
+  // Greet aloud via loud Web Audio, then sit calmly in strict keyword-only Standby!
   speakAloud(serverGreeting, () => {{
     if (sessionMode === "stopped") return;
-    setVisualState("listening", "🎙️", "Listening...", "Go ahead — tell me what you need");
+    setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
     scheduleListenLoop(220);
   }});
 }}
@@ -648,29 +668,38 @@ function onOrbTap() {{
   // 2. Interrupt DeeDee mid-sentence so you can speak immediately
   if (isSpeaking) {{
     stopSpeaking();
-    sessionMode = "awake";
     lastActivityTs = Date.now();
-    setVisualState("listening", "🎙️", "Listening...", "Go ahead — tell me what you need");
+    if (promptMode === "collecting") {{
+      setVisualState("listening", "🎙️", "Taking your prompt...", "Speak your prompt now");
+    }} else if (promptMode === "confirming") {{
+      setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send or "Yes" to add more');
+    }} else {{
+      sessionMode = "standby";
+      setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
+    }}
     scheduleListenLoop(160);
     return;
   }}
 
-  // 3. If actively recording while awake, finish current utterance early & send immediately
-  if (sessionMode === "awake" && activeRecorder && activeRecorder.state === "recording") {{
+  // 3. If actively recording speech, finish current clip early & send right away
+  if (activeRecorder && activeRecorder.state === "recording") {{
+    if (promptMode === "collecting" && promptHasText && !activeTurnHeardSpeech) {{
+      finalizePromptOnIdle();
+      return;
+    }}
     activeTurnHeardSpeech = true;
     activeRecorder.stop();
     return;
   }}
 
-  // 4. Tapping orb in Standby manually wakes DeeDee with chime + greeting (same mic stream!)
+  // 4. Tapping orb in Standby confirms DeeDee is ready & listening
   if (sessionMode === "standby") {{
     stopCurrentRecorder(true);
-    sessionMode = "awake";
     lastActivityTs = Date.now();
     playChime("wake");
-    speakAloud("Yes, I'm listening. How may I help you?", () => {{
+    speakAloud("I'm ready. Give me a command whenever you need me.", () => {{
       if (sessionMode === "stopped") return;
-      setVisualState("listening", "🎙️", "Listening...", "Speak your request");
+      setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
       scheduleListenLoop(200);
     }});
   }}
@@ -683,7 +712,9 @@ function startTurnRecording() {{
     return;
   }}
 
-  const isStandby = (sessionMode === "standby");
+  const isPromptCollect = (promptMode === "collecting");
+  const isPromptConfirm = (promptMode === "confirming");
+  const isStandby = (!isPromptCollect && !isPromptConfirm);
   // Re-enable the SAME persistent mic tracks (ZERO getUserMedia calls -> ZERO permission popups!)
   setMicTracksMuted(false);
 
@@ -703,12 +734,17 @@ function startTurnRecording() {{
 
   activeRecorder = rec;
   isRecordingTurn = true;
-  if (isStandby) {{
-    setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
-  }} else if (expectingLongSpeech) {{
-    setVisualState("listening", "🎙️", "Listening for prompt...", "Speak your prompt clearly — tap orb when done");
+  if (isPromptCollect) {{
+    setVisualState(
+      "listening",
+      "🎙️",
+      "Taking your prompt...",
+      promptHasText ? "Keep talking to add • 15s silence finishes" : "Speak your prompt now"
+    );
+  }} else if (isPromptConfirm) {{
+    setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
   }} else {{
-    setVisualState("listening", "🎙️", "Listening...", "Speak one task (e.g., Open Antigravity)");
+    setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
   }}
 
   activeTurnHeardSpeech = false;
@@ -722,7 +758,7 @@ function startTurnRecording() {{
     stopCurrentRecorder(false);
     if (sessionMode === "stopped") return;
     if (!spoke || blob.size < 450) {{
-      scheduleListenLoop(220);
+      scheduleListenLoop(200);
       return;
     }}
     await sendVoiceAudio(blob, mime);
@@ -737,10 +773,8 @@ function startTurnRecording() {{
   }}
 
   // Live reactive orb aura + smart silence auto-stop on persistent AnalyserNode
-  // Sensitive awake threshold (0.008) so quiet phone mics are never silently dropped;
-  // longer 2.4s pause tolerance when dictating a coding prompt!
-  const speechThreshold = isStandby ? 0.018 : 0.008;
-  const silenceStopMs = expectingLongSpeech ? 2400 : 1350;
+  const speechThreshold = isStandby ? 0.012 : 0.008;
+  const silenceStopMs = isPromptCollect ? 1800 : 1250;
   if (micAnalyser && micMeterBuf) {{
     let silenceStart = 0;
     const tick = () => {{
@@ -758,6 +792,7 @@ function startTurnRecording() {{
       const now = performance.now();
       if (rms > speechThreshold) {{
         activeTurnHeardSpeech = true;
+        if (promptMode === "collecting") lastPromptSpeechTs = Date.now();
         silenceStart = 0;
       }} else if (activeTurnHeardSpeech) {{
         if (!silenceStart) silenceStart = now;
@@ -775,14 +810,14 @@ function startTurnRecording() {{
 
   recordTimeout = setTimeout(() => {{
     if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
-  }}, isStandby ? 7000 : (expectingLongSpeech ? 25000 : 13000));
+  }}, isPromptCollect ? 14000 : 8000);
 }}
 
 async function sendVoiceAudio(blob, mime) {{
-  const wasStandby = (sessionMode === "standby");
+  const wasStandby = (promptMode === "idle");
   isThinking = true;
-  if (!wasStandby) {{
-    setVisualState("thinking", "⏳", assistantName + " is thinking...", "");
+  if (promptMode === "confirming") {{
+    setVisualState("thinking", "⏳", assistantName + " is checking...", "");
   }}
   try {{
     const res = await fetch("/api/voice", {{
@@ -790,7 +825,9 @@ async function sendVoiceAudio(blob, mime) {{
       headers: authHeaders({{
         "Content-Type": mime,
         "X-DeeDee-Standby": wasStandby ? "1" : "0",
-        "X-DeeDee-Defer": "1"
+        "X-DeeDee-Defer": "1",
+        "X-DeeDee-Strict": "1",
+        "X-DeeDee-Prompt-Mode": "multi"
       }}),
       body: blob
     }});
@@ -800,6 +837,26 @@ async function sendVoiceAudio(blob, mime) {{
   }} catch (_) {{
     isThinking = false;
     if (sessionMode !== "stopped") scheduleListenLoop(700);
+  }}
+}}
+
+async function finalizePromptOnIdle() {{
+  if (promptMode !== "collecting" || !promptHasText || isThinking || isSpeaking) return;
+  stopCurrentRecorder(true);
+  isThinking = true;
+  setVisualState("thinking", "⏳", "Wrapping up prompt...", "");
+  try {{
+    const res = await fetch("/api/prompt_idle", {{
+      method: "POST",
+      headers: authHeaders({{ "Content-Type": "application/json" }}),
+      body: "{{}}"
+    }});
+    const data = await res.json();
+    isThinking = false;
+    handleTurnResult(data, false);
+  }} catch (_) {{
+    isThinking = false;
+    if (sessionMode !== "stopped") scheduleListenLoop(500);
   }}
 }}
 
@@ -813,7 +870,7 @@ async function sendDirectControl(cmd) {{
     const res = await fetch("/api/command", {{
       method: "POST",
       headers: authHeaders({{ "Content-Type": "application/json" }}),
-      body: JSON.stringify({{ text: cmd, require_wake_word: false, defer_execution: true }})
+      body: JSON.stringify({{ text: cmd, require_wake_word: false, defer_execution: true, strict_keywords: false }})
     }});
     const data = await res.json();
     isThinking = false;
@@ -843,7 +900,7 @@ async function runDeferredAction(actionId) {{
     if (doneSpeech && sessionMode !== "stopped") {{
       speakAloud(doneSpeech, () => {{
         if (sessionMode === "stopped") return;
-        setVisualState("listening", "🎙️", "Listening...", "Speak your next task");
+        setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
         scheduleListenLoop(240);
       }});
       return;
@@ -851,11 +908,8 @@ async function runDeferredAction(actionId) {{
   }} catch (_) {{
     isThinking = false;
   }}
-  if (sessionMode === "awake") {{
-    setVisualState("listening", "🎙️", "Listening...", "Speak your next task");
-    scheduleListenLoop(240);
-  }} else if (sessionMode === "standby") {{
-    setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
+  if (sessionMode !== "stopped") {{
+    setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
     scheduleListenLoop(240);
   }}
 }}
@@ -864,27 +918,28 @@ function handleTurnResult(data, wasStandby) {{
   if (data.status) applyStatusPayload(data.status);
   if (data.show_live === true) setLiveScreen(true);
   if (data.show_live === false) setLiveScreen(false);
+  if (data.prompt_mode) promptMode = data.prompt_mode;
+  if (data.prompt_has_text !== undefined) promptHasText = !!data.prompt_has_text;
 
-  // Ignored background noise during Standby -> stay quietly in Standby (same open mic!)
+  // Ignored background chatter in strict Standby -> stay completely silent!
   if (data.ignored) {{
-    if (sessionMode !== "stopped") scheduleListenLoop(220);
+    if (sessionMode !== "stopped") scheduleListenLoop(200);
     return;
   }}
 
   lastActivityTs = Date.now();
   expectingLongSpeech = !!data.expecting_long_speech;
 
-  if (wasStandby && data.awake) {{
-    sessionMode = "awake";
-    playChime("wake");
-  }} else if (data.awake === false) {{
-    sessionMode = "standby";
-    expectingLongSpeech = false;
-  }} else if (data.awake === true) {{
-    sessionMode = "awake";
+  // Quietly appended a prompt chunk -> reset 15s idle timer and keep listening without interrupting!
+  if (data.action === "prompt_append") {{
+    promptMode = "collecting";
+    promptHasText = true;
+    lastPromptSpeechTs = Date.now();
+    scheduleListenLoop(180);
+    return;
   }}
 
-  const spoken = data.spoken_reply || "";
+  const spoken = (data.spoken_reply || "").trim();
   const pendingActionId = data.pending_action_id || "";
   const shouldKeepMic = data.continue_listening !== false && sessionMode !== "stopped";
   const wentToStandby = (data.action === "stop_conversation");
@@ -904,42 +959,44 @@ function handleTurnResult(data, wasStandby) {{
       runDeferredAction(pendingActionId);
       return;
     }}
-    if (sessionMode === "awake") {{
-      if (expectingLongSpeech) {{
-        setVisualState("listening", "🎙️", "Listening for prompt...", "Speak your prompt now");
-      }} else {{
-        setVisualState("listening", "🎙️", "Listening...", "Speak your next task");
-      }}
+    if (promptMode === "collecting") {{
+      if (promptHasText) lastPromptSpeechTs = Date.now();
+      setVisualState(
+        "listening",
+        "🎙️",
+        "Taking your prompt...",
+        promptHasText ? "Keep talking • 15s silence asks to send" : "Speak your prompt now"
+      );
+    }} else if (promptMode === "confirming") {{
+      setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
     }} else {{
-      setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
+      sessionMode = "standby";
+      setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
     }}
-    scheduleListenLoop(240);
+    scheduleListenLoop(220);
   }});
 }}
 
-// Idle timeout supervisor (30s Awake -> Standby; 90s Standby -> Release Mic)
+// Supervisor: 15s prompt idle -> ask "anything else to add?"; 3 min Standby idle -> release mic
 setInterval(() => {{
   if (sessionMode === "stopped" || isSpeaking || isThinking || document.hidden) return;
-  const idleMs = Date.now() - lastActivityTs;
+  const now = Date.now();
 
-  if (sessionMode === "awake") {{
-    const remSec = Math.ceil((AWAKE_IDLE_MS - idleMs) / 1000);
+  if (promptMode === "collecting" && promptHasText && lastPromptSpeechTs > 0) {{
+    if (activeTurnHeardSpeech) return;
+    const elapsed = now - lastPromptSpeechTs;
+    const remSec = Math.ceil((PROMPT_IDLE_MS - elapsed) / 1000);
     if (remSec <= 0) {{
-      stopCurrentRecorder(true);
-      sessionMode = "standby";
-      lastActivityTs = Date.now();
-      speakAloud("Going back to standby now. Just call my name whenever you need me.", () => {{
-        if (sessionMode !== "stopped") enterStandby(true);
-      }});
+      finalizePromptOnIdle();
       return;
     }}
-    if (remSec <= 15 && isRecordingTurn) {{
-      document.getElementById("stateSub").textContent = "Listening • auto-standby in " + remSec + "s";
-    }}
-  }} else if (sessionMode === "standby") {{
-    if (idleMs >= STANDBY_IDLE_MS) {{
-      enterStopped("Auto-paused after idle • tap orb when ready");
-    }}
+    document.getElementById("stateSub").textContent =
+      "Prompt captured • asking in " + remSec + "s (keep talking to add)";
+    return;
+  }}
+
+  if (promptMode === "idle" && (now - lastActivityTs) >= STANDBY_IDLE_MS) {{
+    enterStopped("Auto-paused after idle • tap orb when ready");
   }}
 }}, 1000);
 

@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from kaboom.remote.config import DEFAULT_LLM_MODEL, redact_token
-from kaboom.remote.desktop_actions import normalize_app_key
+from kaboom.remote.desktop_actions import find_project_folder, normalize_app_key
 from kaboom.remote.intents import RuleBasedIntentParser, _detect_visual_modifier, strip_assistant_prefix
 from kaboom.remote.voice import GROQ_API_BASE
 
@@ -33,7 +33,10 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "open_app",
         "open_project",
         "open_chat_panel",
+        "close_window",
         "await_prompt",
+        "prompt_append",
+        "prompt_confirm",
         "send_ai_prompt",
         "rest_well",
         "confirm",
@@ -65,6 +68,8 @@ class AssistantTurnResult:
     awake: bool = True
     ignored: bool = False
     expecting_long_speech: bool = False
+    prompt_mode: str = "idle"      # "idle" | "collecting" | "confirming"
+    prompt_has_text: bool = False
     display_reply: str = ""
 
     @property
@@ -81,8 +86,19 @@ class ConversationMemory:
     last_project_name: str = ""
     last_project_path: str = ""
     chat_panel_open: bool = False
-    awaiting_prompt: bool = False
+    prompt_stage: str = "idle"  # "idle" | "collecting" | "confirming"
+    prompt_chunks: list[str] = field(default_factory=list)
     turns: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=20))
+
+    @property
+    def awaiting_prompt(self) -> bool:
+        return self.prompt_stage == "collecting"
+
+    @awaiting_prompt.setter
+    def awaiting_prompt(self, value: bool) -> None:
+        self.prompt_stage = "collecting" if value else "idle"
+        if not value:
+            self.prompt_chunks.clear()
 
     def record(self, user_text: str, assistant_text: str) -> None:
         if user_text:
@@ -139,7 +155,38 @@ _ASK_PROMPT_RE = re.compile(
 )
 
 _CANCEL_PROMPT_RE = re.compile(
-    r"^(?:cancel|never\s*mind|nevermind|stop|abort|wag\s+na|huwag\s+na|hindi\s+na|skip)[\s,.!?]*$",
+    r"^(?:cancel(?:\s+(?:the\s+|this\s+)?prompt)?|never\s*mind|nevermind|stop(?:\s+prompt)?|abort|"
+    r"delete\s+(?:the\s+)?prompt|erase\s+(?:the\s+)?prompt|wag\s+na|huwag\s+na|hindi\s+na|skip)[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Phrases during prompt_confirm ("Do you have anything else to add?") meaning "No, send it now!"
+_PROMPT_CONFIRM_SEND_RE = re.compile(
+    r"^(?:no|nope|nah|none|nothing|nothing\s+else|no\s+more|no\s+thanks|no\s+thank\s+you|"
+    r"that'?s\s+all|that\s+is\s+all|all\s+good|i'?m\s+done|done|send|send\s+it|send\s+now|type\s+it|submit|"
+    r"go\s+ahead|proceed|okay\s+na|ok\s+na|wala|wala\s+na|tapos\s+na|sige\s+send|oo\s+send|yes\s+send)(?:[\s,.!?]+.*)?$",
+    re.IGNORECASE,
+)
+
+# Phrases during prompt_confirm meaning "Yes, I want to add more!" (optionally with extra text right after)
+_PROMPT_CONFIRM_ADD_RE = re.compile(
+    r"^(?:yes|yeah|yep|yup|oo|meron|meron\s+pa|add|add\s+more|wait|hold\s+on|more|dagdag|may\s+idadagdag)"
+    r"(?:[\s,.:;!?-]+(.*))?$",
+    re.IGNORECASE,
+)
+
+# Explicit finish shortcut while collecting prompt chunks
+_PROMPT_COLLECT_DONE_RE = re.compile(
+    r"^(?:that'?s\s+all|that\s+is\s+all|i'?m\s+done|all\s+done|done\s+prompt|finish\s+prompt|tapos\s+na|wala\s+na)[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Close current window patterns ("close current window", "close this window", "close antigravity window")
+_CLOSE_WINDOW_RE = re.compile(
+    r"\b(?:close|isara|sara|exit)\b\s+(?:the\s+|this\s+|my\s+)?(?:(current|active|focused|this)\s+)?"
+    r"(?:(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|vs\s*code|vscode|cursor|windsurf|"
+    r"google\s+chrome|chrome|microsoft\s+edge|edge|firefox|notepad|terminal|explorer)\s+)?"
+    r"window\b",
     re.IGNORECASE,
 )
 
@@ -406,23 +453,65 @@ class DeeDeeAssistant:
         who = self._owner_suffix()
         return f"Hi{who}, I'm {self.assistant_name}! How are you? How may I help you?"
 
+    def finalize_prompt_after_idle(self) -> AssistantTurnResult:
+        """Called after 15 seconds of silence while collecting a prompt; asks if user wants to add more."""
+        who = self._owner_suffix()
+        with self._lock:
+            if self.memory.prompt_stage != "collecting" or not self.memory.prompt_chunks:
+                self.memory.prompt_stage = "idle"
+                self.memory.prompt_chunks.clear()
+                return AssistantTurnResult(
+                    spoken_reply="",
+                    action="none",
+                    awake=False,
+                    ignored=True,
+                    prompt_mode="idle",
+                    prompt_has_text=False,
+                )
+            self.memory.prompt_stage = "confirming"
+        reply = f"Do you have anything else to add to your prompt{who}?"
+        self._remember("[15s prompt idle]", reply)
+        return AssistantTurnResult(
+            spoken_reply=reply,
+            action="prompt_confirm",
+            awake=True,
+            prompt_mode="confirming",
+            prompt_has_text=True,
+        )
+
     def respond(
         self,
         user_text: str,
         confirm_pending: bool = False,
         busy_action: Optional[str] = None,
         require_wake_word: bool = False,
+        strict_keywords: bool = False,
+        multi_chunk_prompt: bool = False,
+        folder_exists_fn: Optional[Callable[[str], bool]] = None,
     ) -> AssistantTurnResult:
         """Interpret a user utterance and return both a spoken reply and an allowlisted action.
 
-        When `require_wake_word=True` (Standby mode), background speech that does NOT call
-        the assistant's name (and is not an urgent shutdown confirm/cancel) is quietly
-        ignored (`ignored=True, awake=False`) so DeeDee only gives attention when called.
+        - When `strict_keywords=True` (Standby keyword-gated mode): DeeDee stays completely
+          silent (`ignored=True`) on background chatter and ONLY engages when hearing her wake
+          word ("DeeDee") or an explicit workflow/KABOOM command keyword (or while inside active
+          prompt collection / prompt confirmation).
+        - When `multi_chunk_prompt=True`: "type this prompt" collects chunks across turns until
+          15s idle, asks "Do you have anything else to add to your prompt?", and only then sends!
         """
         raw = (user_text or "").strip()
         if not raw:
-            if require_wake_word:
-                return AssistantTurnResult(spoken_reply="", action="none", awake=False, ignored=True)
+            if require_wake_word or strict_keywords:
+                with self._lock:
+                    pmode = self.memory.prompt_stage
+                    phas = bool(self.memory.prompt_chunks)
+                return AssistantTurnResult(
+                    spoken_reply="",
+                    action="none",
+                    awake=(pmode != "idle"),
+                    ignored=True,
+                    prompt_mode=pmode,
+                    prompt_has_text=phas,
+                )
             return AssistantTurnResult(
                 spoken_reply=f"I'm listening{self._owner_suffix()}. Go ahead!",
                 action="none",
@@ -435,9 +524,163 @@ class DeeDeeAssistant:
         visual_mod = _detect_visual_modifier(body.lower()) if body else None
         clean_body = _strip_trailing_visual_clause(body)
 
-        # In Standby mode, ignore background chatter unless user calls DeeDee's name
-        # (always still allow urgent shutdown cancel/confirm even without wake word!)
-        if require_wake_word and not addressed:
+        with self._lock:
+            p_stage = self.memory.prompt_stage
+            mem_app = self.memory.last_app or "antigravity"
+
+        # 0A. Active Prompt Collection Mode ("collecting"):
+        #     Accumulate spoken prompt chunks silently until 15s idle (or explicit cancel/done)!
+        if p_stage == "collecting" and not require_wake_word:
+            if _CANCEL_PROMPT_RE.match(clean_body or raw):
+                with self._lock:
+                    self.memory.prompt_stage = "idle"
+                    self.memory.prompt_chunks.clear()
+                reply = f"Okay{who}, cancelled the prompt."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="none",
+                    awake=not strict_keywords,
+                    prompt_mode="idle",
+                    prompt_has_text=False,
+                )
+
+            if multi_chunk_prompt:
+                if _PROMPT_COLLECT_DONE_RE.match(clean_body or raw):
+                    with self._lock:
+                        has_chunks = bool(self.memory.prompt_chunks)
+                        if has_chunks:
+                            self.memory.prompt_stage = "confirming"
+                    if has_chunks:
+                        reply = f"Do you have anything else to add to your prompt{who}?"
+                        self._remember(raw, reply)
+                        return AssistantTurnResult(
+                            spoken_reply=reply,
+                            action="prompt_confirm",
+                            awake=True,
+                            prompt_mode="confirming",
+                            prompt_has_text=True,
+                        )
+                    reply = f"I haven't heard your prompt yet{who}. Go ahead, or say cancel."
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="await_prompt",
+                        awake=True,
+                        expecting_long_speech=True,
+                        prompt_mode="collecting",
+                        prompt_has_text=False,
+                    )
+
+                chunk = _clean_prompt_value(raw)
+                with self._lock:
+                    if chunk:
+                        self.memory.prompt_chunks.append(chunk)
+                    has_text = bool(self.memory.prompt_chunks)
+                return AssistantTurnResult(
+                    spoken_reply="",
+                    action="prompt_append",
+                    awake=True,
+                    expecting_long_speech=True,
+                    prompt_mode="collecting",
+                    prompt_has_text=has_text,
+                )
+
+            # Single-turn legacy dictation mode (used by direct non-chunk callers/tests)
+            with self._lock:
+                self.memory.prompt_stage = "idle"
+                self.memory.prompt_chunks.clear()
+            prompt_payload = _clean_prompt_value(raw)
+            reply = f"Got it{who}, typing your prompt into the chat panel now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="send_ai_prompt",
+                params={"prompt": prompt_payload, "app": mem_app, "submit": True, "open_panel": False},
+                show_live=visual_mod,
+                awake=True,
+                prompt_mode="idle",
+                prompt_has_text=False,
+            )
+
+        # 0B. Active Prompt Add-More Confirmation ("confirming" after 15s idle):
+        #     DeeDee asked "Do you have anything else to add to your prompt?"
+        if p_stage == "confirming":
+            target_txt = clean_body or raw
+            if _CANCEL_PROMPT_RE.match(target_txt):
+                with self._lock:
+                    self.memory.prompt_stage = "idle"
+                    self.memory.prompt_chunks.clear()
+                reply = f"Okay{who}, cancelled the prompt."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="none",
+                    awake=not strict_keywords,
+                    prompt_mode="idle",
+                    prompt_has_text=False,
+                )
+
+            if _PROMPT_CONFIRM_SEND_RE.match(target_txt):
+                with self._lock:
+                    full_prompt = " ".join(self.memory.prompt_chunks).strip()
+                    self.memory.prompt_stage = "idle"
+                    self.memory.prompt_chunks.clear()
+                if not full_prompt:
+                    return AssistantTurnResult(
+                        spoken_reply=f"Your prompt is empty{who}.",
+                        action="none",
+                        awake=not strict_keywords,
+                        prompt_mode="idle",
+                        prompt_has_text=False,
+                    )
+                reply = f"Okay{who}, I will now type and send your prompt."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="send_ai_prompt",
+                    params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": False},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                    prompt_mode="idle",
+                    prompt_has_text=False,
+                )
+
+            m_add = _PROMPT_CONFIRM_ADD_RE.match(target_txt)
+            if m_add:
+                extra = _clean_prompt_value(m_add.group(1) or "")
+                with self._lock:
+                    if extra:
+                        self.memory.prompt_chunks.append(extra)
+                    self.memory.prompt_stage = "collecting"
+                    has_text = bool(self.memory.prompt_chunks)
+                reply = (
+                    f"Added that{who}. Keep going or pause for 15 seconds when you're done."
+                    if extra
+                    else f"Sure{who}, go ahead and add to your prompt."
+                )
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="await_prompt",
+                    awake=True,
+                    expecting_long_speech=True,
+                    prompt_mode="collecting",
+                    prompt_has_text=has_text,
+                )
+
+            # Unrelated chatter during prompt_confirm -> quietly ignore & stay waiting for Yes/No/Cancel
+            return AssistantTurnResult(
+                spoken_reply="",
+                action="none",
+                awake=True,
+                ignored=True,
+                prompt_mode="confirming",
+                prompt_has_text=True,
+            )
+
+        # In Standby require_wake_word mode (when NOT in strict_keywords universal-trigger mode),
+        # ignore background chatter unless user calls DeeDee's name or urgent shutdown cancel/confirm.
+        if require_wake_word and not addressed and not strict_keywords:
             urgent_plan = self._intent_parser.parse(raw)
             is_urgent = (
                 (urgent_plan.primary_action == "cancel" and (busy_action == "Rest Well" or confirm_pending))
@@ -452,38 +695,17 @@ class DeeDeeAssistant:
                     continue_listening=True,
                 )
 
-        # 0. Interactive two-turn prompt dictation: if DeeDee just asked "Okay, what's your prompt?"
-        with self._lock:
-            waiting_for_prompt = self.memory.awaiting_prompt
-            mem_app = self.memory.last_app or "antigravity"
-        if waiting_for_prompt and not require_wake_word:
-            with self._lock:
-                self.memory.awaiting_prompt = False
-            if _CANCEL_PROMPT_RE.match(clean_body or raw):
-                reply = f"Okay{who}, cancelled the prompt. What would you like to do next?"
-                self._remember(raw, reply)
-                return AssistantTurnResult(spoken_reply=reply, action="none", awake=True)
-            prompt_payload = _clean_prompt_value(raw)
-            reply = f"Got it{who}, typing your prompt into the chat panel now."
-            self._remember(raw, reply)
-            return AssistantTurnResult(
-                spoken_reply=reply,
-                action="send_ai_prompt",
-                params={"prompt": prompt_payload, "app": mem_app, "submit": True, "open_panel": False},
-                show_live=visual_mod,
-                awake=True,
-            )
-
         # 1. Pure wake-name call ("DeeDee", "Hey DeeDee!", "Hi DeeDee") -> Wake & Greet!
         if addressed and not clean_body:
             reply = f"How are you{who}? How may I help you?"
             self._remember(raw, reply)
-            return AssistantTurnResult(spoken_reply=reply, action="none", awake=True)
+            return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
 
         # 2. Farewell / dismiss -> politely return to Standby
         if _FAREWELL_RE.match(clean_body):
             with self._lock:
-                self.memory.awaiting_prompt = False
+                self.memory.prompt_stage = "idle"
+                self.memory.prompt_chunks.clear()
             reply = f"Alright{who}, going back to standby now. Just call my name whenever you need me!"
             self._remember(raw, reply)
             return AssistantTurnResult(
@@ -496,6 +718,9 @@ class DeeDeeAssistant:
         # 3. Safety-first KABOOM intents: cancel / confirm
         plan = self._intent_parser.parse(raw)
         if plan.primary_action == "cancel":
+            # In strict standby, only speak on cancel when an action/confirm is actually active (or addressed directly)
+            if strict_keywords and not addressed and busy_action != "Rest Well" and not confirm_pending:
+                return AssistantTurnResult(spoken_reply="", action="none", awake=False, ignored=True)
             reply = (
                 f"Cancelling shutdown right away{who}!"
                 if busy_action == "Rest Well"
@@ -506,18 +731,19 @@ class DeeDeeAssistant:
                 )
             )
             self._remember(raw, reply)
-            return AssistantTurnResult(spoken_reply=reply, action="cancel")
+            return AssistantTurnResult(spoken_reply=reply, action="cancel", awake=not strict_keywords)
 
         if plan.primary_action == "confirm" and confirm_pending:
             reply = f"Confirmed{who}. Starting Rest Well on {self.hostname} now."
             self._remember(raw, reply)
-            return AssistantTurnResult(spoken_reply=reply, action="confirm")
+            return AssistantTurnResult(spoken_reply=reply, action="confirm", awake=not strict_keywords)
 
         # 4. Step-by-Step Program Assistant Workflow (One Clear Task At A Time!):
         #    4a. Two-turn "type this prompt" (no prompt text yet) -> DeeDee asks "Okay, what's your prompt?"
         if _ASK_PROMPT_RE.match(clean_body):
             with self._lock:
-                self.memory.awaiting_prompt = True
+                self.memory.prompt_stage = "collecting"
+                self.memory.prompt_chunks.clear()
             reply = f"Okay{who}, what's your prompt?"
             self._remember(raw, reply)
             return AssistantTurnResult(
@@ -525,14 +751,34 @@ class DeeDeeAssistant:
                 action="await_prompt",
                 expecting_long_speech=True,
                 show_live=visual_mod,
+                awake=True,
+                prompt_mode="collecting",
+                prompt_has_text=False,
             )
 
-        #    4b. Inline prompt WITH prompt text ("type this prompt: ..." or "open chat panel and type this prompt ...")
+        #    4b. Inline prompt WITH prompt text ("type this prompt hello" or "open chat panel and type this prompt ...")
         for pat, should_open_panel in _AI_PROMPT_PATTERNS:
             m = pat.search(clean_body)
             if m:
                 prompt_val = _clean_prompt_value(m.group(1))
                 if prompt_val:
+                    # In multi-chunk HUD mode (without "open chat panel"), start collecting with this first chunk
+                    # so DeeDee waits 15s idle & asks "anything else to add?" before sending!
+                    if multi_chunk_prompt and not should_open_panel:
+                        with self._lock:
+                            self.memory.prompt_stage = "collecting"
+                            self.memory.prompt_chunks = [prompt_val]
+                        reply = f"Okay{who}, I'm taking your prompt. Keep talking or pause for 15 seconds when done."
+                        self._remember(raw, reply)
+                        return AssistantTurnResult(
+                            spoken_reply=reply,
+                            action="await_prompt",
+                            expecting_long_speech=True,
+                            show_live=visual_mod,
+                            awake=True,
+                            prompt_mode="collecting",
+                            prompt_has_text=True,
+                        )
                     with self._lock:
                         target_app = self.memory.last_app or "antigravity"
                         already_open = self.memory.chat_panel_open
@@ -548,6 +794,7 @@ class DeeDeeAssistant:
                         action="send_ai_prompt",
                         params={"prompt": prompt_val, "app": target_app, "submit": True, "open_panel": open_now},
                         show_live=visual_mod,
+                        awake=not strict_keywords,
                     )
 
         #    4c. Standalone "open chat panel" / "open AI chat panel"
@@ -561,9 +808,30 @@ class DeeDeeAssistant:
                 action="open_chat_panel",
                 params={"app": target_app},
                 show_live=visual_mod,
+                awake=not strict_keywords,
             )
 
-        #    4d. Open Project Folder ("open project folder trackQA", "open folder trackQA")
+        #    4d. Close current window ("close current window", "close this window", "close antigravity window")
+        m_close = _CLOSE_WINDOW_RE.search(clean_body)
+        if m_close:
+            named_app = m_close.group(2) or ""
+            canon_close = normalize_app_key(named_app) if named_app else ""
+            target_label = (
+                ("the Antigravity window" if canon_close == "antigravity" else f"the {canon_close.title()} window")
+                if canon_close
+                else "the current window"
+            )
+            reply = f"Okay{who}, closing {target_label} now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="close_window",
+                params={"app": canon_close or ""},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        #    4e. Open ANY Project Folder Dynamically ("open project folder <NAME>", "open folder <NAME>")
         for pat in _PROJECT_PATTERNS:
             m = pat.search(clean_body)
             if m:
@@ -581,9 +849,10 @@ class DeeDeeAssistant:
                     action="open_project",
                     params={"project": proj, "app": target_app, "new_window": False},
                     show_live=visual_mod,
+                    awake=not strict_keywords,
                 )
 
-        #    4e. Open Application ("open Antigravity", "open another Antigravity window", etc.)
+        #    4f. Open Application ("open Antigravity", "open another Antigravity window", etc.)
         m_app = _OPEN_APP_RE.search(clean_body)
         if m_app:
             modifier_word = (m_app.group(1) or "").lower()
@@ -600,24 +869,32 @@ class DeeDeeAssistant:
                     action="open_app",
                     params={"app": canon, "new_window": new_win},
                     show_live=visual_mod,
+                    awake=not strict_keywords,
                 )
 
-        #    4f. Short direct project open ("open trackqa" / "open track QA") when not a known app or KABOOM command
+        #    4g. Short direct project open ("open <folder_name>") — in strict_keywords mode,
+        #        ONLY trigger when `<folder_name>` actually matches a real folder on this PC!
         m_direct = _DIRECT_OPEN_TARGET_RE.match(clean_body)
         if m_direct and not (plan.matched and plan.primary_action not in (None, "confirm", "menu")):
             cand = m_direct.group(1).strip(" .,:;!?")
             if cand and cand.lower() not in _NON_PROJECT_OPEN_WORDS and normalize_app_key(cand) is None:
-                with self._lock:
-                    target_app = self.memory.last_app or "antigravity"
-                ide_label = "Antigravity" if target_app == "antigravity" else target_app.title()
-                reply = f"Okay{who}, I will open the {cand} project folder inside {ide_label} now."
-                self._remember(raw, reply)
-                return AssistantTurnResult(
-                    spoken_reply=reply,
-                    action="open_project",
-                    params={"project": cand, "app": target_app, "new_window": False},
-                    show_live=visual_mod,
-                )
+                folder_ok = True
+                if strict_keywords:
+                    checker = folder_exists_fn or (lambda q: find_project_folder(q) is not None)
+                    folder_ok = bool(checker(cand))
+                if folder_ok:
+                    with self._lock:
+                        target_app = self.memory.last_app or "antigravity"
+                    ide_label = "Antigravity" if target_app == "antigravity" else target_app.title()
+                    reply = f"Okay{who}, I will open the {cand} project folder inside {ide_label} now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="open_project",
+                        params={"project": cand, "app": target_app, "new_window": False},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
 
         # 5. KABOOM Core + Visual Monitoring commands with natural spoken replies
         if plan.matched and plan.primary_action not in (None, "confirm", "menu"):
@@ -640,6 +917,19 @@ class DeeDeeAssistant:
                 spoken_reply=reply,
                 action=act,
                 show_live=plan.visual_monitor,
+                awake=not strict_keywords,
+            )
+
+        # Strict Keyword-Only Standby Mode: ignore any random chatter that did NOT match a command!
+        if strict_keywords:
+            return AssistantTurnResult(
+                spoken_reply="",
+                action="none",
+                awake=False,
+                ignored=True,
+                continue_listening=True,
+                prompt_mode="idle",
+                prompt_has_text=False,
             )
 
         # 6. Warm deterministic small-talk responses
