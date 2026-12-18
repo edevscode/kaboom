@@ -231,6 +231,24 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertIn("/api/prompt_idle", html)
         # Never auto-request microphone on status load before user's first orb tap
         self.assertNotIn("startListening(true)", html)
+        # Verify inline <script> has valid JavaScript syntax (catches Python f-string quote bugs!)
+        import re as _re
+        import shutil as _shutil
+        import subprocess as _sp
+
+        scripts = _re.findall(r"<script>(.*?)</script>", html, flags=_re.DOTALL)
+        self.assertEqual(len(scripts), 1)
+        node_bin = _shutil.which("node")
+        if node_bin:
+            check = _sp.run(
+                [node_bin, "--check", "-"],
+                input=scripts[0],
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, f"Inline HUD JS syntax error: {check.stderr}")
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
 
         # Unauthenticated API calls strictly rejected (401)

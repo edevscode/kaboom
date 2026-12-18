@@ -739,7 +739,7 @@ function startTurnRecording() {{
       "listening",
       "🎙️",
       "Taking your prompt...",
-      promptHasText ? 'Say "that\'s all" to send now • or pause 15s' : 'Speak your prompt • say "that\'s all" when done'
+      promptHasText ? "Say that's all to send now • or pause 15s" : "Speak your prompt • say that's all when done"
     );
   }} else if (isPromptConfirm) {{
     setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
@@ -974,7 +974,7 @@ function handleTurnResult(data, wasStandby) {{
         "listening",
         "🎙️",
         "Taking your prompt...",
-        promptHasText ? 'Say "that\'s all" to send now • or pause 15s' : 'Speak your prompt • say "that\'s all" when done'
+        promptHasText ? "Say that's all to send now • or pause 15s" : "Speak your prompt • say that's all when done"
       );
     }} else if (promptMode === "confirming") {{
       setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
@@ -1000,7 +1000,7 @@ setInterval(() => {{
       return;
     }}
     document.getElementById("stateSub").textContent =
-      'Say "that\'s all" to send now • auto-asking in ' + remSec + "s";
+      "Say that's all to send now • auto-asking in " + remSec + "s";
     return;
   }}
 
