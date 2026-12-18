@@ -634,6 +634,7 @@ class TestRemoteController(unittest.TestCase):
         )
         ctrl2.run_forever(stop_event=stop_ev2)
         self.assertEqual(client2.menu_buttons, [{"chat_id": self.cfg.authorized_chat_id, "cleared": True}])
+        self.assertIs(remote_main.threading, threading)
 
     def test_wake_up_and_dry_run_never_leak_browser_urls(self) -> None:
         secret_url = "https://private.example.com/internal-dashboard"
