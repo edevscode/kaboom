@@ -104,6 +104,22 @@ class FakeTelegramClient:
     def set_my_commands(self, commands: list[dict[str, str]], timeout: float = 10.0) -> None:
         self.commands_set.append(commands)
 
+    def set_chat_menu_button(
+        self,
+        chat_id: int,
+        text: str,
+        web_app_url: str,
+        timeout: float = 10.0,
+    ) -> None:
+        if not hasattr(self, "menu_buttons"):
+            self.menu_buttons: list[dict[str, Any]] = []
+        self.menu_buttons.append({"chat_id": chat_id, "text": text, "web_app_url": web_app_url})
+
+    def clear_chat_menu_button(self, chat_id: int, timeout: float = 10.0) -> None:
+        if not hasattr(self, "menu_buttons"):
+            self.menu_buttons = []
+        self.menu_buttons.append({"chat_id": chat_id, "cleared": True})
+
 
 class FakeWinReg:
     """In-memory winreg double for deterministic autostart tests."""
@@ -596,6 +612,28 @@ class TestRemoteController(unittest.TestCase):
         self.assertEqual(len(client.sent_messages), 1)
         self.assertIn("TEST-PC is online!", client.sent_messages[0]["text"])
         self.assertIsNotNone(client.sent_messages[0]["reply_markup"])
+
+        # When startup_hook fails to provide a WebApp URL, stale Telegram chat menu button is cleared
+        stop_ev2 = threading.Event()
+        client2 = FakeTelegramClient(queued_updates=[[]])
+        orig2 = client2.get_updates
+        def stop2(offset: Optional[int] = None, timeout: int = 25, limit: int = 20) -> list[dict[str, Any]]:
+            res = orig2(offset=offset, timeout=timeout, limit=limit)
+            stop_ev2.set()
+            return res
+        client2.get_updates = stop2  # type: ignore[method-assign]
+        ctrl2 = ctrl_mod.KaboomRemoteController(
+            config=self.cfg,
+            client=client2,  # type: ignore[arg-type]
+            logger=self.logger,
+            snapshot_path=self.snapshot_path,
+            log_dir=self.tmp_dir,
+            use_global_escape=False,
+            hostname="TEST-PC",
+            startup_hook=lambda: None,
+        )
+        ctrl2.run_forever(stop_event=stop_ev2)
+        self.assertEqual(client2.menu_buttons, [{"chat_id": self.cfg.authorized_chat_id, "cleared": True}])
 
     def test_wake_up_and_dry_run_never_leak_browser_urls(self) -> None:
         secret_url = "https://private.example.com/internal-dashboard"

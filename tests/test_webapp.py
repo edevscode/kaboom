@@ -142,6 +142,22 @@ class TestWebAppAuthAndTunnelHelpers(unittest.TestCase):
         self.assertEqual(kb["inline_keyboard"][0][0]["text"], "🎤 Open DeeDee HUD")
         self.assertIn("web_app", kb["inline_keyboard"][0][0])
 
+        # CloudflareQuickTunnel tries QUIC twice before HTTP2 when recovering flaky networks
+        seen_protos: list[str] = []
+        tunnel = tunnel_mod.CloudflareQuickTunnel(
+            local_port=18999,
+            logger=logging.getLogger("kaboom.test.tunnel"),
+            cloudflared_exe=Path(__file__),
+        )
+        def fake_start_once(timeout_seconds: float = 26.0, protocol: str = "quic") -> Optional[str]:
+            seen_protos.append(protocol)
+            return "https://good-quic.trycloudflare.com" if len(seen_protos) == 2 else None
+        tunnel._start_once = fake_start_once  # type: ignore[method-assign]
+        with mock.patch.object(tunnel_mod.time, "sleep"):
+            got = tunnel.start(timeout_seconds=10.0, max_attempts=3)
+        self.assertEqual(got, "https://good-quic.trycloudflare.com")
+        self.assertEqual(seen_protos, ["quic", "quic"])
+
 
 class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
     def setUp(self) -> None:

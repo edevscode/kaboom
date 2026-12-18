@@ -632,8 +632,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         client = TelegramClient(config.bot_token)
         webapp_server: Optional[DeeDeeWebAppServer] = None
         tunnel: Optional[CloudflareQuickTunnel] = None
+        tunnel_stop = threading.Event()
+        tunnel_watchdog: Optional[threading.Thread] = None
 
         def _stop_webapp_and_tunnel() -> None:
+            tunnel_stop.set()
             close_tts_worker()
             if controller is not None:
                 controller.close_transcriber()
@@ -663,12 +666,79 @@ def main(argv: Optional[list[str]] = None) -> int:
                 assistant_name=config.voice_assistant_name,
             )
 
-            def _start_webapp_and_tunnel() -> Optional[str]:
+            def _apply_live_tunnel_url(pub_url: str, notify_ready: bool) -> None:
+                assert webapp_server is not None and controller is not None
+                full_url = f"{pub_url}/#token={webapp_server.session_token}"
+                controller.set_web_app_url(full_url)
+                try:
+                    client.set_chat_menu_button(
+                        chat_id=config.authorized_chat_id,
+                        text=f"🎤 {config.voice_assistant_name}",
+                        web_app_url=full_url,
+                    )
+                except TelegramAPIError:
+                    pass
+                if notify_ready:
+                    try:
+                        client.send_message(
+                            chat_id=config.authorized_chat_id,
+                            text=f"🎙️ {config.voice_assistant_name} Live HUD is ready! Tap the updated button below:",
+                            reply_markup=controller._main_keyboard(),
+                        )
+                    except TelegramAPIError:
+                        pass
+
+            def _tunnel_watchdog_loop() -> None:
                 nonlocal tunnel
+                backoff = 10.0
+                # Wait briefly so controller startup finishes initial connect/notification first
+                if tunnel_stop.wait(5.0):
+                    return
+                while not tunnel_stop.is_set():
+                    if tunnel is not None and tunnel.is_running and tunnel.public_url:
+                        backoff = 10.0
+                        if tunnel_stop.wait(15.0):
+                            return
+                        continue
+
+                    if webapp_server is not None and controller is not None:
+                        had_url = bool(controller._web_app_url)
+                        if had_url:
+                            logger.warning("DeeDee HTTPS tunnel dropped; clearing stale link and reconnecting...")
+                            controller.set_web_app_url(None)
+                            try:
+                                client.clear_chat_menu_button(chat_id=config.authorized_chat_id)
+                            except TelegramAPIError:
+                                pass
+                        try:
+                            local_port = webapp_server.port or webapp_server.start()
+                            if tunnel is None:
+                                tunnel = CloudflareQuickTunnel(local_port=local_port, logger=logger)
+                            pub_url = tunnel.start(timeout_seconds=26.0, max_attempts=2)
+                            if pub_url and not tunnel_stop.is_set():
+                                _apply_live_tunnel_url(pub_url, notify_ready=True)
+                                backoff = 10.0
+                                continue
+                        except Exception as exc:
+                            logger.warning("Background tunnel recovery attempt failed: %s", exc)
+
+                    if tunnel_stop.wait(backoff):
+                        return
+                    backoff = min(60.0, backoff * 1.5)
+
+            def _start_webapp_and_tunnel() -> Optional[str]:
+                nonlocal tunnel, tunnel_watchdog
                 assert webapp_server is not None
                 local_port = webapp_server.start()
                 tunnel = CloudflareQuickTunnel(local_port=local_port, logger=logger)
-                pub_url = tunnel.start(timeout_seconds=22.0, max_attempts=3)
+                pub_url = tunnel.start(timeout_seconds=26.0, max_attempts=3)
+                if tunnel_watchdog is None or not tunnel_watchdog.is_alive():
+                    tunnel_watchdog = threading.Thread(
+                        target=_tunnel_watchdog_loop,
+                        name="kaboom-tunnel-watchdog",
+                        daemon=True,
+                    )
+                    tunnel_watchdog.start()
                 if not pub_url:
                     return None
                 return f"{pub_url}/#token={webapp_server.session_token}"

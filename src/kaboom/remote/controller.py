@@ -2429,15 +2429,18 @@ class KaboomRemoteController:
                     pass
                 with self._state_lock:
                     hud_url = self._web_app_url
-                if hud_url:
-                    try:
+                try:
+                    if hud_url:
                         self.client.set_chat_menu_button(
                             chat_id=self.config.authorized_chat_id,
                             text=f"🎤 {self.config.voice_assistant_name}",
                             web_app_url=hud_url,
                         )
-                    except TelegramAPIError:
-                        pass
+                    elif self._startup_hook is not None and hasattr(self.client, "clear_chat_menu_button"):
+                        # Remove any stale dead tunnel URL from Telegram's chat menu button
+                        self.client.clear_chat_menu_button(chat_id=self.config.authorized_chat_id)
+                except TelegramAPIError:
+                    pass
                 self.send_startup_notification()
                 connected = True
                 if self._background_mode:

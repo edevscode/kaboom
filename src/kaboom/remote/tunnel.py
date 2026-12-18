@@ -80,14 +80,15 @@ class CloudflareQuickTunnel:
         proc = self._proc
         return proc is not None and proc.poll() is None
 
-    def start(self, timeout_seconds: float = 24.0, max_attempts: int = 3) -> Optional[str]:
+    def start(self, timeout_seconds: float = 26.0, max_attempts: int = 3) -> Optional[str]:
         """Start cloudflared with IPv4 + automatic protocol retry until an edge connection registers."""
         if self._exe is None or not self._exe.is_file():
             self._logger.info("cloudflared not found; DeeDee Mini App HTTPS tunnel disabled.")
             return None
 
         attempts = max(1, int(max_attempts))
-        protocols = ("quic", "http2", "quic")
+        # Try QUIC twice first (since many networks block TCP 7844 / HTTP2), then HTTP2, then QUIC
+        protocols = ("quic", "quic", "http2", "quic")
         for attempt in range(1, attempts + 1):
             proto = protocols[(attempt - 1) % len(protocols)]
             url = self._start_once(timeout_seconds=timeout_seconds, protocol=proto)
@@ -99,7 +100,7 @@ class CloudflareQuickTunnel:
                     attempt + 1,
                     attempts,
                 )
-                time.sleep(1.0)
+                time.sleep(1.5)
         return None
 
     def _start_once(self, timeout_seconds: float = 24.0, protocol: str = "quic") -> Optional[str]:
