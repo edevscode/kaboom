@@ -671,6 +671,192 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             prompt_mock.assert_called_once()
             self.assertEqual(prompt_mock.call_args.args[0], "hello")
 
+    def test_switch_window_switch_tab_and_close_tab_workflows(self) -> None:
+        # 1. Desktop actions: switch_window (named, multi-window app cycle, next/previous)
+        w_kaboom = desk_mod.winapi.WindowInfo(
+            hwnd=1001, pid=5001, title="KABOOM - Antigravity IDE - paths.py", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_armarium = desk_mod.winapi.WindowInfo(
+            hwnd=1002, pid=5001, title="Armarium - Antigravity IDE - main.tsx", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_chrome = desk_mod.winapi.WindowInfo(
+            hwnd=1003, pid=5002, title="GitHub - Google Chrome", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        all_wins = [w_kaboom, w_armarium, w_chrome]
+        proc_map = {5001: "antigravity ide.exe", 5002: "chrome.exe"}
+        focused: list[int] = []
+
+        # Switch by project name ("Armarium")
+        r_arm = desk_mod.switch_window(
+            target="Armarium",
+            enum_windows_fn=lambda: all_wins,
+            foreground_fn=lambda: w_kaboom,
+            proc_name_fn=lambda p: proc_map[p],
+            focus_fn=lambda h: (focused.append(h), True)[1],
+        )
+        self.assertTrue(r_arm.ok)
+        self.assertEqual(focused[-1], 1002)
+        self.assertEqual(r_arm.app_canonical, "antigravity")
+        self.assertEqual(r_arm.resolved_path, "Armarium")
+
+        # Switch to "antigravity" when KABOOM (Antigravity) is already foreground -> switches to OTHER Antigravity window!
+        r_ag = desk_mod.switch_window(
+            target="antigravity",
+            enum_windows_fn=lambda: all_wins,
+            foreground_fn=lambda: w_kaboom,
+            proc_name_fn=lambda p: proc_map[p],
+            focus_fn=lambda h: (focused.append(h), True)[1],
+        )
+        self.assertTrue(r_ag.ok)
+        self.assertEqual(focused[-1], 1002)
+
+        # Cycle next window (from index 0 -> index 1) and previous window (index 0 -> index 2)
+        r_next = desk_mod.switch_window(
+            direction="next",
+            enum_windows_fn=lambda: all_wins,
+            foreground_fn=lambda: w_kaboom,
+            proc_name_fn=lambda p: proc_map[p],
+            focus_fn=lambda h: (focused.append(h), True)[1],
+        )
+        self.assertTrue(r_next.ok)
+        self.assertEqual(focused[-1], 1002)
+
+        r_prev = desk_mod.switch_window(
+            direction="previous",
+            enum_windows_fn=lambda: all_wins,
+            foreground_fn=lambda: w_kaboom,
+            proc_name_fn=lambda p: proc_map[p],
+            focus_fn=lambda h: (focused.append(h), True)[1],
+        )
+        self.assertTrue(r_prev.ok)
+        self.assertEqual(focused[-1], 1003)
+
+        # 2. Desktop actions: switch_tab (Ctrl+PgDn, Ctrl+PgUp, Alt+N in IDE, Ctrl+N in Chrome) & close_current_tab (Ctrl+W)
+        combos: list[list[int]] = []
+        r_tnext = desk_mod.switch_tab(
+            direction="next",
+            foreground_fn=lambda: w_kaboom,
+            proc_name_fn=lambda p: proc_map[p],
+            key_combo_fn=lambda vks: (combos.append(vks), True)[1],
+        )
+        self.assertTrue(r_tnext.ok)
+        self.assertEqual(combos[-1], [desk_mod.VK_CONTROL, desk_mod.VK_NEXT])
+
+        r_tprev = desk_mod.switch_tab(
+            direction="previous",
+            foreground_fn=lambda: w_kaboom,
+            proc_name_fn=lambda p: proc_map[p],
+            key_combo_fn=lambda vks: (combos.append(vks), True)[1],
+        )
+        self.assertTrue(r_tprev.ok)
+        self.assertEqual(combos[-1], [desk_mod.VK_CONTROL, desk_mod.VK_PRIOR])
+
+        # Tab number in Antigravity IDE uses Alt+2; in Chrome uses Ctrl+2
+        desk_mod.switch_tab(
+            tab_number=2,
+            foreground_fn=lambda: w_kaboom,
+            proc_name_fn=lambda p: proc_map[p],
+            key_combo_fn=lambda vks: (combos.append(vks), True)[1],
+        )
+        self.assertEqual(combos[-1], [desk_mod.VK_MENU, ord("2")])
+
+        desk_mod.switch_tab(
+            tab_number=2,
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda p: proc_map[p],
+            key_combo_fn=lambda vks: (combos.append(vks), True)[1],
+        )
+        self.assertEqual(combos[-1], [desk_mod.VK_CONTROL, ord("2")])
+
+        r_ctab = desk_mod.close_current_tab(
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda p: proc_map[p],
+            key_combo_fn=lambda vks: (combos.append(vks), True)[1],
+        )
+        self.assertTrue(r_ctab.ok)
+        self.assertEqual(combos[-1], [desk_mod.VK_CONTROL, ord("W")])
+
+        # 3. Controller Speak-First voice routing + active project context sync
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.switch.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            sw_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(
+                    ok=True, summary="Done! Switched to Armarium in Antigravity.",
+                    resolved_path="Armarium", app_canonical="antigravity",
+                )
+            )
+            tab_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Switched to tab 2.")
+            )
+            ctab_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Closed the current tab.")
+            )
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                switch_window_fn=sw_mock,
+                switch_tab_fn=tab_mock,
+                close_tab_fn=ctab_mock,
+            )
+
+            # "switch to Armarium" -> Speak-First -> executes -> updates last_project to Armarium!
+            t_sw = ctrl.handle_hud_command(
+                "switch to Armarium", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True,
+            )
+            self.assertEqual(t_sw["action"], "switch_window")
+            self.assertTrue(t_sw["pending_action_id"])
+            sw_mock.assert_not_called()
+            t_sw_done = ctrl.execute_pending_hud_action(t_sw["pending_action_id"])
+            self.assertTrue(t_sw_done["ok"])
+            sw_mock.assert_called_once_with(target="Armarium", direction="next")
+            self.assertEqual(t_sw_done["status"]["last_project"], "Armarium")
+
+            # "switch to tab 2" routes to switch_tab (NOT switch_window!)
+            t_t2 = ctrl.handle_hud_command(
+                "switch to tab 2", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True,
+            )
+            self.assertEqual(t_t2["action"], "switch_tab")
+            ctrl.execute_pending_hud_action(t_t2["pending_action_id"])
+            self.assertEqual(tab_mock.call_args.kwargs["tab_number"], 2)
+
+            # "previous tab" and "next tab"
+            t_tp = ctrl.handle_hud_command(
+                "previous tab", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True,
+            )
+            self.assertEqual(t_tp["action"], "switch_tab")
+            ctrl.execute_pending_hud_action(t_tp["pending_action_id"])
+            self.assertEqual(tab_mock.call_args.kwargs["direction"], "previous")
+
+            # "close current tab"
+            t_ct = ctrl.handle_hud_command(
+                "close current tab", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True,
+            )
+            self.assertEqual(t_ct["action"], "close_tab")
+            ctrl.execute_pending_hud_action(t_ct["pending_action_id"])
+            ctab_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

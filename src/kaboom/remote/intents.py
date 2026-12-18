@@ -270,8 +270,8 @@ class RuleBasedIntentParser:
         """Hint prompt for Whisper with core workflow keywords plus dynamic PC folder names."""
         base = (
             f"{self.assistant_name}, open Antigravity, open project folder, open chat panel, "
-            "type this prompt, close current window, KABOOM, Rest Well, Wake Up, Dry Run, "
-            "Status, Cancel, Confirm, Live Screen"
+            "type this prompt, switch window, next tab, previous tab, close tab, close current window, "
+            "KABOOM, Rest Well, Wake Up, Dry Run, Status, Cancel, Confirm, Live Screen"
         )
         if extra_folder_names:
             extras: list[str] = []

@@ -515,6 +515,8 @@ VK_RETURN = 0x0D
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12  # Alt
+VK_PRIOR = 0x21  # PageUp
+VK_NEXT = 0x22   # PageDown
 
 _KEY_NAME_TO_VK: dict[str, int] = {
     "ctrl": VK_CONTROL,
@@ -527,6 +529,10 @@ _KEY_NAME_TO_VK: dict[str, int] = {
     "escape": 0x1B,
     "tab": 0x09,
     "space": 0x20,
+    "pageup": VK_PRIOR,
+    "pgup": VK_PRIOR,
+    "pagedown": VK_NEXT,
+    "pgdn": VK_NEXT,
 }
 for _ch in "abcdefghijklmnopqrstuvwxyz":
     _KEY_NAME_TO_VK[_ch] = ord(_ch.upper())
@@ -828,6 +834,295 @@ def close_current_window(
         summary=f"Done! Closed {short_title}.",
         detail=f"wm_close hwnd={target.hwnd} pid={target.pid}",
         app_canonical=explicit_key or "",
+    )
+
+
+def _canonical_app_for_process_name(proc_name: str) -> str:
+    low = (proc_name or "").lower()
+    for canon, names in _APP_PROCESS_NAMES.items():
+        if low in names:
+            return canon
+    return ""
+
+
+def _extract_project_hint_from_title(title: str, app_canon: str) -> str:
+    """Extract likely project/workspace name from an IDE window title (e.g. 'KABOOM - Antigravity IDE - ...')."""
+    if app_canon not in _IDE_APPS:
+        return ""
+    parts = [p.strip() for p in re.split(r"\s+[\-\u2013\u2014]\s+", title or "") if p.strip()]
+    if not parts:
+        return ""
+    # Skip generic IDE names when picking the workspace segment
+    for part in parts:
+        low = part.lower()
+        if any(tok in low for tok in ("antigravity", "visual studio code", "cursor", "windsurf")):
+            continue
+        if "." in part and len(part.rsplit(".", 1)[-1]) <= 5 and " " not in part:
+            # Skip bare filename segments like "paths.py"
+            continue
+        return part[:48]
+    return ""
+
+
+def _list_switchable_windows(
+    enum_windows_fn: Callable[[], list[winapi.WindowInfo]] = winapi.enumerate_windows,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+) -> list[tuple[winapi.WindowInfo, str]]:
+    """Return visible top-level user app windows in Windows Z-order (topmost first)."""
+    my_pid = os.getpid()
+    items: list[tuple[winapi.WindowInfo, str]] = []
+    for w in enum_windows_fn():
+        if w.pid == my_pid or not w.title.strip():
+            continue
+        if not winapi.is_user_app_window(w):
+            continue
+        pname = proc_name_fn(w.pid)
+        if pname in _PROTECTED_CLOSE_PROCESSES and not (pname == "explorer.exe" and w.class_name == "CabinetWClass"):
+            continue
+        items.append((w, pname))
+    return items
+
+
+def _shorten_window_label(title: str, app_canon: str = "") -> str:
+    clean = (title or "").strip()
+    if app_canon == "antigravity":
+        proj = _extract_project_hint_from_title(clean, app_canon)
+        if proj:
+            return f"{proj} in Antigravity"
+        return "Antigravity"
+    if len(clean) > 46:
+        clean = clean[:43].rsplit(" ", 1)[0] + "..."
+    return clean or (app_canon.title() if app_canon else "the window")
+
+
+def switch_window(
+    target: str = "",
+    direction: str = "next",
+    enum_windows_fn: Callable[[], list[winapi.WindowInfo]] = winapi.enumerate_windows,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    focus_fn: Callable[[int], bool] = focus_window,
+) -> DesktopActionResult:
+    """Switch foreground focus to a named app/project window or cycle to next/previous window."""
+    windows = _list_switchable_windows(enum_windows_fn=enum_windows_fn, proc_name_fn=proc_name_fn)
+    if not windows:
+        return DesktopActionResult(
+            ok=False,
+            summary="I couldn't find any open app windows to switch to.",
+            detail="no switchable windows",
+        )
+
+    fg = foreground_fn()
+    fg_hwnd = fg.hwnd if fg is not None else 0
+    query = (target or "").strip().strip('"\'.,!?')
+    chosen: Optional[tuple[winapi.WindowInfo, str]] = None
+
+    if query:
+        q_norm = _norm_folder_token(query)
+        target_app_key = normalize_app_key(query)
+        scored: list[tuple[int, int, int, winapi.WindowInfo, str]] = []
+
+        for idx, (win, pname) in enumerate(windows):
+            canon = _canonical_app_for_process_name(pname)
+            title_norm = _norm_folder_token(win.title)
+            # Prefer a non-foreground window when cycling among multiple windows of the same app
+            same_as_fg = 1 if win.hwnd == fg_hwnd else 0
+
+            rank: Optional[int] = None
+            sim_pen = 0
+            if target_app_key and canon == target_app_key:
+                rank = 0
+            elif q_norm and title_norm == q_norm:
+                rank = 0
+            elif q_norm and q_norm in title_norm:
+                rank = 1
+            elif len(q_norm) >= 4:
+                # Fuzzy match against title segments (e.g. "truck qa" -> "trackqa - Antigravity IDE")
+                tokens = [
+                    _norm_folder_token(seg)
+                    for seg in re.split(r"[\s\-—–|:/\\]+", win.title)
+                    if seg.strip()
+                ]
+                best_ratio = max((SequenceMatcher(None, q_norm, tok).ratio() for tok in tokens if tok), default=0.0)
+                if best_ratio >= 0.72:
+                    rank = 2
+                    sim_pen = int(round((1.0 - best_ratio) * 1000))
+
+            if rank is not None:
+                scored.append((rank, same_as_fg, sim_pen + idx, win, pname))
+
+        if not scored:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"I couldn't find an open window matching '{query}'.",
+                detail="target window not found",
+            )
+        scored.sort(key=lambda item: item[:3])
+        chosen = (scored[0][3], scored[0][4])
+    else:
+        if len(windows) == 1:
+            chosen = windows[0]
+        else:
+            fg_idx = next((i for i, (w, _p) in enumerate(windows) if w.hwnd == fg_hwnd), 0)
+            if (direction or "next").lower() == "previous":
+                next_idx = (fg_idx - 1) % len(windows)
+            else:
+                next_idx = (fg_idx + 1) % len(windows)
+            chosen = windows[next_idx]
+
+    win, pname = chosen
+    focus_fn(win.hwnd)
+    canon = _canonical_app_for_process_name(pname)
+    proj_hint = _extract_project_hint_from_title(win.title, canon)
+    label = _shorten_window_label(win.title, canon)
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Switched to {label}.",
+        detail=f"focused hwnd={win.hwnd} pid={win.pid}",
+        resolved_path=proj_hint or None,
+        app_canonical=canon,
+    )
+
+
+def switch_tab(
+    direction: str = "next",
+    tab_number: Optional[int] = None,
+    fallback_app: str = "antigravity",
+    project_hint: str = "",
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    window_finder: Callable[[str, str], Optional[winapi.WindowInfo]] = find_target_app_window,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    focus_fn: Callable[[int], bool] = focus_window,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DesktopActionResult:
+    """Switch tabs in the active IDE or browser window (next/previous via Ctrl+PgDn/PgUp, or tab 1-9)."""
+    target_win: Optional[winapi.WindowInfo] = None
+    target_pname = ""
+
+    fg = foreground_fn()
+    if fg is not None and fg.hwnd and fg.pid != os.getpid():
+        pname = proc_name_fn(fg.pid)
+        is_shell = (
+            (fg.class_name or "") in winapi.SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES
+            or (pname in _PROTECTED_CLOSE_PROCESSES and not (pname == "explorer.exe" and fg.class_name == "CabinetWClass"))
+        )
+        if not is_shell and fg.title.strip():
+            target_win = fg
+            target_pname = pname
+
+    if target_win is None:
+        key = normalize_app_key(fallback_app) or "antigravity"
+        target_win = window_finder(key, project_hint)
+        if target_win is not None:
+            target_pname = proc_name_fn(target_win.pid)
+            focus_fn(target_win.hwnd)
+            sleep_fn(0.2)
+
+    if target_win is None:
+        return DesktopActionResult(
+            ok=False,
+            summary="There is no active app window focused to switch tabs in.",
+            detail="no active window",
+        )
+
+    canon = _canonical_app_for_process_name(target_pname)
+
+    if tab_number is not None:
+        num = int(tab_number)
+        if num < 1 or num > 9:
+            return DesktopActionResult(
+                ok=False,
+                summary="Please pick a tab number between 1 and 9.",
+                detail="tab_number out of range",
+            )
+        # IDEs (Antigravity/VS Code) jump to editor tab N with Alt+N; browsers use Ctrl+N
+        mod_vk = VK_MENU if canon in _IDE_APPS else VK_CONTROL
+        if not key_combo_fn([mod_vk, ord(str(num))]):
+            return DesktopActionResult(
+                ok=False,
+                summary="Couldn't switch to that tab (is the PC locked?).",
+                detail="sendinput failed",
+                app_canonical=canon,
+            )
+        return DesktopActionResult(
+            ok=True,
+            summary=f"Done! Switched to tab {num}.",
+            detail=f"tab={num} hwnd={target_win.hwnd}",
+            app_canonical=canon,
+        )
+
+    is_prev = (direction or "next").lower() == "previous"
+    combo = [VK_CONTROL, VK_PRIOR if is_prev else VK_NEXT]
+    if not key_combo_fn(combo):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't switch tabs right now (is the PC locked?).",
+            detail="sendinput failed",
+            app_canonical=canon,
+        )
+    dir_label = "previous" if is_prev else "next"
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Switched to the {dir_label} tab.",
+        detail=f"direction={dir_label} hwnd={target_win.hwnd}",
+        app_canonical=canon,
+    )
+
+
+def close_current_tab(
+    fallback_app: str = "antigravity",
+    project_hint: str = "",
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    window_finder: Callable[[str, str], Optional[winapi.WindowInfo]] = find_target_app_window,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    focus_fn: Callable[[int], bool] = focus_window,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DesktopActionResult:
+    """Close the active tab cleanly via Ctrl+W in the currently focused user app window."""
+    target_win: Optional[winapi.WindowInfo] = None
+    target_pname = ""
+
+    fg = foreground_fn()
+    if fg is not None and fg.hwnd and fg.pid != os.getpid():
+        pname = proc_name_fn(fg.pid)
+        is_shell = (
+            (fg.class_name or "") in winapi.SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES
+            or (pname in _PROTECTED_CLOSE_PROCESSES and not (pname == "explorer.exe" and fg.class_name == "CabinetWClass"))
+        )
+        if not is_shell and fg.title.strip():
+            target_win = fg
+            target_pname = pname
+
+    if target_win is None:
+        key = normalize_app_key(fallback_app) or "antigravity"
+        target_win = window_finder(key, project_hint)
+        if target_win is not None:
+            target_pname = proc_name_fn(target_win.pid)
+            focus_fn(target_win.hwnd)
+            sleep_fn(0.2)
+
+    if target_win is None:
+        return DesktopActionResult(
+            ok=False,
+            summary="There is no active app window focused to close a tab in.",
+            detail="no active window",
+        )
+
+    canon = _canonical_app_for_process_name(target_pname)
+    if not key_combo_fn([VK_CONTROL, ord("W")]):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't close the current tab (is the PC locked?).",
+            detail="sendinput failed",
+            app_canonical=canon,
+        )
+    return DesktopActionResult(
+        ok=True,
+        summary="Done! Closed the current tab.",
+        detail=f"ctrl+w hwnd={target_win.hwnd}",
+        app_canonical=canon,
     )
 
 

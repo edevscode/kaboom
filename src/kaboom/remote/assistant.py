@@ -34,6 +34,9 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "open_project",
         "open_chat_panel",
         "close_window",
+        "switch_window",
+        "switch_tab",
+        "close_tab",
         "await_prompt",
         "prompt_append",
         "prompt_confirm",
@@ -196,6 +199,49 @@ _CLOSE_WINDOW_RE = re.compile(
     r"(?:(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|vs\s*code|vscode|cursor|windsurf|"
     r"google\s+chrome|chrome|microsoft\s+edge|edge|firefox|notepad|terminal|explorer)\s+)?"
     r"window\b",
+    re.IGNORECASE,
+)
+
+# Tab workflow patterns (checked BEFORE switch_window so "switch to tab 2" always routes to switch_tab!)
+_TAB_WORD_TO_NUM: dict[str, int] = {
+    "1": 1, "one": 1, "first": 1,
+    "2": 2, "two": 2, "second": 2,
+    "3": 3, "three": 3, "third": 3,
+    "4": 4, "four": 4, "fourth": 4,
+    "5": 5, "five": 5, "fifth": 5,
+    "6": 6, "six": 6, "sixth": 6,
+    "7": 7, "seven": 7, "seventh": 7,
+    "8": 8, "eight": 8, "eighth": 8,
+    "9": 9, "nine": 9, "ninth": 9,
+}
+
+_CLOSE_TAB_RE = re.compile(
+    r"\b(?:close|isara|sara)\b\s+(?:the\s+|this\s+|my\s+)?(?:current\s+|active\s+)?tab\b",
+    re.IGNORECASE,
+)
+_SWITCH_TAB_NUM_RE = re.compile(
+    r"(?:\b(?:switch(?:\s+to)?|go\s+to|open|jump\s+to|lipat(?:\s+sa)?)\s+)?\btab\s+"
+    r"(?:number\s+)?([1-9]|one|two|three|four|five|six|seven|eight|nine)\b"
+    r"|\b(?:switch(?:\s+to)?|go\s+to|open|lipat(?:\s+sa)?)\s+(?:the\s+)?"
+    r"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\s+tab\b",
+    re.IGNORECASE,
+)
+_SWITCH_TAB_DIR_RE = re.compile(
+    r"\b(previous|prev|last|back)\s+tab\b"
+    r"|\b(next|switch|change|lipat)\s+(?:to\s+(?:the\s+)?)?(?:(previous|prev|next)\s+)?tab\b",
+    re.IGNORECASE,
+)
+
+# Window switching patterns ("switch window", "next window", "previous window", "switch to Armarium", "switch to Chrome")
+_SWITCH_WINDOW_CYCLE_RE = re.compile(
+    r"^(?:can\s+you\s+|please\s+)?(?:(previous|prev|last)\s+window|"
+    r"(?:(switch|change|lipat)\s+(?:to\s+(?:the\s+)?)?(?:(previous|prev|next|other)\s+)?window)|"
+    r"(next|other)\s+window)[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_SWITCH_WINDOW_TARGET_RE = re.compile(
+    r"\b(?:switch(?:\s+window)?\s+to|go\s+to|focus(?:\s+on)?|lipat\s+sa)\s+(?:the\s+|my\s+)?"
+    r"([a-zA-Z0-9][a-zA-Z0-9_\-\s]{0,44}?)(?:\s+(?:window|app))?[\s,.!?]*$",
     re.IGNORECASE,
 )
 
@@ -867,7 +913,78 @@ class DeeDeeAssistant:
                 awake=not strict_keywords,
             )
 
-        #    4d. Close current window ("close current window", "close this window", "close antigravity window")
+        #    4d. Close current tab ("close tab", "close current tab")
+        if _CLOSE_TAB_RE.search(clean_body):
+            reply = f"Okay{who}, closing the current tab now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="close_tab",
+                params={},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        #    4e. Switch tab by number ("switch to tab 2", "go to first tab") or direction ("next tab", "previous tab")
+        m_tab_num = _SWITCH_TAB_NUM_RE.search(clean_body)
+        if m_tab_num:
+            tok = (m_tab_num.group(1) or m_tab_num.group(2) or "").lower()
+            tab_n = _TAB_WORD_TO_NUM.get(tok)
+            if tab_n is not None:
+                reply = f"Okay{who}, switching to tab {tab_n} now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="switch_tab",
+                    params={"tab_number": tab_n},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+        m_tab_dir = _SWITCH_TAB_DIR_RE.search(clean_body)
+        if m_tab_dir:
+            is_prev = bool(m_tab_dir.group(1)) or (m_tab_dir.group(3) or "").lower() in ("previous", "prev")
+            direction = "previous" if is_prev else "next"
+            reply = f"Okay{who}, switching to the {direction} tab now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="switch_tab",
+                params={"direction": direction},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        #    4f. Switch window (cycle: "switch window" / "next window" / "previous window"; or named: "switch to Armarium")
+        m_sw_cycle = _SWITCH_WINDOW_CYCLE_RE.match(clean_body)
+        if m_sw_cycle:
+            is_prev = bool(m_sw_cycle.group(1)) or (m_sw_cycle.group(3) or "").lower() in ("previous", "prev")
+            direction = "previous" if is_prev else "next"
+            reply = f"Okay{who}, switching to the {direction} window now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="switch_window",
+                params={"target": "", "direction": direction},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        m_sw_target = _SWITCH_WINDOW_TARGET_RE.search(clean_body)
+        if m_sw_target:
+            sw_target = m_sw_target.group(1).strip(" .,:;!?")
+            if sw_target and not re.match(r"^(?:tab\b|chat\b|standby\b|sleep\b)", sw_target, re.IGNORECASE):
+                reply = f"Okay{who}, switching to {sw_target} now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="switch_window",
+                    params={"target": sw_target, "direction": "next"},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+        #    4g. Close current window ("close current window", "close this window", "close antigravity window")
         m_close = _CLOSE_WINDOW_RE.search(clean_body)
         if m_close:
             named_app = m_close.group(2) or ""

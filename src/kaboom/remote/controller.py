@@ -22,12 +22,15 @@ from kaboom.remote.assistant import DeeDeeAssistant
 from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_config, redact_token
 from kaboom.remote.desktop_actions import (
     DesktopActionResult,
+    close_current_tab,
     close_current_window,
     list_available_project_folder_names,
     open_ai_chat_panel,
     open_application,
     open_project_folder,
     send_prompt_to_ai_chat,
+    switch_tab,
+    switch_window,
 )
 from kaboom.remote.intents import IntentParser, RuleBasedIntentParser
 from kaboom.remote.screen import (
@@ -191,6 +194,9 @@ class KaboomRemoteController:
         open_project_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_chat_fn: Optional[Callable[..., DesktopActionResult]] = None,
         close_window_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        switch_window_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        switch_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        close_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
         send_ai_prompt_fn: Optional[Callable[..., DesktopActionResult]] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
     ) -> None:
@@ -213,6 +219,9 @@ class KaboomRemoteController:
         self._open_project_fn: Callable[..., DesktopActionResult] = open_project_fn or open_project_folder
         self._open_chat_fn: Callable[..., DesktopActionResult] = open_chat_fn or open_ai_chat_panel
         self._close_window_fn: Callable[..., DesktopActionResult] = close_window_fn or close_current_window
+        self._switch_window_fn: Callable[..., DesktopActionResult] = switch_window_fn or switch_window
+        self._switch_tab_fn: Callable[..., DesktopActionResult] = switch_tab_fn or switch_tab
+        self._close_tab_fn: Callable[..., DesktopActionResult] = close_tab_fn or close_current_tab
         self._send_ai_prompt_fn: Callable[..., DesktopActionResult] = send_ai_prompt_fn or send_prompt_to_ai_chat
         self._tts_fn: Callable[[str], bytes] = tts_fn or synthesize_wav_bytes
         self._live_interval_seconds = max(0.05, float(live_interval_seconds))
@@ -550,6 +559,34 @@ class KaboomRemoteController:
                 self._assistant.note_action_context(chat_panel_open=False)
             return res
 
+        if action == "switch_window":
+            target = str(params.get("target") or "")
+            direction = str(params.get("direction") or "next")
+            res = self._switch_window_fn(target=target, direction=direction)
+            if res.ok:
+                self._assistant.note_action_context(
+                    app=res.app_canonical or "",
+                    project_name=res.resolved_path or "",
+                    chat_panel_open=False,
+                )
+            return res
+
+        if action == "switch_tab":
+            direction = str(params.get("direction") or "next")
+            tab_num = params.get("tab_number")
+            return self._switch_tab_fn(
+                direction=direction,
+                tab_number=int(tab_num) if tab_num is not None else None,
+                fallback_app=self._assistant.memory.last_app or "antigravity",
+                project_hint=self._assistant.memory.last_project_name,
+            )
+
+        if action == "close_tab":
+            return self._close_tab_fn(
+                fallback_app=self._assistant.memory.last_app or "antigravity",
+                project_hint=self._assistant.memory.last_project_name,
+            )
+
         if action == "send_ai_prompt":
             prompt_txt = str(params.get("prompt") or "").strip()
             app_name = str(params.get("app") or self._assistant.memory.last_app or "antigravity")
@@ -591,9 +628,7 @@ class KaboomRemoteController:
             ide_key = res.app_canonical or str(params.get("app") or "antigravity")
             ide_label = "Antigravity" if ide_key == "antigravity" else ide_key.title()
             return f"Done! Opened {proj} in {ide_label}. What's next?"
-        if action == "open_chat_panel":
-            return res.summary
-        if action == "close_window":
+        if action in ("open_chat_panel", "close_window", "switch_window", "switch_tab", "close_tab"):
             return res.summary
         if action == "send_ai_prompt":
             return "Done! Your prompt has been sent."
@@ -681,7 +716,16 @@ class KaboomRemoteController:
         params = dict(pending.get("params") or {})
         live_flag: Optional[bool] = pending.get("show_live")
 
-        if action in ("open_app", "open_project", "open_chat_panel", "close_window", "send_ai_prompt"):
+        if action in (
+            "open_app",
+            "open_project",
+            "open_chat_panel",
+            "close_window",
+            "switch_window",
+            "switch_tab",
+            "close_tab",
+            "send_ai_prompt",
+        ):
             res = self._execute_desktop_assistant_action(action, params)
             done_spoken = self._build_desktop_done_reply(action, params, res)
             self._set_hud_reply(done_spoken)
@@ -877,8 +921,17 @@ class KaboomRemoteController:
         if action in ("none", "stop_conversation", "await_prompt", "prompt_append", "prompt_confirm"):
             return _finish(f"{prefix}{spoken}", spoken_text=spoken)
 
-        # Program Assistant Actions (One Task At A Time: open_app / open_project / open_chat_panel / close_window / send_ai_prompt)
-        if action in ("open_app", "open_project", "open_chat_panel", "close_window", "send_ai_prompt"):
+        # Program Assistant Actions (One Task At A Time)
+        if action in (
+            "open_app",
+            "open_project",
+            "open_chat_panel",
+            "close_window",
+            "switch_window",
+            "switch_tab",
+            "close_tab",
+            "send_ai_prompt",
+        ):
             live_flag = True if self._should_show_live_for_action(turn.show_live) else turn.show_live
             if live_flag:
                 with self._state_lock:
