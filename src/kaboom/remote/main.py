@@ -31,9 +31,11 @@ from kaboom.remote.autostart import (
     uninstall_autostart,
 )
 from kaboom.remote.config import (
+    DEFAULT_VOICE_ASSISTANT_NAME,
     RemoteConfig,
     RemoteConfigError,
     is_valid_bot_token_format,
+    is_valid_groq_api_key_format,
     load_remote_config,
     redact_token,
     save_remote_config_atomic,
@@ -44,6 +46,7 @@ from kaboom.remote.controller import (
     build_main_keyboard,
 )
 from kaboom.remote.telegram import TelegramAPIError, TelegramClient
+from kaboom.remote.voice import GroqWhisperTranscriber
 from kaboom.shared.console import init_console, pause_before_exit
 from kaboom.shared.paths import get_default_remote_config_path, get_default_snapshot_path
 
@@ -271,6 +274,82 @@ def run_setup_wizard(
     return config
 
 
+def run_voice_setup_wizard(
+    config_path: Path,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+    transcriber_factory: Callable[[str], GroqWhisperTranscriber] = GroqWhisperTranscriber,
+) -> Optional[RemoteConfig]:
+    """Configure Groq Whisper voice transcription + assistant wake name on an existing config."""
+    try:
+        config, _ = load_remote_config(config_path=config_path)
+    except FileNotFoundError:
+        print_fn("\n  No Telegram remote config found yet. Run `--setup` first to pair your Telegram bot.")
+        return None
+    except RemoteConfigError as exc:
+        print_fn(f"\n  Invalid remote config: {exc}. Run `--setup` first.")
+        return None
+
+    print_fn("\n=== KABOOM - Remote Voice Setup (Groq Whisper) ===\n")
+    print_fn("Step 1: Get a free Groq API key (no credit card needed):")
+    print_fn("  1. Open https://console.groq.com/keys and sign in.")
+    print_fn("  2. Click 'Create API Key' and copy the key starting with 'gsk_...'.\n")
+
+    groq_key = ""
+    while True:
+        try:
+            prompt_hint = " (or press Enter to keep current key, 'clear' to disable, 'q' to cancel)" if config.groq_api_key else " (or 'q' to cancel)"
+            raw = input_fn(f"Paste your Groq API Key{prompt_hint}: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print_fn("\nVoice setup cancelled.")
+            return None
+
+        if raw.lower() in ("q", "quit", "exit"):
+            print_fn("Voice setup cancelled.")
+            return None
+        if raw.lower() == "clear":
+            groq_key = ""
+            print_fn("  Voice note transcription disabled (text dictation still works).")
+            break
+        if not raw and config.groq_api_key:
+            groq_key = config.groq_api_key
+            print_fn("  Keeping existing Groq API key.")
+            break
+        if not is_valid_groq_api_key_format(raw):
+            print_fn("  Invalid format. Groq API keys start with 'gsk_' (at least 24 chars). Please try again.")
+            continue
+
+        print_fn("  Verifying Groq API key...")
+        verifier = transcriber_factory(raw)
+        ok, detail = verifier.verify_api_key()
+        if not ok:
+            print_fn(f"  Could not verify key: {redact_token(detail, extra_secrets=(raw,))}")
+            print_fn("  Check your key and internet connection, then try again.")
+            continue
+
+        print_fn(f"  {detail}\n")
+        groq_key = raw
+        break
+
+    default_name = config.voice_assistant_name or DEFAULT_VOICE_ASSISTANT_NAME
+    try:
+        raw_name = input_fn(f"Assistant wake name (default '{default_name}'): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        raw_name = ""
+    assistant_name = raw_name[:32] if raw_name else default_name
+
+    config.groq_api_key = groq_key
+    config.voice_assistant_name = assistant_name
+    saved_path = save_remote_config_atomic(config, config_path=config_path)
+
+    print_fn(f"\n  Voice settings saved locally to: {saved_path}")
+    print_fn(f"  Wake name: {config.voice_assistant_name}")
+    if config.groq_api_key:
+        print_fn("  Telegram voice notes are now ENABLED (Groq Whisper)!")
+        print_fn("  If KABOOM-Remote is already running in the background, it will hot-reload automatically!\n")
+    return config
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="KABOOM-Remote",
@@ -280,6 +359,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--setup",
         action="store_true",
         help="Run the interactive Telegram bot setup and phone pairing wizard.",
+    )
+    parser.add_argument(
+        "--setup-voice",
+        action="store_true",
+        help="Configure Groq Whisper voice note transcription & assistant wake name (e.g., DeeDee).",
     )
     parser.add_argument(
         "--background",
@@ -387,6 +471,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(_format_autostart_summary(get_autostart_status()))
         pause_before_exit(args.no_pause)
         return 0
+
+    if args.setup_voice:
+        init_console(__remote_name__)
+        updated = run_voice_setup_wizard(config_path=config_path)
+        pause_before_exit(args.no_pause)
+        return 0 if updated is not None else 1
 
     if args.background:
         if _should_hide_console():
@@ -507,6 +597,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             snapshot_path=snapshot_path,
             log_dir=args.log_dir,
             background_mode=args.background,
+            config_path=config_path,
         )
 
         if args.background:

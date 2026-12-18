@@ -1,0 +1,358 @@
+"""Extensible voice & natural-text intent parser for KABOOM - Remote ("DeeDee").
+
+Architecture:
+- Phase 1 (built-in): Deterministic, zero-latency English + Taglish parser for KABOOM
+  Core commands (`rest_well`, `confirm`, `cancel`, `wake_up`, `status`,
+  `dry_run_rest_well`, `dry_run_wake_up`, `dry_run_menu`, `menu`), with safety-first
+  precedence (`cancel` and `dry_run_*` ALWAYS take priority over `rest_well`).
+- Phase 2 (future automation): `IntentPlan` represents a sequence of typed `ActionStep`
+  items so an LLM multi-step planner (e.g., "DeeDee open antigravity, open folder
+  trackqa, send prompt ...") can drop in cleanly using the exact same `IntentParser`
+  protocol without rewriting the Telegram controller.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+from typing import Any, Optional, Protocol
+
+
+@dataclass(frozen=True)
+class ActionStep:
+    """Single executable action step inside an IntentPlan."""
+
+    action: str
+    params: dict[str, Any] = field(default_factory=dict)
+    requires_confirmation: bool = False
+
+
+@dataclass(frozen=True)
+class IntentPlan:
+    """Parsed intent result containing zero, one, or multiple ordered ActionSteps."""
+
+    raw_text: str
+    normalized_text: str
+    steps: tuple[ActionStep, ...] = ()
+    matched_rule: str = ""
+    addressed_assistant: bool = False
+
+    @property
+    def primary_action(self) -> Optional[str]:
+        return self.steps[0].action if self.steps else None
+
+    @property
+    def matched(self) -> bool:
+        return bool(self.steps)
+
+
+class IntentParser(Protocol):
+    """Protocol for deterministic or LLM-backed command/workflow parsers."""
+
+    def parse(self, text: str) -> IntentPlan:
+        ...
+
+
+# Common Whisper phonetic renderings of "DeeDee" so voice wake-word stripping stays forgiving
+_DEEDEE_ALIASES: tuple[str, ...] = (
+    "deedee",
+    "dee dee",
+    "didi",
+    "di di",
+    "dd",
+    "d d",
+    "d.d.",
+    "d.d",
+)
+
+_GREETING_PREFIX_RE = re.compile(
+    r"^(?:hey|hi|hello|ok|okay|yo|hoy|uy|oy|oi|psst)\b[\s,.:;!?-]*",
+    re.IGNORECASE,
+)
+_POLITE_FILLER_RE = re.compile(
+    r"^(?:please|pls|plz|can\s+you|could\s+you|would\s+you|pwede\s+ba|pwede\s+mo\s+bang|paki|pakisuyo|pre|bro|boss)\b[\s,.:;!?-]*",
+    re.IGNORECASE,
+)
+
+
+def _normalize_whitespace_and_punct(text: str) -> str:
+    cleaned = re.sub(r"[^\w\s'\-]", " ", text.lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def strip_assistant_prefix(text: str, assistant_name: str = "DeeDee") -> tuple[str, bool]:
+    """Strip optional greeting + assistant wake-name + polite fillers.
+
+    Returns `(cleaned_command_text, addressed_assistant)`.
+    """
+    working = (text or "").strip()
+    if not working:
+        return "", False
+
+    addressed = False
+
+    # Strip leading greetings like "Hey ..."
+    working = _GREETING_PREFIX_RE.sub("", working).strip()
+
+    # Build candidate wake-name patterns (configured name + phonetic aliases for DeeDee)
+    name_clean = re.sub(r"\s+", " ", (assistant_name or "DeeDee").strip())
+    aliases: list[str] = []
+    if name_clean:
+        aliases.append(name_clean)
+    if name_clean.lower() in ("deedee", "dee dee", "didi", "dd"):
+        aliases.extend(_DEEDEE_ALIASES)
+
+    # Deduplicate longest-first so "dee dee" matches before "dd"
+    unique_aliases = sorted({a.lower() for a in aliases if a}, key=len, reverse=True)
+    if unique_aliases:
+        alias_pattern = "|".join(re.escape(a) for a in unique_aliases)
+        wake_re = re.compile(rf"^(?:{alias_pattern})\b[\s,.:;!?-]*", re.IGNORECASE)
+        m = wake_re.match(working)
+        if m:
+            addressed = True
+            working = working[m.end():].strip()
+
+    # Strip trailing polite fillers after the wake name (up to 3 chained fillers like "pre, can you please")
+    for _ in range(3):
+        next_w = _POLITE_FILLER_RE.sub("", working).strip()
+        if next_w == working:
+            break
+        working = next_w
+
+    return working, addressed
+
+
+# --- Safety-Ordered KABOOM Core Regex Rules (English + Taglish) ---
+
+# 1. Cancel ALWAYS checked first so "wag mag rest well" / "cancel shutdown" never triggers shutdown
+_CANCEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(cancel|abort|nevermind|never mind)\b"),
+    re.compile(r"\b(stop|halt)\b(?:\s+(?:shutdown|shut down|rest well|restwell|it|na|muna))?"),
+    re.compile(r"\b(huwag|wag)\b(?:\s+(?:na|muna|ituloy|mag|i))?"),
+    re.compile(r"\b(tigil|itigil|tama na|bawi|bawiin)\b"),
+)
+
+# 2. Dry-Run Rest Well checked BEFORE Rest Well
+_DRY_RUN_REST_WELL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(preview|dry\s*run|simulate|test|silip|silipin)\b.*\b(rest\s*well|rest\s*will|shutdown|shut\s*down|temp|close)\b"),
+    re.compile(r"\b(rest\s*well|rest\s*will|shutdown|shut\s*down)\b.*\b(preview|dry\s*run|simulate|test)\b"),
+    re.compile(r"\b(check\s+open\s+apps|anong\s+nakabukas|ano\s+nakabukas|open\s+apps)\b"),
+)
+
+# 3. Dry-Run Wake Up checked BEFORE Wake Up
+_DRY_RUN_WAKE_UP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(preview|dry\s*run|simulate|test|silip|silipin)\b.*\b(wake\s*up|restore|snapshot|workspace)\b"),
+    re.compile(r"\b(wake\s*up|restore|snapshot)\b.*\b(preview|dry\s*run|simulate|test)\b"),
+    re.compile(r"\b(check\s+snapshot|anong\s+naka\s*save|ano\s+naka\s*save)\b"),
+)
+
+# 4. Generic Dry Run menu
+_DRY_RUN_MENU_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:dry\s*run|preview|simulate)(?:\s+menu|\s+na|\s+muna)?$"),
+)
+
+# 5. Short strict confirmation phrases (only honored when a 30s Rest Well nonce is pending)
+_CONFIRM_EXACT_PHRASES: frozenset[str] = frozenset(
+    {
+        "confirm",
+        "confirmed",
+        "confirm rest well",
+        "confirm shutdown",
+        "confirm shut down",
+        "yes",
+        "yes confirm",
+        "yes please",
+        "yes rest well",
+        "yes shutdown",
+        "yeah",
+        "yep",
+        "yup",
+        "oo",
+        "oo na",
+        "oo sige",
+        "sige",
+        "sige na",
+        "go",
+        "go na",
+        "go ahead",
+        "g",
+        "g na",
+        "ituloy",
+        "ituloy mo",
+        "ituloy na",
+        "tuloy",
+        "tuloy na",
+        "proceed",
+        "do it",
+        "ok",
+        "okay",
+        "ok sige",
+        "okay sige",
+    }
+)
+
+# 6. Rest Well (shutdown — always flagged requires_confirmation=True)
+_REST_WELL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(rest\s*well|rest\s*will|restwell)\b"),
+    re.compile(r"\b(shut\s*down|shutdown|power\s*off|turn\s*off)\b(?:\s+(?:the\s+|my\s+)?(?:pc|laptop|computer|windows))?"),
+    re.compile(r"\b(patayin|i-?shut\s*down|patay\s+na)\b(?:\s+(?:na|mo|yung|ang|pc|laptop))?"),
+    re.compile(r"\b(matulog\s+na|tulog\s+na|good\s*night|sleep\s+well)\b"),
+)
+
+# 7. Wake Up (workspace restoration)
+_WAKE_UP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(wake\s*up|wakeup)\b"),
+    re.compile(r"\b(restore|reopen|re-?open|open|resume)\b.*\b(workspace|apps|work|tabs|session|snapshot)\b"),
+    re.compile(r"\b(buksan|ibukas|bukas)\b.*\b(apps|workspace|tabs|work|lahat|browser)\b"),
+    re.compile(r"\b(gising\s+na|back\s+to\s+work|start\s+work)\b"),
+)
+
+# 8. Status
+_STATUS_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(status|uptime)\b"),
+    re.compile(r"\b(kamusta|kumusta)\b"),
+    re.compile(r"\b(online\s+ka\s+ba|online\s+ba|buhay\s+ka\s+ba|is\s+(?:my\s+)?(?:pc|laptop)\s+online)\b"),
+)
+
+# 9. Menu / Help
+_MENU_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(menu|buttons|help|commands|what\s+can\s+you\s+do)\b"),
+)
+
+
+class RuleBasedIntentParser:
+    """Fast, zero-dependency English + Taglish intent parser for KABOOM Core."""
+
+    def __init__(self, assistant_name: str = "DeeDee") -> None:
+        self.assistant_name = assistant_name or "DeeDee"
+
+    def build_whisper_prompt_hint(self) -> str:
+        """Hint prompt for Groq Whisper so wake-name and KABOOM terms transcribe cleanly."""
+        return (
+            f"{self.assistant_name}, KABOOM, Rest Well, Wake Up, Dry Run, Preview, "
+            "Status, Cancel, Confirm, Antigravity, TrackQA, patayin pc, buksan apps, wag na."
+        )
+
+    def parse(self, text: str) -> IntentPlan:
+        raw = (text or "").strip()
+        stripped, addressed = strip_assistant_prefix(raw, assistant_name=self.assistant_name)
+        norm = _normalize_whitespace_and_punct(stripped)
+
+        if not norm:
+            # User just said "Hey DeeDee!" with no command -> show menu cleanly
+            if addressed:
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text="",
+                    steps=(ActionStep(action="menu"),),
+                    matched_rule="wake_name_only",
+                    addressed_assistant=True,
+                )
+            return IntentPlan(raw_text=raw, normalized_text="", addressed_assistant=addressed)
+
+        # 1. Cancel (highest safety precedence)
+        for pat in _CANCEL_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="cancel"),),
+                    matched_rule="cancel",
+                    addressed_assistant=addressed,
+                )
+
+        # 2. Dry Run Rest Well
+        for pat in _DRY_RUN_REST_WELL_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="dry_run_rest_well"),),
+                    matched_rule="dry_run_rest_well",
+                    addressed_assistant=addressed,
+                )
+
+        # 3. Dry Run Wake Up
+        for pat in _DRY_RUN_WAKE_UP_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="dry_run_wake_up"),),
+                    matched_rule="dry_run_wake_up",
+                    addressed_assistant=addressed,
+                )
+
+        # 4. Generic Dry Run menu
+        for pat in _DRY_RUN_MENU_PATTERNS:
+            if pat.match(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="dry_run_menu"),),
+                    matched_rule="dry_run_menu",
+                    addressed_assistant=addressed,
+                )
+
+        # 5. Short confirmation phrase
+        if norm in _CONFIRM_EXACT_PHRASES:
+            return IntentPlan(
+                raw_text=raw,
+                normalized_text=norm,
+                steps=(ActionStep(action="confirm"),),
+                matched_rule="confirm",
+                addressed_assistant=addressed,
+            )
+
+        # 6. Rest Well (requires confirmation!)
+        for pat in _REST_WELL_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="rest_well", requires_confirmation=True),),
+                    matched_rule="rest_well",
+                    addressed_assistant=addressed,
+                )
+
+        # 7. Wake Up
+        for pat in _WAKE_UP_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="wake_up"),),
+                    matched_rule="wake_up",
+                    addressed_assistant=addressed,
+                )
+
+        # 8. Status
+        for pat in _STATUS_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="status"),),
+                    matched_rule="status",
+                    addressed_assistant=addressed,
+                )
+
+        # 9. Menu / Help
+        for pat in _MENU_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="menu"),),
+                    matched_rule="menu",
+                    addressed_assistant=addressed,
+                )
+
+        return IntentPlan(
+            raw_text=raw,
+            normalized_text=norm,
+            steps=(),
+            matched_rule="",
+            addressed_assistant=addressed,
+        )

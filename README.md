@@ -65,7 +65,16 @@ Control **Rest Well** and **Wake Up** directly from your phone over Wi-Fi or mob
 ### First-Time Setup (~1 Minute)
 1. In Telegram, message **`@BotFather`** → send `/newbot` → pick a name and username ending in `bot` → copy the HTTP API token.
 2. Run `.\dist\KABOOM-Remote.exe --setup` on your PC, paste the token, and send the displayed 6-digit `/pair <code>` to your new bot in a private chat.
-3. Choose whether to enable Windows login auto-start (`Y/n`). Your phone immediately receives the control buttons.
+3. Choose whether to enable delayed Windows login auto-start (`Y/n`). Your phone immediately receives the control buttons.
+
+### Voice Command Upgrade ("DeeDee" + Groq Whisper)
+Hold the mic in Telegram to send voice notes (or dictate text with your phone keyboard) in **English or Taglish** — e.g., *"DeeDee, rest well na"*, *"DeeDee, wake up"*, *"DeeDee, preview rest well"*, *"DeeDee, kamusta"*, or *"DeeDee, cancel!"*:
+- **Zero Extra PC Overhead:** Uses pure-stdlib HTTPS multipart upload to **Groq Whisper (`whisper-large-v3-turbo`, free tier)** — zero extra dependencies, zero `ffmpeg`, stays ~6 MB RAM idle, and responds in ~0.4–1s.
+- **Voice Safety:** Destructive actions like **Rest Well** always require confirmation (tap **✅ Confirm** OR reply **"confirm" / "oo" / "sige"** within 30s), and **"cancel" / "wag"** takes highest precedence over shutdown. Voice notes are strictly authorized to the single owner and size/duration-capped (`5 MB` / `120s`).
+- **One-Command Voice Setup (Hot-Reloads Automatically):**
+  1. Get a free API key (`gsk_...`) at `https://console.groq.com/keys`.
+  2. Run `.\dist\KABOOM-Remote.exe --setup-voice` on your PC, paste the key, and confirm your wake name (default **`DeeDee`**). The running background agent hot-reloads the new config automatically!
+- **Extensible Architecture:** Built around a pluggable `VoiceTranscriber` (`voice.py`) and multi-step `IntentPlan` / `ActionStep` router (`intents.py`), ready for future multi-step PC/IDE voice automation.
 
 ---
 
@@ -112,8 +121,9 @@ No external utility can guarantee 100% lossless restoration for every Windows ap
 .\dist\KABOOM-WakeUp.exe --delay 0.5          # Stagger delay between app launches (default: 0.35s)
 .\dist\KABOOM-WakeUp.exe --help
 
-# --- KABOOM Remote (Telegram Bot) ---
+# --- KABOOM Remote (Telegram Bot + Voice) ---
 .\dist\KABOOM-Remote.exe --setup              # Interactive @BotFather + 6-digit /pair wizard
+.\dist\KABOOM-Remote.exe --setup-voice        # Connect free Groq Whisper API key & set wake name (e.g., DeeDee)
 .\dist\KABOOM-Remote.exe                      # Run Remote listener in foreground
 .\dist\KABOOM-Remote.exe --background         # Run silently in background (Efficiency Mode + RAM trim)
 .\dist\KABOOM-Remote.exe --install-autostart  # Enable delayed Task Scheduler auto-start (default 45s logon delay)
@@ -150,11 +160,13 @@ KABOOM/
 │   │   └── main.py               # KABOOM Wake Up CLI & orchestrator
 │   └── remote/
 │       ├── __main__.py           # `python -m kaboom.remote`
-│       ├── config.py             # Local-only remote_config.json validation, atomic I/O & redaction
-│       ├── telegram.py           # Zero-dependency HTTPS Telegram Bot API client
-│       ├── controller.py         # Single-owner auth, inline buttons, 2-step confirm & live cancel
-│       ├── autostart.py          # Delayed Windows Task Scheduler auto-start (+ HKCU Run fallback)
-│       └── main.py               # KABOOM Remote CLI, /pair setup wizard & daemon entry point
+│       ├── config.py             # Local-only remote_config.json validation, atomic I/O & secret redaction
+│       ├── telegram.py           # Zero-dependency Keep-Alive HTTPS Telegram Bot API & file download client
+│       ├── voice.py              # Pluggable VoiceTranscriber & Groq Whisper HTTPS multipart client
+│       ├── intents.py            # Extensible English + Taglish "DeeDee" IntentPlan/ActionStep router
+│       ├── controller.py         # Single-owner auth, inline buttons, voice/text dispatch & hot-reload
+│       ├── autostart.py          # Delayed Windows Task Scheduler auto-start (+ conhost --headless)
+│       └── main.py               # KABOOM Remote CLI, /pair & --setup-voice wizards & daemon entry point
 ├── assets/
 │   ├── generate_icons.py         # Generates matching multi-res icons (16..256px)
 │   ├── rest_well.ico             # Dark tile + glowing crimson-red power icon
@@ -172,7 +184,8 @@ KABOOM/
 │   ├── test_wakeup.py            # Snapshot, sanitization, browser, duplicate, resilience tests
 │   ├── test_stage_ab.py          # Browser exit, Virtual Desktop, backup, correlation & lock tests
 │   ├── test_stage_cd.py          # Multi-window IDE, Chromium SNSS, Firefox mozLz4 & hybrid tests
-│   └── test_remote.py            # Telegram auth, token redaction, nonce confirm, live cancel & autostart tests
+│   ├── test_remote.py            # Telegram auth, Keep-Alive, nonce confirm, live cancel & autostart tests
+│   └── test_voice.py             # Groq Whisper STT, DeeDee English/Taglish intents, voice safety & hot-reload tests
 ├── dist/                         # Generated locally by build.ps1 (git-ignored)
 │   ├── KABOOM-RestWell.exe       # Standalone Rest Well executable
 │   ├── KABOOM-WakeUp.exe         # Standalone Wake Up executable

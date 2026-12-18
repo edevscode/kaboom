@@ -17,8 +17,16 @@ from typing import Any, Callable, Optional
 
 from kaboom import __version__, winapi
 from kaboom.app_manager import close_user_applications, discover_user_applications
-from kaboom.remote.config import RemoteConfig, redact_token
+from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_config, redact_token
+from kaboom.remote.intents import IntentParser, RuleBasedIntentParser
 from kaboom.remote.telegram import TelegramAPIError, TelegramClient
+from kaboom.remote.voice import (
+    GroqWhisperTranscriber,
+    MAX_VOICE_BYTES,
+    MAX_VOICE_DURATION_SECONDS,
+    VoiceTranscriber,
+    VoiceTranscriptionError,
+)
 from kaboom.shared.paths import get_default_log_dir, get_default_snapshot_path
 from kaboom.shared.snapshot import (
     SnapshotValidationError,
@@ -109,6 +117,9 @@ class KaboomRemoteController:
         use_global_escape: bool = True,
         hostname: Optional[str] = None,
         background_mode: bool = False,
+        transcriber: Optional[VoiceTranscriber] = None,
+        intent_parser: Optional[IntentParser] = None,
+        config_path: Optional[Path] = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -119,6 +130,22 @@ class KaboomRemoteController:
         self._use_global_escape = use_global_escape
         self.hostname = hostname or socket.gethostname()
         self._background_mode = background_mode
+        self._config_path = Path(config_path) if config_path else None
+        self._config_mtime: float = self._read_config_mtime()
+        self._custom_transcriber = transcriber is not None
+        self._custom_intent_parser = intent_parser is not None
+        if transcriber is not None:
+            self._transcriber: Optional[VoiceTranscriber] = transcriber
+        elif config.groq_api_key:
+            self._transcriber = GroqWhisperTranscriber(
+                api_key=config.groq_api_key,
+                model=config.voice_model,
+            )
+        else:
+            self._transcriber = None
+        self._intent_parser: IntentParser = intent_parser or RuleBasedIntentParser(
+            assistant_name=config.voice_assistant_name
+        )
 
         self._state_lock = threading.Lock()
         self._busy_action: Optional[str] = None
@@ -126,6 +153,43 @@ class KaboomRemoteController:
         self._pending_confirm_expires: float = 0.0
         self._cancel_shutdown_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+
+    def _read_config_mtime(self) -> float:
+        if self._config_path is None:
+            return 0.0
+        try:
+            return self._config_path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _maybe_reload_voice_config(self) -> None:
+        """Hot-reload Groq API key & wake-name if the user runs `--setup-voice` while running."""
+        if self._config_path is None:
+            return
+        mtime = self._read_config_mtime()
+        if mtime <= 0.0 or mtime == self._config_mtime:
+            return
+        try:
+            fresh, _ = load_remote_config(config_path=self._config_path)
+        except (FileNotFoundError, RemoteConfigError):
+            return
+        self._config_mtime = mtime
+        self.config.groq_api_key = fresh.groq_api_key
+        self.config.voice_assistant_name = fresh.voice_assistant_name
+        self.config.voice_model = fresh.voice_model
+        if not self._custom_transcriber:
+            self._transcriber = (
+                GroqWhisperTranscriber(api_key=fresh.groq_api_key, model=fresh.voice_model)
+                if fresh.groq_api_key
+                else None
+            )
+        if not self._custom_intent_parser:
+            self._intent_parser = RuleBasedIntentParser(assistant_name=fresh.voice_assistant_name)
+        self.logger.info(
+            "Hot-reloaded voice configuration (assistant=%s, voice_notes=%s).",
+            self.config.voice_assistant_name,
+            "enabled" if self._transcriber is not None else "disabled",
+        )
 
     # --- Security / Authorization ---
 
@@ -154,14 +218,21 @@ class KaboomRemoteController:
     # --- Safe Status Builders (Zero URLs or Secrets) ---
 
     def build_status_text(self) -> str:
+        self._maybe_reload_voice_config()
         with self._state_lock:
             busy = self._busy_action
 
+        voice_state = (
+            f"Ready ({self.config.voice_assistant_name} / Groq Whisper)"
+            if self._transcriber is not None
+            else f"Text ready (run --setup-voice for {self.config.voice_assistant_name} voice notes)"
+        )
         lines = [
             f"💻 KABOOM Remote v{__version__}",
             f"Host: {self.hostname}",
             f"Uptime: {_format_uptime()}",
             f"State: {f'Running {busy}' if busy else 'Ready'}",
+            f"Voice: {voice_state}",
         ]
         try:
             snap, _ = load_snapshot(snapshot_path=self.snapshot_path)
@@ -513,6 +584,11 @@ class KaboomRemoteController:
             self._handle_message(update["message"])
 
     def _handle_message(self, message: dict[str, Any]) -> None:
+        self._maybe_reload_voice_config()
+        if isinstance(message.get("voice"), dict):
+            self._handle_voice_message(message["voice"])
+            return
+
         raw_text = message.get("text")
         if not isinstance(raw_text, str):
             return
@@ -523,25 +599,273 @@ class KaboomRemoteController:
 
         if cmd in ("/start", "/menu", "/help"):
             self._safe_send(
-                self.build_status_text() + "\n\nChoose an action:",
+                self.build_status_text() + "\n\nChoose an action (or send a voice/text command):",
                 reply_markup=build_main_keyboard(),
             )
         elif cmd == "/status":
             self._safe_send(self.build_status_text(), reply_markup=build_main_keyboard())
         elif cmd == "/cancel":
-            with self._state_lock:
-                active = self._busy_action
-                self._pending_confirm_nonce = None
-            if active == "Rest Well":
-                self._cancel_shutdown_event.set()
-                self._safe_send("🛑 Cancel signal sent to Rest Well countdown.")
-            else:
-                self._safe_send("No active shutdown to cancel.", reply_markup=build_main_keyboard())
-        else:
+            self._cancel_pending_or_active_shutdown(prefix="")
+        elif cmd.startswith("/"):
             self._safe_send(
-                "Use the buttons below (or /menu, /status, /cancel):",
+                "Use the buttons below (or /menu, /status, /cancel, or send a voice/text command):",
                 reply_markup=build_main_keyboard(),
             )
+        else:
+            self._dispatch_natural_command(raw_text.strip(), source="text")
+
+    def _cancel_pending_or_active_shutdown(self, prefix: str = "") -> None:
+        with self._state_lock:
+            active = self._busy_action
+            had_pending = self._pending_confirm_nonce is not None
+            self._pending_confirm_nonce = None
+            self._pending_confirm_expires = 0.0
+
+        if active == "Rest Well":
+            self._cancel_shutdown_event.set()
+            self._safe_send(f"{prefix}🛑 Cancel signal sent to Rest Well countdown.")
+        elif had_pending:
+            self._safe_send(
+                f"{prefix}✅ Cancelled pending Rest Well confirmation.",
+                reply_markup=build_main_keyboard(),
+            )
+        else:
+            self._safe_send(
+                f"{prefix}No active shutdown to cancel.",
+                reply_markup=build_main_keyboard(),
+            )
+
+    def _handle_voice_message(self, voice: dict[str, Any]) -> None:
+        if self._transcriber is None:
+            self._safe_send(
+                f"🎤 Voice notes for {self.config.voice_assistant_name} aren't configured yet.\n"
+                "Run `.\\dist\\KABOOM-Remote.exe --setup-voice` on your PC to connect free Groq Whisper (~30s).\n\n"
+                "Tip: You can already type or use phone keyboard dictation (e.g., \"DeeDee, status\" or \"wake up\")!",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        file_id = voice.get("file_id")
+        if not isinstance(file_id, str) or not file_id.strip():
+            self._safe_send("🎤 Received an invalid voice message.", reply_markup=build_main_keyboard())
+            return
+
+        duration = voice.get("duration", 0)
+        if isinstance(duration, int) and duration > MAX_VOICE_DURATION_SECONDS:
+            self._safe_send(
+                f"🎤 Voice note is too long ({duration}s; max {MAX_VOICE_DURATION_SECONDS}s).",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        file_size = voice.get("file_size", 0)
+        if isinstance(file_size, int) and file_size > MAX_VOICE_BYTES:
+            self._safe_send(
+                "🎤 Voice note is too large (max 5 MB).",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        try:
+            meta = self.client.get_file(file_id)
+            file_path = str(meta.get("file_path") or "").strip()
+            if not file_path:
+                raise TelegramAPIError("Telegram getFile returned no file_path.")
+            audio_bytes = self.client.download_file(file_path, max_bytes=MAX_VOICE_BYTES)
+        except TelegramAPIError as exc:
+            self.logger.warning(
+                "Failed downloading Telegram voice note: %s",
+                redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,)),
+            )
+            self._safe_send(
+                "❌ Couldn't download your voice note from Telegram. Please try again.",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        prompt_hint = ""
+        if isinstance(self._intent_parser, RuleBasedIntentParser):
+            prompt_hint = self._intent_parser.build_whisper_prompt_hint()
+
+        try:
+            transcript = self._transcriber.transcribe(
+                audio_bytes=audio_bytes,
+                filename=file_path,
+                mime_type=str(voice.get("mime_type") or "audio/ogg"),
+                prompt_hint=prompt_hint,
+            )
+        except VoiceTranscriptionError as exc:
+            self.logger.warning(
+                "Voice transcription failed: %s",
+                redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,)),
+            )
+            self._safe_send(
+                f"❌ Voice transcription failed ({redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,))}).",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        if not transcript.strip():
+            self._safe_send(
+                "🎤 Couldn't hear any speech in that voice note. Try again or use the buttons below:",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        self._dispatch_natural_command(transcript.strip(), source="voice")
+
+    def _dispatch_natural_command(self, text: str, source: str = "text") -> None:
+        plan = self._intent_parser.parse(text)
+        heard_prefix = f'🎤 Heard: "{text}"\n' if source == "voice" else ""
+        action = plan.primary_action
+
+        if action == "cancel":
+            self._cancel_pending_or_active_shutdown(prefix=heard_prefix)
+            return
+
+        if action == "confirm":
+            now = time.monotonic()
+            expired = False
+            busy_name: Optional[str] = None
+            with self._state_lock:
+                expected = self._pending_confirm_nonce
+                expires = self._pending_confirm_expires
+                self._pending_confirm_nonce = None
+                self._pending_confirm_expires = 0.0
+                if not expected or now > expires:
+                    expired = True
+                elif self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Rest Well"
+                    self._cancel_shutdown_event.clear()
+
+            if expired:
+                self._safe_send(
+                    f"{heard_prefix}No pending Rest Well confirmation (or it expired). Say \"Rest Well\" first.",
+                    reply_markup=build_main_keyboard(),
+                )
+                return
+            if busy_name is not None:
+                self._safe_send(
+                    f"{heard_prefix}⏳ Busy running {busy_name}.",
+                    reply_markup=build_main_keyboard(),
+                )
+                return
+
+            msg_id = self._safe_send(
+                f"{heard_prefix}🔄 Starting KABOOM - Rest Well on {self.hostname}...",
+                reply_markup=build_cancel_shutdown_keyboard(),
+            )
+            self._start_worker(target=self._run_rest_well_worker, args=(msg_id,))
+            return
+
+        if action == "rest_well":
+            busy_name = None
+            nonce = ""
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    nonce = secrets.token_hex(8)
+                    self._pending_confirm_nonce = nonce
+                    self._pending_confirm_expires = time.monotonic() + CONFIRM_EXPIRY_SECONDS
+
+            if busy_name is not None:
+                self._safe_send(
+                    f"{heard_prefix}⏳ Busy running {busy_name}.",
+                    reply_markup=build_main_keyboard(),
+                )
+                return
+
+            self._safe_send(
+                f"{heard_prefix}⚠️ Confirm KABOOM - Rest Well on {self.hostname}?\n\n"
+                "This will save your workspace snapshot (including browser tabs), "
+                "gracefully close apps, clean temp files, and shut down Windows.\n\n"
+                "Tap ✅ Confirm below or say \"confirm\" / \"oo\" within 30s.",
+                reply_markup=build_confirm_rest_well_keyboard(nonce),
+            )
+            return
+
+        if action == "wake_up":
+            busy_name = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Wake Up"
+            if busy_name is not None:
+                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=build_main_keyboard())
+                return
+            msg_id = self._safe_send(
+                f"{heard_prefix}🔄 Running KABOOM Wake Up on {self.hostname}...",
+                reply_markup=None,
+            )
+            self._start_worker(target=self._run_wake_up_worker, args=(msg_id, False))
+            return
+
+        if action == "dry_run_rest_well":
+            busy_name = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Rest Well Dry Run"
+            if busy_name is not None:
+                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=build_main_keyboard())
+                return
+            msg_id = self._safe_send(
+                f"{heard_prefix}🔄 Scanning open apps & temp files on {self.hostname} (Dry Run)...",
+                reply_markup=None,
+            )
+            self._start_worker(target=self._run_rest_well_dry_run_worker, args=(msg_id,))
+            return
+
+        if action == "dry_run_wake_up":
+            busy_name = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Wake Up Dry Run"
+            if busy_name is not None:
+                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=build_main_keyboard())
+                return
+            msg_id = self._safe_send(
+                f"{heard_prefix}🔄 Running KABOOM Wake Up Dry Run on {self.hostname}...",
+                reply_markup=None,
+            )
+            self._start_worker(target=self._run_wake_up_worker, args=(msg_id, True))
+            return
+
+        if action == "dry_run_menu":
+            self._safe_send(
+                f"{heard_prefix}🧪 Dry Run Preview on {self.hostname}\n\n"
+                "Choose what to simulate (100% read-only):",
+                reply_markup=build_dry_run_menu_keyboard(),
+            )
+            return
+
+        if action == "status":
+            self._safe_send(
+                f"{heard_prefix}{self.build_status_text()}",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        if action == "menu":
+            self._safe_send(
+                f"{heard_prefix}{self.build_status_text()}\n\nChoose an action:",
+                reply_markup=build_main_keyboard(),
+            )
+            return
+
+        self._safe_send(
+            f"{heard_prefix}🤔 Didn't recognize a KABOOM command yet.\n"
+            f"Try saying \"{self.config.voice_assistant_name}, Rest Well\", \"Wake Up\", "
+            "\"Status\", \"Preview Rest Well\", \"Preview Wake Up\", or \"Cancel\":",
+            reply_markup=build_main_keyboard(),
+        )
 
     def _handle_callback(self, cb: dict[str, Any]) -> None:
         cb_id = str(cb.get("id", ""))

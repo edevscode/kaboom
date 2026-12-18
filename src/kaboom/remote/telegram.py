@@ -151,6 +151,77 @@ class _KeepAliveChannel:
         assert last_err is not None
         raise last_err
 
+    def get_bytes(
+        self,
+        path: str,
+        connect_timeout: float,
+        read_timeout: float,
+        max_bytes: int,
+        max_attempts: int = 3,
+    ) -> tuple[int, str, bytes]:
+        """Download binary bytes (e.g., Telegram voice note) with strict size cap."""
+        last_err: Optional[Exception] = None
+        attempts = max(1, int(max_attempts))
+
+        with self._lock:
+            for attempt in range(attempts):
+                reused = self._conn is not None and self._conn.sock is not None
+                try:
+                    if self._conn is None or self._conn.sock is None:
+                        self._reset_locked()
+                        conn = self._new_connection(connect_timeout)
+                        conn.connect()
+                        if conn.sock is not None:
+                            try:
+                                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                            except OSError:
+                                pass
+                        self._conn = conn
+
+                    assert self._conn is not None
+                    if self._conn.sock is not None:
+                        self._conn.sock.settimeout(read_timeout)
+                    self._conn.timeout = read_timeout
+
+                    self._conn.request(
+                        "GET",
+                        path,
+                        headers={
+                            "User-Agent": "KABOOM-Remote/1.4",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    resp = self._conn.getresponse()
+                    status = int(resp.status)
+                    reason = str(resp.reason or "")
+
+                    # Read up to max_bytes + 1 so oversized payloads never exhaust RAM
+                    data = resp.read(max_bytes + 1)
+                    if len(data) > max_bytes:
+                        self._reset_locked()
+                        raise ValueError(f"Downloaded file exceeds limit ({max_bytes} bytes).")
+
+                    if (resp.getheader("Connection") or "").lower() == "close":
+                        self._reset_locked()
+
+                    return status, reason, data
+
+                except (
+                    http.client.HTTPException,
+                    OSError,
+                    TimeoutError,
+                    ssl.SSLError,
+                ) as exc:
+                    last_err = exc
+                    self._reset_locked()
+                    if attempt + 1 >= attempts:
+                        break
+                    if not reused:
+                        time.sleep(min(1.5, 0.4 * (attempt + 1)))
+
+        assert last_err is not None
+        raise last_err
+
 
 class TelegramClient:
     """Persistent Keep-Alive HTTPS client for the Telegram Bot API."""
@@ -328,3 +399,38 @@ class TelegramClient:
 
     def set_my_commands(self, commands: list[dict[str, str]], timeout: float = 10.0) -> None:
         self._request("setMyCommands", payload={"commands": commands}, timeout=timeout, max_attempts=2)
+
+    def get_file(self, file_id: str, timeout: float = 10.0) -> dict[str, Any]:
+        """Resolve a Telegram file_id to its downloadable `file_path` metadata."""
+        result = self._request("getFile", payload={"file_id": file_id}, timeout=timeout, max_attempts=3)
+        return result if isinstance(result, dict) else {}
+
+    def download_file(
+        self,
+        file_path: str,
+        max_bytes: int = 5 * 1024 * 1024,
+        timeout: float = 20.0,
+    ) -> bytes:
+        """Download a Telegram file (e.g., voice note .oga) cleanly with token redaction."""
+        clean_path = file_path.lstrip("/")
+        if not clean_path or ".." in clean_path:
+            raise TelegramAPIError("Invalid Telegram file_path.")
+        url_path = f"{self._base_path}/file/bot{self._token}/{clean_path}"
+        try:
+            status, reason, data = self._api_channel.get_bytes(
+                path=url_path,
+                connect_timeout=self._connect_timeout,
+                read_timeout=float(timeout),
+                max_bytes=max_bytes,
+                max_attempts=3,
+            )
+        except ValueError as exc:
+            raise TelegramAPIError(str(exc)) from None
+        except (http.client.HTTPException, OSError, TimeoutError, ssl.SSLError) as exc:
+            safe_msg = redact_token(f"Telegram file download network error: {exc}", self._token)
+            raise TelegramAPIError(safe_msg) from None
+
+        if status >= 400:
+            safe_msg = redact_token(f"Telegram file download HTTP {status}: {reason}", self._token)
+            raise TelegramAPIError(safe_msg, status_code=status) from None
+        return data

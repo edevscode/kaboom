@@ -19,6 +19,9 @@ from kaboom.shared.paths import get_default_remote_config_path
 
 REMOTE_CONFIG_SCHEMA_VERSION = 1
 _BOT_TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{20,128}$")
+_GROQ_KEY_RE = re.compile(r"^gsk_[A-Za-z0-9_-]{20,200}$")
+DEFAULT_VOICE_ASSISTANT_NAME = "DeeDee"
+DEFAULT_VOICE_MODEL = "whisper-large-v3-turbo"
 
 
 class RemoteConfigError(Exception):
@@ -36,6 +39,9 @@ class RemoteConfig:
     notify_on_startup: bool = True
     rest_well_countdown: int = 5
     poll_timeout: int = 25
+    groq_api_key: str = ""
+    voice_assistant_name: str = DEFAULT_VOICE_ASSISTANT_NAME
+    voice_model: str = DEFAULT_VOICE_MODEL
     schema_version: int = REMOTE_CONFIG_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, object]:
@@ -49,15 +55,26 @@ def is_valid_bot_token_format(token: str) -> bool:
     return bool(_BOT_TOKEN_RE.match(token.strip()))
 
 
-def redact_token(text: str, token: str) -> str:
-    """Ensure a bot token never appears in logs, exceptions, or console messages."""
+def is_valid_groq_api_key_format(api_key: str) -> bool:
+    """Return True if api_key matches Groq API key format (`gsk_...`)."""
+    if not isinstance(api_key, str):
+        return False
+    return bool(_GROQ_KEY_RE.match(api_key.strip()))
+
+
+def redact_token(text: str, token: str = "", extra_secrets: tuple[str, ...] = ()) -> str:
+    """Ensure bot tokens and API keys never appear in logs, exceptions, or console messages."""
     if not text:
         return text
     out = text
     if token:
         out = out.replace(token, "<BOT_TOKEN_REDACTED>")
-    # Defensive regex scrub for any Telegram bot URL path segment `/bot<id>:<secret>`
+    for secret in extra_secrets:
+        if secret:
+            out = out.replace(secret, "<API_KEY_REDACTED>")
+    # Defensive regex scrubs for Telegram bot URLs and Groq API keys
     out = re.sub(r"bot\d{5,16}:[A-Za-z0-9_-]{10,}", "bot<REDACTED>", out)
+    out = re.sub(r"gsk_[A-Za-z0-9_-]{16,}", "gsk_<REDACTED>", out)
     return out
 
 
@@ -94,6 +111,25 @@ def validate_remote_config_dict(data: object) -> RemoteConfig:
     raw_poll = data.get("poll_timeout", 25)
     poll_timeout = raw_poll if isinstance(raw_poll, int) and not isinstance(raw_poll, bool) and 5 <= raw_poll <= 50 else 25
 
+    raw_groq = data.get("groq_api_key", "")
+    groq_api_key = raw_groq.strip() if isinstance(raw_groq, str) else ""
+    if groq_api_key and not is_valid_groq_api_key_format(groq_api_key):
+        raise RemoteConfigError("Field 'groq_api_key' has an invalid format (expected 'gsk_...').")
+
+    raw_assistant = data.get("voice_assistant_name", DEFAULT_VOICE_ASSISTANT_NAME)
+    assistant_name = (
+        raw_assistant.strip()[:32]
+        if isinstance(raw_assistant, str) and raw_assistant.strip()
+        else DEFAULT_VOICE_ASSISTANT_NAME
+    )
+
+    raw_model = data.get("voice_model", DEFAULT_VOICE_MODEL)
+    voice_model = (
+        raw_model.strip()[:64]
+        if isinstance(raw_model, str) and raw_model.strip()
+        else DEFAULT_VOICE_MODEL
+    )
+
     return RemoteConfig(
         bot_token=token,
         authorized_user_id=uid,
@@ -102,6 +138,9 @@ def validate_remote_config_dict(data: object) -> RemoteConfig:
         notify_on_startup=notify,
         rest_well_countdown=countdown,
         poll_timeout=poll_timeout,
+        groq_api_key=groq_api_key,
+        voice_assistant_name=assistant_name,
+        voice_model=voice_model,
         schema_version=version,
     )
 
