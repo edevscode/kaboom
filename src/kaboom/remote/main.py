@@ -46,7 +46,9 @@ from kaboom.remote.controller import (
     build_main_keyboard,
 )
 from kaboom.remote.telegram import TelegramAPIError, TelegramClient
+from kaboom.remote.tunnel import CloudflareQuickTunnel
 from kaboom.remote.voice import GroqWhisperTranscriber
+from kaboom.remote.webapp import DeeDeeWebAppServer
 from kaboom.shared.console import init_console, pause_before_exit
 from kaboom.shared.paths import get_default_remote_config_path, get_default_snapshot_path
 
@@ -376,6 +378,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Do not send the 'is online!' Telegram message on startup for this run.",
     )
     parser.add_argument(
+        "--no-webapp",
+        action="store_true",
+        help="Disable the DeeDee Mini App / Phone Web HUD and Cloudflare HTTPS tunnel.",
+    )
+    parser.add_argument(
         "--install-autostart",
         action="store_true",
         help="Register delayed KABOOM Remote startup via Windows Task Scheduler (default 45s logon delay) and exit.",
@@ -590,6 +597,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("  Listening for Telegram commands... (Press Ctrl+C to stop)\n")
 
         client = TelegramClient(config.bot_token)
+        webapp_server: Optional[DeeDeeWebAppServer] = None
+        tunnel: Optional[CloudflareQuickTunnel] = None
+
+        def _stop_webapp_and_tunnel() -> None:
+            if tunnel is not None:
+                tunnel.stop()
+            if webapp_server is not None:
+                webapp_server.stop()
+
         controller = KaboomRemoteController(
             config=config,
             client=client,
@@ -598,7 +614,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             log_dir=args.log_dir,
             background_mode=args.background,
             config_path=config_path,
+            before_shutdown_hook=_stop_webapp_and_tunnel,
         )
+
+        if not args.no_webapp:
+            webapp_server = DeeDeeWebAppServer(
+                backend=controller,
+                bot_token=config.bot_token,
+                authorized_user_id=config.authorized_user_id,
+                logger=logger,
+                assistant_name=config.voice_assistant_name,
+            )
+
+            def _start_webapp_and_tunnel() -> Optional[str]:
+                nonlocal tunnel
+                assert webapp_server is not None
+                local_port = webapp_server.start()
+                tunnel = CloudflareQuickTunnel(local_port=local_port, logger=logger)
+                pub_url = tunnel.start(timeout_seconds=25.0)
+                if not pub_url:
+                    return None
+                return f"{pub_url}/#token={webapp_server.session_token}"
+
+            controller._startup_hook = _start_webapp_and_tunnel
 
         if args.background:
             winapi.trim_working_set()
@@ -610,6 +648,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not args.background:
                 print("\n  Stopped KABOOM - Remote cleanly.")
         finally:
+            controller.stop_live_screen(wait=True)
+            _stop_webapp_and_tunnel()
             client.close()
         return 0
 

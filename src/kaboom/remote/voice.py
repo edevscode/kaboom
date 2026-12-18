@@ -46,6 +46,30 @@ class VoiceTranscriber(Protocol):
         ...
 
 
+_MIME_TO_EXT: dict[str, str] = {
+    "audio/ogg": ".ogg",
+    "audio/opus": ".ogg",
+    "audio/webm": ".webm",
+    "video/webm": ".webm",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+}
+
+
+def filename_for_mime_type(mime_type: str, fallback: str = "voice.ogg") -> str:
+    """Return a Groq Whisper-compatible filename matching a browser/Telegram MIME type."""
+    base_mime = (mime_type or "").split(";", 1)[0].strip().lower()
+    ext = _MIME_TO_EXT.get(base_mime)
+    if ext:
+        return f"voice{ext}"
+    return normalize_audio_filename(fallback)
+
+
 def normalize_audio_filename(filename: str) -> str:
     """Normalize Telegram `.oga` filenames to `.ogg` for OpenAI/Groq Whisper compatibility."""
     clean = (filename or "voice.ogg").strip().replace("\\", "/").rsplit("/", 1)[-1]

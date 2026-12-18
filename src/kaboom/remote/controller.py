@@ -33,6 +33,7 @@ from kaboom.remote.voice import (
     MAX_VOICE_DURATION_SECONDS,
     VoiceTranscriber,
     VoiceTranscriptionError,
+    filename_for_mime_type,
 )
 from kaboom.shared.paths import get_default_log_dir, get_default_snapshot_path
 from kaboom.shared.snapshot import (
@@ -54,9 +55,17 @@ LIVE_SCREEN_INTERVAL_SECONDS = 2.5
 LIVE_SCREEN_MAX_FRAMES = 24  # ~60s auto-stop safety cap
 
 
-def build_main_keyboard() -> dict[str, Any]:
-    return {
-        "inline_keyboard": [
+def build_main_keyboard(
+    web_app_url: Optional[str] = None,
+    assistant_name: str = "DeeDee",
+) -> dict[str, Any]:
+    rows: list[list[dict[str, Any]]] = []
+    if web_app_url:
+        rows.append(
+            [{"text": f"🎤 Open {assistant_name} HUD", "web_app": {"url": web_app_url}}]
+        )
+    rows.extend(
+        [
             [
                 {"text": "🔴 Rest Well", "callback_data": "prompt_rest_well"},
                 {"text": "🟢 Wake Up", "callback_data": "run_wake_up"},
@@ -70,7 +79,8 @@ def build_main_keyboard() -> dict[str, Any]:
                 {"text": "👁️ Live View", "callback_data": "start_live_screen"},
             ],
         ]
-    }
+    )
+    return {"inline_keyboard": rows}
 
 
 def build_screen_snapshot_keyboard() -> dict[str, Any]:
@@ -161,6 +171,8 @@ class KaboomRemoteController:
         capture_screen_fn: Optional[Callable[[], CapturedFrame]] = None,
         live_interval_seconds: float = LIVE_SCREEN_INTERVAL_SECONDS,
         live_max_frames: int = LIVE_SCREEN_MAX_FRAMES,
+        startup_hook: Optional[Callable[[], Optional[str]]] = None,
+        before_shutdown_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -178,6 +190,9 @@ class KaboomRemoteController:
         self._capture_screen_fn: Callable[[], CapturedFrame] = capture_screen_fn or capture_screen_png
         self._live_interval_seconds = max(0.05, float(live_interval_seconds))
         self._live_max_frames = max(1, int(live_max_frames))
+        self._startup_hook = startup_hook
+        self._before_shutdown_hook = before_shutdown_hook
+        self._web_app_url: Optional[str] = None
         if transcriber is not None:
             self._transcriber: Optional[VoiceTranscriber] = transcriber
         elif config.groq_api_key:
@@ -196,6 +211,8 @@ class KaboomRemoteController:
         self._pending_confirm_nonce: Optional[str] = None
         self._pending_confirm_expires: float = 0.0
         self._pending_confirm_visual: Optional[bool] = None
+        self._hud_last_reply: str = ""
+        self._hud_live_requested: Optional[bool] = None
         self._cancel_shutdown_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
 
@@ -205,6 +222,274 @@ class KaboomRemoteController:
         self._live_thread: Optional[threading.Thread] = None
         self._live_message_id: Optional[int] = None
         self._visual_monitor_enabled: bool = False
+
+    def set_web_app_url(self, url: Optional[str]) -> None:
+        """Register the live HTTPS Mini App URL shown on Telegram buttons."""
+        with self._state_lock:
+            self._web_app_url = url.strip() if isinstance(url, str) and url.strip() else None
+
+    def _main_keyboard(self) -> dict[str, Any]:
+        with self._state_lock:
+            url = self._web_app_url
+        return build_main_keyboard(
+            web_app_url=url,
+            assistant_name=self.config.voice_assistant_name,
+        )
+
+    def _set_hud_reply(self, text: str) -> None:
+        with self._state_lock:
+            self._hud_last_reply = text
+
+    # --- DeeDee Web HUD Backend API ---
+
+    def get_hud_status_dict(self) -> dict[str, Any]:
+        """Return safe, zero-URL status JSON for the authenticated DeeDee Web HUD."""
+        self._maybe_reload_voice_config()
+        now = time.monotonic()
+        with self._state_lock:
+            busy = self._busy_action
+            confirm_rem = max(0.0, self._pending_confirm_expires - now) if self._pending_confirm_nonce else 0.0
+            confirm_pending = bool(self._pending_confirm_nonce and confirm_rem > 0.0)
+            last_reply = self._hud_last_reply
+            hud_live = self._hud_live_requested
+        with self._live_lock:
+            visual_on = self._visual_monitor_enabled
+        return {
+            "version": __version__,
+            "hostname": self.hostname,
+            "uptime": _format_uptime(),
+            "busy_action": busy,
+            "voice_ready": self._transcriber is not None,
+            "assistant_name": self.config.voice_assistant_name,
+            "confirm_pending": confirm_pending,
+            "confirm_remaining_sec": round(confirm_rem, 1),
+            "visual_monitor_enabled": visual_on,
+            "last_reply": last_reply,
+            "hud_live_requested": hud_live,
+        }
+
+    def capture_hud_screen_bytes(self) -> bytes:
+        """Capture one in-memory PNG frame for the authenticated Web HUD."""
+        try:
+            frame = self._capture_screen_fn()
+            return frame.png_bytes
+        finally:
+            if self._background_mode:
+                winapi.trim_working_set()
+
+    def handle_hud_voice(self, audio_bytes: bytes, mime_type: str) -> dict[str, Any]:
+        """Transcribe voice audio uploaded from the Web HUD and execute via the IntentParser."""
+        self._maybe_reload_voice_config()
+        if self._transcriber is None:
+            reply = (
+                f"🎤 Groq Whisper isn't configured on this PC yet — run `.\\dist\\KABOOM-Remote.exe --setup-voice` "
+                "(or use your phone's built-in voice button)."
+            )
+            self._set_hud_reply(reply)
+            return {"transcript": "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+        prompt_hint = ""
+        if isinstance(self._intent_parser, RuleBasedIntentParser):
+            prompt_hint = self._intent_parser.build_whisper_prompt_hint()
+        filename = filename_for_mime_type(mime_type)
+        try:
+            transcript = self._transcriber.transcribe(
+                audio_bytes=audio_bytes,
+                filename=filename,
+                mime_type=mime_type or "audio/webm",
+                prompt_hint=prompt_hint,
+            )
+        except VoiceTranscriptionError as exc:
+            safe_err = redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,))
+            self.logger.warning("HUD voice transcription failed: %s", safe_err)
+            reply = f"❌ Transcription failed: {safe_err}"
+            self._set_hud_reply(reply)
+            return {"transcript": "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+        if not transcript.strip():
+            reply = "🎤 Didn't catch any speech — tap the mic orb and try again."
+            self._set_hud_reply(reply)
+            return {"transcript": "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+        result = self.handle_hud_command(transcript.strip(), from_voice=True)
+        result["transcript"] = transcript.strip()
+        return result
+
+    def handle_hud_command(self, text: str, from_voice: bool = False) -> dict[str, Any]:
+        """Execute a natural English/Taglish command initiated from the DeeDee Web HUD."""
+        self._maybe_reload_voice_config()
+        plan = self._intent_parser.parse(text)
+        prefix = f'🎤 Heard: "{text}"\n' if from_voice else ""
+        action = plan.primary_action
+        show_live_out: Optional[bool] = None
+
+        if action == "cancel":
+            with self._state_lock:
+                active = self._busy_action
+                had_pending = self._pending_confirm_nonce is not None
+                self._pending_confirm_nonce = None
+                self._pending_confirm_expires = 0.0
+                self._pending_confirm_visual = None
+            if active == "Rest Well":
+                self._cancel_shutdown_event.set()
+                reply = f"{prefix}🛑 Cancel signal sent to Rest Well countdown."
+            elif had_pending:
+                reply = f"{prefix}✅ Cancelled pending Rest Well confirmation."
+            else:
+                reply = f"{prefix}No active shutdown to cancel."
+            self._set_hud_reply(reply)
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+        if action == "confirm":
+            now = time.monotonic()
+            expired = False
+            busy_name: Optional[str] = None
+            confirm_visual: Optional[bool] = None
+            with self._state_lock:
+                expected = self._pending_confirm_nonce
+                expires = self._pending_confirm_expires
+                confirm_visual = self._pending_confirm_visual
+                self._pending_confirm_nonce = None
+                self._pending_confirm_expires = 0.0
+                self._pending_confirm_visual = None
+                if not expected or now > expires:
+                    expired = True
+                elif self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Rest Well"
+                    self._cancel_shutdown_event.clear()
+
+            if expired:
+                reply = f"{prefix}No pending Rest Well confirmation (or it expired). Say 'Rest Well' first."
+                self._set_hud_reply(reply)
+                return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+            if busy_name is not None:
+                reply = f"{prefix}⏳ Busy running {busy_name}."
+                self._set_hud_reply(reply)
+                return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+            show_live_out = True if self._should_show_live_for_action(confirm_visual) else None
+            if show_live_out:
+                with self._state_lock:
+                    self._hud_live_requested = True
+            reply = f"{prefix}🔄 Starting KABOOM - Rest Well on {self.hostname}..."
+            self._set_hud_reply(reply)
+            msg_id = self._safe_send(reply, reply_markup=build_cancel_shutdown_keyboard())
+            # HUD renders live screen natively, so skip duplicate Telegram photo spam
+            self._start_worker(target=self._run_rest_well_worker, args=(msg_id, False))
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": show_live_out, "status": self.get_hud_status_dict()}
+
+        if action == "rest_well":
+            busy_name = None
+            nonce = ""
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    nonce = secrets.token_hex(8)
+                    self._pending_confirm_nonce = nonce
+                    self._pending_confirm_expires = time.monotonic() + CONFIRM_EXPIRY_SECONDS
+                    self._pending_confirm_visual = plan.visual_monitor
+            if busy_name is not None:
+                reply = f"{prefix}⏳ Busy running {busy_name}."
+                self._set_hud_reply(reply)
+                return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+            show_live_out = True if plan.visual_monitor is True else None
+            reply = (
+                f"{prefix}⚠️ Confirm KABOOM - Rest Well on {self.hostname}?\n"
+                "Tap ✅ Confirm above or tap 🎤 and say \"confirm\" / \"oo\" within 30s."
+            )
+            self._set_hud_reply(reply)
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": show_live_out, "status": self.get_hud_status_dict()}
+
+        if action == "wake_up":
+            busy_name = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Wake Up"
+            if busy_name is not None:
+                reply = f"{prefix}⏳ Busy running {busy_name}."
+                self._set_hud_reply(reply)
+                return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+            show_live_out = True if self._should_show_live_for_action(plan.visual_monitor) else None
+            if show_live_out:
+                with self._state_lock:
+                    self._hud_live_requested = True
+            reply = f"{prefix}🔄 Running KABOOM Wake Up on {self.hostname}..."
+            self._set_hud_reply(reply)
+            msg_id = self._safe_send(reply, reply_markup=None)
+            self._start_worker(target=self._run_wake_up_worker, args=(msg_id, False, False))
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": show_live_out, "status": self.get_hud_status_dict()}
+
+        if action == "dry_run_rest_well":
+            busy_name = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Rest Well Dry Run"
+            if busy_name is not None:
+                reply = f"{prefix}⏳ Busy running {busy_name}."
+                self._set_hud_reply(reply)
+                return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+            reply = f"{prefix}🔄 Scanning open apps & temp files on {self.hostname}..."
+            self._set_hud_reply(reply)
+            self._start_worker(target=self._run_rest_well_dry_run_worker, args=(None,))
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+        if action == "dry_run_wake_up":
+            busy_name = None
+            with self._state_lock:
+                if self._busy_action is not None:
+                    busy_name = self._busy_action
+                else:
+                    self._busy_action = "Wake Up Dry Run"
+            if busy_name is not None:
+                reply = f"{prefix}⏳ Busy running {busy_name}."
+                self._set_hud_reply(reply)
+                return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+            reply = f"{prefix}🔄 Checking workspace snapshot on {self.hostname}..."
+            self._set_hud_reply(reply)
+            self._start_worker(target=self._run_wake_up_worker, args=(None, True, False))
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+        if action in ("visual_monitor_on", "live_screen", "screenshot"):
+            if action == "visual_monitor_on":
+                with self._live_lock:
+                    self._visual_monitor_enabled = True
+                reply = f"{prefix}👁️ Live Visual Monitoring ON — showing your PC screen live!"
+            else:
+                reply = f"{prefix}👁️ Opening Live PC Screen..."
+            with self._state_lock:
+                self._hud_live_requested = True
+            self._set_hud_reply(reply)
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": True, "status": self.get_hud_status_dict()}
+
+        if action == "visual_monitor_off":
+            with self._live_lock:
+                self._visual_monitor_enabled = False
+            self.stop_live_screen(wait=False)
+            with self._state_lock:
+                self._hud_live_requested = False
+            reply = f"{prefix}🙈 Live Screen hidden & Visual Monitoring Mode OFF."
+            self._set_hud_reply(reply)
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": False, "status": self.get_hud_status_dict()}
+
+        if action in ("status", "menu", "dry_run_menu"):
+            reply = f"{prefix}{self.build_status_text()}"
+            self._set_hud_reply(reply)
+            return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
+
+        reply = (
+            f"{prefix}🤔 Didn't recognize a KABOOM command yet.\n"
+            'Try: "Wake up and show while doing it", "Rest well", "Preview rest well", "Live screen", or "Cancel".'
+        )
+        self._set_hud_reply(reply)
+        return {"transcript": text if from_voice else "", "reply": reply, "show_live": None, "status": self.get_hud_status_dict()}
 
     def _read_config_mtime(self) -> float:
         if self._config_path is None:
@@ -369,14 +654,14 @@ class KaboomRemoteController:
         except ScreenLockedError:
             self._safe_send(
                 f"{caption_prefix}🔒 Screen on {self.hostname} appears locked or asleep — unlock Windows first to view screen.",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return None
         except ScreenCaptureError as exc:
             self.logger.warning("Screen capture failed: %s", exc)
             self._safe_send(
                 f"{caption_prefix}❌ Could not capture screen ({exc}).",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return None
 
@@ -403,7 +688,7 @@ class KaboomRemoteController:
                 "Failed sending screenshot: %s",
                 redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,)),
             )
-            self._safe_send("❌ Failed uploading screenshot to Telegram.", reply_markup=build_main_keyboard())
+            self._safe_send("❌ Failed uploading screenshot to Telegram.", reply_markup=self._main_keyboard())
             return None
         finally:
             if self._background_mode:
@@ -437,14 +722,14 @@ class KaboomRemoteController:
         except ScreenLockedError:
             self._safe_send(
                 f"{caption_prefix}🔒 Screen on {self.hostname} appears locked or asleep — unlock Windows first for live view.",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return None
         except ScreenCaptureError as exc:
             self.logger.warning("Live screen initial capture failed: %s", exc)
             self._safe_send(
                 f"{caption_prefix}❌ Could not start live screen ({exc}).",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return None
 
@@ -513,7 +798,7 @@ class KaboomRemoteController:
                 except ScreenLockedError:
                     self._safe_send(
                         f"🔒 Live view stopped — {self.hostname} screen is locked or asleep.",
-                        reply_markup=build_main_keyboard(),
+                        reply_markup=self._main_keyboard(),
                     )
                     break
                 except ScreenCaptureError as exc:
@@ -596,14 +881,14 @@ class KaboomRemoteController:
                 self._safe_edit(
                     message_id,
                     f"⚠️ {label}: No workspace snapshot found yet.\nRun Rest Well first to capture your workspace.",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
                 return
             except SnapshotValidationError as exc:
                 self._safe_edit(
                     message_id,
                     f"❌ {label}: Snapshot is invalid or corrupted ({exc}).",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
                 return
 
@@ -618,7 +903,7 @@ class KaboomRemoteController:
                 self._safe_edit(
                     message_id,
                     f"⏳ {label} skipped:\n{report.block_reason}",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
                 return
 
@@ -635,14 +920,16 @@ class KaboomRemoteController:
             if len(report.items) > 10:
                 lines.append(f"… and {len(report.items) - 10} more app(s).")
 
-            self._safe_edit(message_id, "\n".join(lines), reply_markup=build_main_keyboard())
+            summary_text = "\n".join(lines)
+            self._set_hud_reply(summary_text)
+            if message_id is not None:
+                self._safe_edit(message_id, summary_text, reply_markup=self._main_keyboard())
         except Exception as exc:
             self.logger.exception("Unhandled error in remote %s worker: %s", label, exc)
-            self._safe_edit(
-                message_id,
-                f"❌ {label} encountered an unexpected error ({exc}). Check remote.log.",
-                reply_markup=build_main_keyboard(),
-            )
+            err_txt = f"❌ {label} encountered an unexpected error ({exc}). Check remote.log."
+            self._set_hud_reply(err_txt)
+            if message_id is not None:
+                self._safe_edit(message_id, err_txt, reply_markup=self._main_keyboard())
         finally:
             with self._state_lock:
                 self._busy_action = None
@@ -698,14 +985,16 @@ class KaboomRemoteController:
                 lines.append("• No open user applications detected.")
 
             lines.append("\nNo apps closed, no files deleted, no shutdown triggered.")
-            self._safe_edit(message_id, "\n".join(lines), reply_markup=build_main_keyboard())
+            summary_text = "\n".join(lines)
+            self._set_hud_reply(summary_text)
+            if message_id is not None:
+                self._safe_edit(message_id, summary_text, reply_markup=self._main_keyboard())
         except Exception as exc:
             self.logger.exception("Unhandled error in remote Rest Well dry-run worker: %s", exc)
-            self._safe_edit(
-                message_id,
-                f"❌ Rest Well Dry Run encountered an unexpected error ({exc}). Check remote.log.",
-                reply_markup=build_main_keyboard(),
-            )
+            err_txt = f"❌ Rest Well Dry Run encountered an unexpected error ({exc}). Check remote.log."
+            self._set_hud_reply(err_txt)
+            if message_id is not None:
+                self._safe_edit(message_id, err_txt, reply_markup=self._main_keyboard())
         finally:
             with self._state_lock:
                 self._busy_action = None
@@ -797,7 +1086,7 @@ class KaboomRemoteController:
                     "✅ Shutdown cancelled from Telegram!\n"
                     "Snapshot & cleanup finished safely; laptop stayed ON.\n"
                     + "\n".join(summary_lines),
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
                 return
 
@@ -820,20 +1109,23 @@ class KaboomRemoteController:
             )
 
             if cd_result.cancelled:
-                self._safe_edit(
-                    message_id,
+                cancel_txt = (
                     f"✅ Shutdown cancelled ({cd_result.reason})!\n"
-                    f"{self.hostname} stays ON.\n" + "\n".join(summary_lines),
-                    reply_markup=build_main_keyboard(),
+                    f"{self.hostname} stays ON.\n" + "\n".join(summary_lines)
                 )
+                self._set_hud_reply(cancel_txt)
+                self._safe_edit(message_id, cancel_txt, reply_markup=self._main_keyboard())
                 return
 
             self.stop_live_screen(wait=False)
-            self._safe_edit(
-                message_id,
-                f"🔴 Shutting down {self.hostname} now… Rest well!\n" + "\n".join(summary_lines),
-                reply_markup=None,
-            )
+            shut_txt = f"🔴 Shutting down {self.hostname} now… Rest well!\n" + "\n".join(summary_lines)
+            self._set_hud_reply(shut_txt)
+            self._safe_edit(message_id, shut_txt, reply_markup=None)
+            if self._before_shutdown_hook is not None:
+                try:
+                    self._before_shutdown_hook()
+                except Exception:
+                    pass
 
             ok, detail = execute_shutdown(
                 logger=self.logger,
@@ -844,14 +1136,14 @@ class KaboomRemoteController:
             if not ok:
                 self._safe_send(
                     f"❌ Windows shutdown failed: {detail}",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
         except Exception as exc:
             self.logger.exception("Unhandled error in remote Rest Well worker: %s", exc)
             self._safe_edit(
                 message_id,
                 f"❌ Rest Well encountered an unexpected error ({exc}). Check remote.log.",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
         finally:
             self._cancel_shutdown_event.clear()
@@ -897,10 +1189,10 @@ class KaboomRemoteController:
         if cmd in ("/start", "/menu", "/help"):
             self._safe_send(
                 self.build_status_text() + "\n\nChoose an action (or send a voice/text command):",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
         elif cmd == "/status":
-            self._safe_send(self.build_status_text(), reply_markup=build_main_keyboard())
+            self._safe_send(self.build_status_text(), reply_markup=self._main_keyboard())
         elif cmd == "/screen":
             self._send_single_screenshot()
         elif cmd == "/live":
@@ -910,7 +1202,7 @@ class KaboomRemoteController:
         elif cmd.startswith("/"):
             self._safe_send(
                 "Use the buttons below (or /menu, /status, /cancel, or send a voice/text command):",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
         else:
             self._dispatch_natural_command(raw_text.strip(), source="text")
@@ -928,12 +1220,12 @@ class KaboomRemoteController:
         elif had_pending:
             self._safe_send(
                 f"{prefix}✅ Cancelled pending Rest Well confirmation.",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
         else:
             self._safe_send(
                 f"{prefix}No active shutdown to cancel.",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
 
     def _handle_voice_message(self, voice: dict[str, Any]) -> None:
@@ -942,20 +1234,20 @@ class KaboomRemoteController:
                 f"🎤 Voice notes for {self.config.voice_assistant_name} aren't configured yet.\n"
                 "Run `.\\dist\\KABOOM-Remote.exe --setup-voice` on your PC to connect free Groq Whisper (~30s).\n\n"
                 "Tip: You can already type or use phone keyboard dictation (e.g., \"DeeDee, status\" or \"wake up\")!",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
         file_id = voice.get("file_id")
         if not isinstance(file_id, str) or not file_id.strip():
-            self._safe_send("🎤 Received an invalid voice message.", reply_markup=build_main_keyboard())
+            self._safe_send("🎤 Received an invalid voice message.", reply_markup=self._main_keyboard())
             return
 
         duration = voice.get("duration", 0)
         if isinstance(duration, int) and duration > MAX_VOICE_DURATION_SECONDS:
             self._safe_send(
                 f"🎤 Voice note is too long ({duration}s; max {MAX_VOICE_DURATION_SECONDS}s).",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
@@ -963,7 +1255,7 @@ class KaboomRemoteController:
         if isinstance(file_size, int) and file_size > MAX_VOICE_BYTES:
             self._safe_send(
                 "🎤 Voice note is too large (max 5 MB).",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
@@ -980,7 +1272,7 @@ class KaboomRemoteController:
             )
             self._safe_send(
                 "❌ Couldn't download your voice note from Telegram. Please try again.",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
@@ -1002,14 +1294,14 @@ class KaboomRemoteController:
             )
             self._safe_send(
                 f"❌ Voice transcription failed ({redact_token(str(exc), self.config.bot_token, (self.config.groq_api_key,))}).",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
         if not transcript.strip():
             self._safe_send(
                 "🎤 Couldn't hear any speech in that voice note. Try again or use the buttons below:",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
@@ -1047,13 +1339,13 @@ class KaboomRemoteController:
             if expired:
                 self._safe_send(
                     f"{heard_prefix}No pending Rest Well confirmation (or it expired). Say \"Rest Well\" first.",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
                 return
             if busy_name is not None:
                 self._safe_send(
                     f"{heard_prefix}⏳ Busy running {busy_name}.",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
                 return
 
@@ -1081,7 +1373,7 @@ class KaboomRemoteController:
             if busy_name is not None:
                 self._safe_send(
                     f"{heard_prefix}⏳ Busy running {busy_name}.",
-                    reply_markup=build_main_keyboard(),
+                    reply_markup=self._main_keyboard(),
                 )
                 return
 
@@ -1104,7 +1396,7 @@ class KaboomRemoteController:
                 else:
                     self._busy_action = "Wake Up"
             if busy_name is not None:
-                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=build_main_keyboard())
+                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=self._main_keyboard())
                 return
             show_live = self._should_show_live_for_action(plan.visual_monitor)
             msg_id = self._safe_send(
@@ -1132,7 +1424,7 @@ class KaboomRemoteController:
                 if was_running
                 else f"{heard_prefix}🙈 Visual Monitoring Mode turned OFF (on-demand only)."
             )
-            self._safe_send(msg, reply_markup=build_main_keyboard())
+            self._safe_send(msg, reply_markup=self._main_keyboard())
             return
 
         if action == "live_screen":
@@ -1151,7 +1443,7 @@ class KaboomRemoteController:
                 else:
                     self._busy_action = "Rest Well Dry Run"
             if busy_name is not None:
-                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=build_main_keyboard())
+                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=self._main_keyboard())
                 return
             msg_id = self._safe_send(
                 f"{heard_prefix}🔄 Scanning open apps & temp files on {self.hostname} (Dry Run)...",
@@ -1168,7 +1460,7 @@ class KaboomRemoteController:
                 else:
                     self._busy_action = "Wake Up Dry Run"
             if busy_name is not None:
-                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=build_main_keyboard())
+                self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=self._main_keyboard())
                 return
             msg_id = self._safe_send(
                 f"{heard_prefix}🔄 Running KABOOM Wake Up Dry Run on {self.hostname}...",
@@ -1188,14 +1480,14 @@ class KaboomRemoteController:
         if action == "status":
             self._safe_send(
                 f"{heard_prefix}{self.build_status_text()}",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
         if action == "menu":
             self._safe_send(
                 f"{heard_prefix}{self.build_status_text()}\n\nChoose an action:",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
@@ -1203,7 +1495,7 @@ class KaboomRemoteController:
             f"{heard_prefix}🤔 Didn't recognize a KABOOM command yet.\n"
             f"Try saying \"{self.config.voice_assistant_name}, Rest Well\", \"Wake Up\", "
             "\"Status\", \"Preview Rest Well\", \"Preview Wake Up\", or \"Cancel\":",
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(),
         )
 
     def _handle_callback(self, cb: dict[str, Any]) -> None:
@@ -1214,14 +1506,14 @@ class KaboomRemoteController:
 
         if data == "show_status":
             self._safe_answer_cb(cb_id, "Status refreshed")
-            self._safe_edit(message_id, self.build_status_text(), reply_markup=build_main_keyboard())
+            self._safe_edit(message_id, self.build_status_text(), reply_markup=self._main_keyboard())
             return
 
         if data == "send_menu_new":
             self._safe_answer_cb(cb_id)
             self._safe_send(
                 self.build_status_text() + "\n\nChoose an action:",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
@@ -1253,7 +1545,7 @@ class KaboomRemoteController:
             self._safe_edit(
                 message_id,
                 self.build_status_text() + "\n\nChoose an action:",
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(),
             )
             return
 
@@ -1277,7 +1569,7 @@ class KaboomRemoteController:
                 self._pending_confirm_nonce = None
                 self._pending_confirm_expires = 0.0
             self._safe_answer_cb(cb_id, "Cancelled")
-            self._safe_edit(message_id, self.build_status_text(), reply_markup=build_main_keyboard())
+            self._safe_edit(message_id, self.build_status_text(), reply_markup=self._main_keyboard())
             return
 
         if data == "cancel_shutdown":
@@ -1341,7 +1633,7 @@ class KaboomRemoteController:
 
             if expired:
                 self._safe_answer_cb(cb_id, "Confirmation expired — tap Rest Well again.", show_alert=True)
-                self._safe_edit(message_id, self.build_status_text(), reply_markup=build_main_keyboard())
+                self._safe_edit(message_id, self.build_status_text(), reply_markup=self._main_keyboard())
                 return
             if busy_name is not None:
                 self._safe_answer_cb(cb_id, f"Busy running {busy_name}", show_alert=True)
@@ -1426,7 +1718,7 @@ class KaboomRemoteController:
             return
         self._safe_send(
             f"🟢 {self.hostname} is online!\n\n" + self.build_status_text(),
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(),
         )
 
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:
@@ -1440,6 +1732,13 @@ class KaboomRemoteController:
         while not stop.is_set() and not connected:
             try:
                 offset = self.flush_pending_updates()
+                if self._startup_hook is not None:
+                    try:
+                        url = self._startup_hook()
+                        if url:
+                            self.set_web_app_url(url)
+                    except Exception as exc:
+                        self.logger.warning("Startup WebApp tunnel hook failed: %s", exc)
                 try:
                     self.client.set_my_commands(
                         [
@@ -1452,6 +1751,17 @@ class KaboomRemoteController:
                     )
                 except TelegramAPIError:
                     pass
+                with self._state_lock:
+                    hud_url = self._web_app_url
+                if hud_url:
+                    try:
+                        self.client.set_chat_menu_button(
+                            chat_id=self.config.authorized_chat_id,
+                            text=f"🎤 {self.config.voice_assistant_name}",
+                            web_app_url=hud_url,
+                        )
+                    except TelegramAPIError:
+                        pass
                 self.send_startup_notification()
                 connected = True
                 if self._background_mode:

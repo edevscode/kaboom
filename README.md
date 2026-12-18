@@ -82,6 +82,12 @@ Verify what your PC is doing right from Telegram whenever you want — with **0%
 - **Show While Operating:** Say *"DeeDee, wake up and show me while doing it"* / *"pakita habang ginagawa"* to watch apps launch live, or toggle persistent mode with *"DeeDee, can you show while doing it?"* (ON) and *"DeeDee, stop live screen"* / *"wag na ipakita"* (OFF).
 - **Pure-Stdlib DPI-Aware Capture:** Uses Win32 GDI `StretchBlt` (`HALFTONE`, 1280px HD, `SetProcessDpiAwarenessContext`) + stdlib `zlib` PNG encoding strictly in memory (`screen.py`), detects locked/asleep desktops cleanly, and trims RAM back to idle afterwards.
 
+### One-Tap DeeDee Mini App / Phone Web HUD (`🎤 Open DeeDee HUD`)
+When `cloudflared` (Cloudflare Quick Tunnel) is available on your PC, `KABOOM-Remote` automatically hosts a localhost-only mobile HUD (`127.0.0.1`) tunneled over HTTPS and pins a permanent **`🎤 DeeDee`** button right inside your Telegram chat bar (`setChatMenuButton`) + top menu button:
+- **True 1-Tap Phone Voice Orb:** Tap once → phone mic listens immediately with a live audio meter and automatic silence detection (uses **Groq Whisper** when configured, or falls back automatically to your phone browser's built-in **Web Speech API** with zero API key needed!).
+- **Smooth Live Screen Card:** Built-in ~1.3s HD screen feed right above the voice orb, toggled on/off with one tap or automatically opened whenever you say *"show while doing it"*.
+- **Ironclad Security:** Localhost loopback only; every `/api/*` endpoint requires either Telegram's cryptographic HMAC-SHA256 `X-Telegram-Init-Data` signature matching your exact `authorized_user_id` or the per-boot 256-bit Bearer token passed in the private DM `#token=` fragment. Disable anytime with `--no-webapp`.
+
 ---
 
 ## Known Limitations (Honest Assessment)
@@ -170,6 +176,9 @@ KABOOM/
 │       ├── telegram.py           # Zero-dependency Keep-Alive HTTPS Telegram Bot API & file download client
 │       ├── voice.py              # Pluggable VoiceTranscriber & Groq Whisper HTTPS multipart client
 │       ├── screen.py             # Pure-Win32 DPI-aware in-memory PNG screen capture (zero deps)
+│       ├── tunnel.py             # Hidden BelowNormal cloudflared HTTPS quick-tunnel supervisor
+│       ├── webapp_ui.py          # Dark mobile DeeDee HUD HTML/CSS/JS (1-tap voice orb + live screen)
+│       ├── webapp.py             # Localhost-only HMAC/Bearer-authenticated API server for DeeDee HUD
 │       ├── intents.py            # Extensible English + Taglish "DeeDee" IntentPlan/ActionStep router
 │       ├── controller.py         # Single-owner auth, inline buttons, voice/text dispatch & hot-reload
 │       ├── autostart.py          # Delayed Windows Task Scheduler auto-start (+ conhost --headless)
@@ -193,7 +202,8 @@ KABOOM/
 │   ├── test_stage_cd.py          # Multi-window IDE, Chromium SNSS, Firefox mozLz4 & hybrid tests
 │   ├── test_remote.py            # Telegram auth, Keep-Alive, nonce confirm, live cancel & autostart tests
 │   ├── test_voice.py             # Groq Whisper STT, DeeDee English/Taglish intents, voice safety & hot-reload tests
-│   └── test_visual.py            # Win32 PNG encoder, multipart photo edit, visual intents & live monitor tests
+│   ├── test_visual.py            # Win32 PNG encoder, multipart photo edit, visual intents & live monitor tests
+│   └── test_webapp.py            # Telegram HMAC initData auth, loopback HUD API, voice upload & tunnel tests
 ├── dist/                         # Generated locally by build.ps1 (git-ignored)
 │   ├── KABOOM-RestWell.exe       # Standalone Rest Well executable
 │   ├── KABOOM-WakeUp.exe         # Standalone Wake Up executable

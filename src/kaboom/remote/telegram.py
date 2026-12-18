@@ -421,6 +421,33 @@ class TelegramClient:
     def set_my_commands(self, commands: list[dict[str, str]], timeout: float = 10.0) -> None:
         self._request("setMyCommands", payload={"commands": commands}, timeout=timeout, max_attempts=2)
 
+    def set_chat_menu_button(
+        self,
+        chat_id: int,
+        text: str,
+        web_app_url: str,
+        timeout: float = 10.0,
+    ) -> None:
+        """Pin a persistent 1-tap Mini App button right next to the Telegram chat input bar."""
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "menu_button": {
+                "type": "web_app",
+                "text": text[:32],
+                "web_app": {"url": web_app_url},
+            },
+        }
+        self._request("setChatMenuButton", payload=payload, timeout=timeout, max_attempts=2)
+
+    def clear_chat_menu_button(self, chat_id: int, timeout: float = 10.0) -> None:
+        """Restore default Telegram chat menu button when WebApp tunnel is disabled."""
+        self._request(
+            "setChatMenuButton",
+            payload={"chat_id": int(chat_id), "menu_button": {"type": "default"}},
+            timeout=timeout,
+            max_attempts=2,
+        )
+
     def get_file(self, file_id: str, timeout: float = 10.0) -> dict[str, Any]:
         """Resolve a Telegram file_id to its downloadable `file_path` metadata."""
         result = self._request("getFile", payload={"file_id": file_id}, timeout=timeout, max_attempts=3)
