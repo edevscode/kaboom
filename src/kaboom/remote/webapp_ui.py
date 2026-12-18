@@ -739,7 +739,7 @@ function startTurnRecording() {{
       "listening",
       "🎙️",
       "Taking your prompt...",
-      promptHasText ? "Keep talking to add • 15s silence finishes" : "Speak your prompt now"
+      promptHasText ? 'Say "that\'s all" to send now • or pause 15s' : 'Speak your prompt • say "that\'s all" when done'
     );
   }} else if (isPromptConfirm) {{
     setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
@@ -772,11 +772,14 @@ function startTurnRecording() {{
     return;
   }}
 
-  // Live reactive orb aura + smart silence auto-stop on persistent AnalyserNode
-  const speechThreshold = isStandby ? 0.012 : 0.008;
-  const silenceStopMs = isPromptCollect ? 1800 : 1250;
+  // Live reactive orb aura + smart silence auto-stop on persistent AnalyserNode.
+  // Require ~180ms of sustained close-up voice (>= 0.022 RMS) so ambient TV/fan hum
+  // never falsely triggers recording or resets the 15s prompt idle timer!
+  const speechThreshold = isStandby ? 0.020 : 0.022;
+  const silenceStopMs = isPromptCollect ? 1700 : 1250;
   if (micAnalyser && micMeterBuf) {{
     let silenceStart = 0;
+    let voiceFrames = 0;
     const tick = () => {{
       if (!isRecordingTurn || !micAnalyser) return;
       micAnalyser.getByteTimeDomainData(micMeterBuf);
@@ -786,19 +789,25 @@ function startTurnRecording() {{
         sum += v * v;
       }}
       const rms = Math.sqrt(sum / micMeterBuf.length);
-      const scale = 1 + Math.min(0.32, rms * 3.0);
+      const scale = 1 + Math.min(0.32, rms * 2.8);
       document.getElementById("orbAura").style.transform = "scale(" + scale.toFixed(2) + ")";
 
       const now = performance.now();
       if (rms > speechThreshold) {{
-        activeTurnHeardSpeech = true;
-        if (promptMode === "collecting") lastPromptSpeechTs = Date.now();
+        voiceFrames += 1;
+        if (voiceFrames >= 10) {{
+          activeTurnHeardSpeech = true;
+          if (promptMode === "collecting") lastPromptSpeechTs = Date.now();
+        }}
         silenceStart = 0;
-      }} else if (activeTurnHeardSpeech) {{
-        if (!silenceStart) silenceStart = now;
-        else if (now - silenceStart > silenceStopMs && activeRecorder && activeRecorder.state === "recording") {{
-          activeRecorder.stop();
-          return;
+      }} else {{
+        voiceFrames = Math.max(0, voiceFrames - 1);
+        if (activeTurnHeardSpeech) {{
+          if (!silenceStart) silenceStart = now;
+          else if (now - silenceStart > silenceStopMs && activeRecorder && activeRecorder.state === "recording") {{
+            activeRecorder.stop();
+            return;
+          }}
         }}
       }}
       silenceRaf = requestAnimationFrame(tick);
@@ -965,7 +974,7 @@ function handleTurnResult(data, wasStandby) {{
         "listening",
         "🎙️",
         "Taking your prompt...",
-        promptHasText ? "Keep talking • 15s silence asks to send" : "Speak your prompt now"
+        promptHasText ? 'Say "that\'s all" to send now • or pause 15s' : 'Speak your prompt • say "that\'s all" when done'
       );
     }} else if (promptMode === "confirming") {{
       setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
@@ -991,7 +1000,7 @@ setInterval(() => {{
       return;
     }}
     document.getElementById("stateSub").textContent =
-      "Prompt captured • asking in " + remSec + "s (keep talking to add)";
+      'Say "that\'s all" to send now • auto-asking in ' + remSec + "s";
     return;
   }}
 

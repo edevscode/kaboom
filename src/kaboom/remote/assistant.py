@@ -155,15 +155,15 @@ _ASK_PROMPT_RE = re.compile(
 )
 
 _CANCEL_PROMPT_RE = re.compile(
-    r"^(?:cancel(?:\s+(?:the\s+|this\s+)?prompt)?|never\s*mind|nevermind|stop(?:\s+prompt)?|abort|"
-    r"delete\s+(?:the\s+)?prompt|erase\s+(?:the\s+)?prompt|wag\s+na|huwag\s+na|hindi\s+na|skip)[\s,.!?]*$",
+    r"^(?:cancel(?:\s+(?:the\s+|this\s+)?prompt)?|never\s*mind|nevermind|stop(?:\s+(?:prompt|listening))?|abort|"
+    r"bye|bye[\s\-]+bye|goodbye|delete\s+(?:the\s+)?prompt|erase\s+(?:the\s+)?prompt|wag\s+na|huwag\s+na|hindi\s+na|skip)[\s,.!?]*$",
     re.IGNORECASE,
 )
 
 # Phrases during prompt_confirm ("Do you have anything else to add?") meaning "No, send it now!"
 _PROMPT_CONFIRM_SEND_RE = re.compile(
     r"^(?:no|nope|nah|none|nothing|nothing\s+else|no\s+more|no\s+thanks|no\s+thank\s+you|"
-    r"that'?s\s+all|that\s+is\s+all|all\s+good|i'?m\s+done|done|send|send\s+it|send\s+now|type\s+it|submit|"
+    r"that'?s\s+all|that\s+is\s+all|that'?s\s+it|that\s+is\s+it|all\s+good|i'?m\s+done|done|send|send\s+it|send\s+now|type\s+it|submit|"
     r"go\s+ahead|proceed|okay\s+na|ok\s+na|wala|wala\s+na|tapos\s+na|sige\s+send|oo\s+send|yes\s+send)(?:[\s,.!?]+.*)?$",
     re.IGNORECASE,
 )
@@ -175,9 +175,18 @@ _PROMPT_CONFIRM_ADD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Explicit finish shortcut while collecting prompt chunks
+# Explicit auto-confirm phrases while collecting prompt chunks (skips 15s idle & "anything else?" question!)
 _PROMPT_COLLECT_DONE_RE = re.compile(
-    r"^(?:that'?s\s+all|that\s+is\s+all|i'?m\s+done|all\s+done|done\s+prompt|finish\s+prompt|tapos\s+na|wala\s+na)[\s,.!?]*$",
+    r"^(?:that'?s\s+all|that\s+is\s+all|that'?s\s+it|that\s+is\s+it|i'?m\s+done|all\s+done|done|"
+    r"done\s+prompt|finish\s+prompt|send\s+it|send\s+now|submit|tapos\s+na|wala\s+na|okay\s+na|ok\s+na)"
+    r"(?:[\s,.!?]+(?:please|pls|deedee|didi|now|thanks|thank\s+you))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Trailing auto-confirm phrase at the end of a prompt sentence (e.g. "Hello, fix login bug, that's all")
+_PROMPT_TRAILING_DONE_RE = re.compile(
+    r"[\s,.;:!?-]+(?:that'?s\s+all|that\s+is\s+all|that'?s\s+it|that\s+is\s+it|tapos\s+na|wala\s+na|send\s+it\s+now|send\s+it)"
+    r"(?:[\s,.!?]+(?:please|pls|deedee|didi|now|thanks|thank\s+you))?[\s,.!?]*$",
     re.IGNORECASE,
 )
 
@@ -546,20 +555,24 @@ class DeeDeeAssistant:
                 )
 
             if multi_chunk_prompt:
+                # 1) Standalone auto-confirm ("that's all", "that's it", "done", "tapos na", "send it")
                 if _PROMPT_COLLECT_DONE_RE.match(clean_body or raw):
                     with self._lock:
-                        has_chunks = bool(self.memory.prompt_chunks)
-                        if has_chunks:
-                            self.memory.prompt_stage = "confirming"
-                    if has_chunks:
-                        reply = f"Do you have anything else to add to your prompt{who}?"
+                        full_prompt = " ".join(self.memory.prompt_chunks).strip()
+                        if full_prompt:
+                            self.memory.prompt_stage = "idle"
+                            self.memory.prompt_chunks.clear()
+                    if full_prompt:
+                        reply = f"Okay{who}, I will now type and send your prompt."
                         self._remember(raw, reply)
                         return AssistantTurnResult(
                             spoken_reply=reply,
-                            action="prompt_confirm",
-                            awake=True,
-                            prompt_mode="confirming",
-                            prompt_has_text=True,
+                            action="send_ai_prompt",
+                            params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": False},
+                            show_live=visual_mod,
+                            awake=not strict_keywords,
+                            prompt_mode="idle",
+                            prompt_has_text=False,
                         )
                     reply = f"I haven't heard your prompt yet{who}. Go ahead, or say cancel."
                     return AssistantTurnResult(
@@ -570,6 +583,30 @@ class DeeDeeAssistant:
                         prompt_mode="collecting",
                         prompt_has_text=False,
                     )
+
+                # 2) Trailing auto-confirm at end of sentence (e.g., "Hello, fix the bug, that's all" / "that's it")
+                m_trail = _PROMPT_TRAILING_DONE_RE.search(raw)
+                if m_trail:
+                    clean_head = _clean_prompt_value(raw[: m_trail.start()])
+                    with self._lock:
+                        if clean_head:
+                            self.memory.prompt_chunks.append(clean_head)
+                        full_prompt = " ".join(self.memory.prompt_chunks).strip()
+                        if full_prompt:
+                            self.memory.prompt_stage = "idle"
+                            self.memory.prompt_chunks.clear()
+                    if full_prompt:
+                        reply = f"Okay{who}, I will now type and send your prompt."
+                        self._remember(raw, reply)
+                        return AssistantTurnResult(
+                            spoken_reply=reply,
+                            action="send_ai_prompt",
+                            params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": False},
+                            show_live=visual_mod,
+                            awake=not strict_keywords,
+                            prompt_mode="idle",
+                            prompt_has_text=False,
+                        )
 
                 chunk = _clean_prompt_value(raw)
                 with self._lock:
@@ -762,13 +799,32 @@ class DeeDeeAssistant:
             if m:
                 prompt_val = _clean_prompt_value(m.group(1))
                 if prompt_val:
-                    # In multi-chunk HUD mode (without "open chat panel"), start collecting with this first chunk
-                    # so DeeDee waits 15s idle & asks "anything else to add?" before sending!
+                    # In multi-chunk HUD mode (without "open chat panel"):
+                    # If the user already ended with "that's all" / "that's it", auto-confirm immediately!
                     if multi_chunk_prompt and not should_open_panel:
+                        m_inline_done = _PROMPT_TRAILING_DONE_RE.search(prompt_val)
+                        if m_inline_done:
+                            stripped_prompt = _clean_prompt_value(prompt_val[: m_inline_done.start()])
+                            if stripped_prompt:
+                                with self._lock:
+                                    target_app = self.memory.last_app or "antigravity"
+                                    self.memory.prompt_stage = "idle"
+                                    self.memory.prompt_chunks.clear()
+                                reply = f"Okay{who}, I will now type and send your prompt."
+                                self._remember(raw, reply)
+                                return AssistantTurnResult(
+                                    spoken_reply=reply,
+                                    action="send_ai_prompt",
+                                    params={"prompt": stripped_prompt, "app": target_app, "submit": True, "open_panel": False},
+                                    show_live=visual_mod,
+                                    awake=not strict_keywords,
+                                    prompt_mode="idle",
+                                    prompt_has_text=False,
+                                )
                         with self._lock:
                             self.memory.prompt_stage = "collecting"
                             self.memory.prompt_chunks = [prompt_val]
-                        reply = f"Okay{who}, I'm taking your prompt. Keep talking or pause for 15 seconds when done."
+                        reply = f"Okay{who}, I'm taking your prompt. Say that's all when done, or pause for 15 seconds."
                         self._remember(raw, reply)
                         return AssistantTurnResult(
                             spoken_reply=reply,

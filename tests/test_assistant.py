@@ -621,6 +621,56 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertEqual(prompt_mock.call_args.args[0], "Hello fix the login bug")
             self.assertFalse(prompt_mock.call_args.kwargs["open_panel"])
 
+            # 6. Auto-confirm standalone "that's all" / "that's it" skips 15s wait & "anything else?"!
+            prompt_mock.reset_mock()
+            ctrl.handle_hud_command(
+                "type this prompt", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True, multi_chunk_prompt=True,
+            )
+            ctrl.handle_hud_command(
+                "Refactor the auth middleware", from_voice=True, require_wake_word=False,
+                defer_execution=True, strict_keywords=True, multi_chunk_prompt=True,
+            )
+            ac1 = ctrl.handle_hud_command(
+                "that's all", from_voice=True, require_wake_word=False,
+                defer_execution=True, strict_keywords=True, multi_chunk_prompt=True,
+            )
+            self.assertEqual(ac1["action"], "send_ai_prompt")
+            self.assertEqual(ac1["prompt_mode"], "idle")
+            self.assertTrue(ac1["pending_action_id"])
+            ctrl.execute_pending_hud_action(ac1["pending_action_id"])
+            prompt_mock.assert_called_once()
+            self.assertEqual(prompt_mock.call_args.args[0], "Refactor the auth middleware")
+
+            # 7. Trailing "that's it" at end of sentence strips the marker and auto-confirms immediately!
+            prompt_mock.reset_mock()
+            ctrl.handle_hud_command(
+                "type this prompt", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True, multi_chunk_prompt=True,
+            )
+            ac2 = ctrl.handle_hud_command(
+                "Add unit tests for login, that's it.", from_voice=True, require_wake_word=False,
+                defer_execution=True, strict_keywords=True, multi_chunk_prompt=True,
+            )
+            self.assertEqual(ac2["action"], "send_ai_prompt")
+            self.assertEqual(ac2["prompt_mode"], "idle")
+            self.assertTrue(ac2["pending_action_id"])
+            ctrl.execute_pending_hud_action(ac2["pending_action_id"])
+            prompt_mock.assert_called_once()
+            self.assertEqual(prompt_mock.call_args.args[0], "Add unit tests for login")
+
+            # 8. Inline "type this prompt hello, that's all" strips "that's all" and auto-confirms immediately!
+            prompt_mock.reset_mock()
+            ac3 = ctrl.handle_hud_command(
+                "type this prompt hello, that's all", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True, multi_chunk_prompt=True,
+            )
+            self.assertEqual(ac3["action"], "send_ai_prompt")
+            self.assertTrue(ac3["pending_action_id"])
+            ctrl.execute_pending_hud_action(ac3["pending_action_id"])
+            prompt_mock.assert_called_once()
+            self.assertEqual(prompt_mock.call_args.args[0], "hello")
+
 
 if __name__ == "__main__":
     unittest.main()
