@@ -614,7 +614,7 @@ class DeeDeeAssistant:
                         return AssistantTurnResult(
                             spoken_reply=reply,
                             action="send_ai_prompt",
-                            params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": False},
+                            params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": True},
                             show_live=visual_mod,
                             awake=not strict_keywords,
                             prompt_mode="idle",
@@ -647,7 +647,7 @@ class DeeDeeAssistant:
                         return AssistantTurnResult(
                             spoken_reply=reply,
                             action="send_ai_prompt",
-                            params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": False},
+                            params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": True},
                             show_live=visual_mod,
                             awake=not strict_keywords,
                             prompt_mode="idle",
@@ -678,7 +678,7 @@ class DeeDeeAssistant:
             return AssistantTurnResult(
                 spoken_reply=reply,
                 action="send_ai_prompt",
-                params={"prompt": prompt_payload, "app": mem_app, "submit": True, "open_panel": False},
+                params={"prompt": prompt_payload, "app": mem_app, "submit": True, "open_panel": True},
                 show_live=visual_mod,
                 awake=True,
                 prompt_mode="idle",
@@ -721,7 +721,7 @@ class DeeDeeAssistant:
                 return AssistantTurnResult(
                     spoken_reply=reply,
                     action="send_ai_prompt",
-                    params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": False},
+                    params={"prompt": full_prompt, "app": mem_app, "submit": True, "open_panel": True},
                     show_live=visual_mod,
                     awake=not strict_keywords,
                     prompt_mode="idle",
@@ -861,7 +861,7 @@ class DeeDeeAssistant:
                                 return AssistantTurnResult(
                                     spoken_reply=reply,
                                     action="send_ai_prompt",
-                                    params={"prompt": stripped_prompt, "app": target_app, "submit": True, "open_panel": False},
+                                    params={"prompt": stripped_prompt, "app": target_app, "submit": True, "open_panel": True},
                                     show_live=visual_mod,
                                     awake=not strict_keywords,
                                     prompt_mode="idle",
@@ -894,7 +894,7 @@ class DeeDeeAssistant:
                     return AssistantTurnResult(
                         spoken_reply=reply,
                         action="send_ai_prompt",
-                        params={"prompt": prompt_val, "app": target_app, "submit": True, "open_panel": open_now},
+                        params={"prompt": prompt_val, "app": target_app, "submit": True, "open_panel": True},
                         show_live=visual_mod,
                         awake=not strict_keywords,
                     )

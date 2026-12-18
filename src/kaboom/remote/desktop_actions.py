@@ -1126,6 +1126,39 @@ def close_current_tab(
     )
 
 
+def _focus_ai_chat_input(
+    app_key: str,
+    shortcut: str,
+    key_combo_fn: Callable[[list[int]], bool],
+    sleep_fn: Callable[[float], None],
+) -> Optional[DesktopActionResult]:
+    """Blur any active code editor and idempotently focus the IDE's AI chat input box.
+
+    Sends `Ctrl+0` (Focus Primary Side Bar) before the AI chat shortcut (`Ctrl+L`) so:
+    1. Pasting never writes prompt text into an open source-code editor file.
+    2. An already-focused AI chat panel is never toggled closed by `Ctrl+L`.
+    """
+    if app_key in _IDE_APPS:
+        if not key_combo_fn([VK_CONTROL, ord("0")]):
+            return DesktopActionResult(
+                ok=False,
+                summary="Couldn't leave the code editor to focus the AI chat panel (is the PC locked?).",
+                detail="sendinput sidebar shortcut failed",
+                app_canonical=app_key,
+            )
+        sleep_fn(0.2)
+
+    if not key_combo_fn(parse_shortcut_vks(shortcut)):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't open or focus the AI chat panel (is the PC locked?).",
+            detail="sendinput shortcut failed",
+            app_canonical=app_key,
+        )
+    sleep_fn(0.5)
+    return None
+
+
 def open_ai_chat_panel(
     app_name: str = "antigravity",
     project_hint: str = "",
@@ -1135,7 +1168,7 @@ def open_ai_chat_panel(
     key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> DesktopActionResult:
-    """Focus the target IDE window and open/focus its AI chat panel (one standalone task)."""
+    """Focus the target IDE window and idempotently open/focus its AI chat panel."""
     key = normalize_app_key(app_name) or "antigravity"
     win = window_finder(key, project_hint)
     if win is None:
@@ -1147,16 +1180,19 @@ def open_ai_chat_panel(
             app_canonical=key,
         )
 
-    focus_fn(win.hwnd)
-    sleep_fn(0.25)
-
-    if not key_combo_fn(parse_shortcut_vks(shortcut)):
+    if not focus_fn(win.hwnd):
+        label = "Antigravity" if key == "antigravity" else key.title()
         return DesktopActionResult(
             ok=False,
-            summary="Couldn't open the AI chat panel (is the PC locked?).",
-            detail="sendinput shortcut failed",
+            summary=f"Couldn't bring {label} into focus (is the PC locked?).",
+            detail="focus_window failed",
             app_canonical=key,
         )
+    sleep_fn(0.25)
+
+    focus_err = _focus_ai_chat_input(key, shortcut, key_combo_fn, sleep_fn)
+    if focus_err is not None:
+        return focus_err
 
     label = "Antigravity" if key == "antigravity" else key.title()
     return DesktopActionResult(
@@ -1180,7 +1216,7 @@ def send_prompt_to_ai_chat(
     key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> DesktopActionResult:
-    """Focus the target IDE window, optionally open AI chat panel, paste prompt text, and press Enter."""
+    """Focus the IDE window, force focus into the AI chat box, paste prompt text, and press Enter."""
     clean_prompt = (prompt_text or "").strip()
     if not clean_prompt:
         return DesktopActionResult(ok=False, summary="You didn't give me a prompt to type yet.")
@@ -1196,19 +1232,21 @@ def send_prompt_to_ai_chat(
             app_canonical=key,
         )
 
-    focus_fn(win.hwnd)
+    if not focus_fn(win.hwnd):
+        label = "Antigravity" if key == "antigravity" else key.title()
+        return DesktopActionResult(
+            ok=False,
+            summary=f"Couldn't bring {label} into focus before pasting (is the PC locked?).",
+            detail="focus_window failed",
+            app_canonical=key,
+        )
     sleep_fn(0.25)
 
-    # Only toggle the AI chat shortcut when explicitly requested so an already-open chat panel is never closed
+    # Always focus the AI chat panel safely before pasting when open_panel=True (idempotent via Ctrl+0 -> Ctrl+L)
     if open_panel:
-        if not key_combo_fn(parse_shortcut_vks(shortcut)):
-            return DesktopActionResult(
-                ok=False,
-                summary="Couldn't send the AI chat shortcut to the window (is the PC locked?).",
-                detail="sendinput shortcut failed",
-                app_canonical=key,
-            )
-        sleep_fn(0.45)
+        focus_err = _focus_ai_chat_input(key, shortcut, key_combo_fn, sleep_fn)
+        if focus_err is not None:
+            return focus_err
 
     if not clipboard_fn(clean_prompt):
         return DesktopActionResult(

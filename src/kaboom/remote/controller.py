@@ -598,7 +598,7 @@ class KaboomRemoteController:
                 "shortcut": self.config.ai_chat_shortcut,
                 "submit": submit,
             }
-            if self._send_ai_prompt_fn is send_prompt_to_ai_chat or not open_panel:
+            if self._send_ai_prompt_fn is send_prompt_to_ai_chat or "open_panel" in params:
                 kwargs["open_panel"] = open_panel
             res = self._send_ai_prompt_fn(prompt_txt, **kwargs)
             if res.ok:
@@ -2135,7 +2135,16 @@ class KaboomRemoteController:
             confirm_pending = bool(self._pending_confirm_nonce and now <= self._pending_confirm_expires)
             busy_action = self._busy_action
         turn = self._assistant.respond(text, confirm_pending=confirm_pending, busy_action=busy_action)
-        if turn.action in ("open_app", "open_project", "send_ai_prompt"):
+        if turn.action in (
+            "open_app",
+            "open_project",
+            "open_chat_panel",
+            "close_window",
+            "switch_window",
+            "switch_tab",
+            "close_tab",
+            "send_ai_prompt",
+        ):
             res = self._execute_desktop_assistant_action(turn.action, turn.params)
             if self._should_show_live_for_action(turn.show_live):
                 self.start_live_screen(label=f"⚡ {res.summary}", max_frames=min(8, self._live_max_frames))

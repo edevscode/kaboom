@@ -126,7 +126,59 @@ class TestDesktopActions(unittest.TestCase):
         self.assertTrue(res_prompt.ok)
         self.assertEqual(focused, [12345])
         self.assertEqual(pasted, ["Explain the login flow"])
-        self.assertEqual(combos, [[desk_mod.VK_CONTROL, ord("L")], [desk_mod.VK_CONTROL, ord("V")], [desk_mod.VK_RETURN]])
+        # Ctrl+0 leaves any open code file editor before Ctrl+L focuses AI chat -> never pastes into codebase!
+        self.assertEqual(
+            combos,
+            [
+                [desk_mod.VK_CONTROL, ord("0")],
+                [desk_mod.VK_CONTROL, ord("L")],
+                [desk_mod.VK_CONTROL, ord("V")],
+                [desk_mod.VK_RETURN],
+            ],
+        )
+
+        # Standalone open_ai_chat_panel also blurs editor/chat via Ctrl+0 before Ctrl+L (idempotent!)
+        chat_combos: list[list[int]] = []
+        res_chat = desk_mod.open_ai_chat_panel(
+            app_name="antigravity",
+            project_hint="trackqa",
+            shortcut="ctrl+l",
+            window_finder=lambda _app, _hint: fake_win,
+            focus_fn=lambda _hwnd: True,
+            key_combo_fn=lambda vks: (chat_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res_chat.ok)
+        self.assertEqual(
+            chat_combos,
+            [[desk_mod.VK_CONTROL, ord("0")], [desk_mod.VK_CONTROL, ord("L")]],
+        )
+
+        # Safety guard: if focus_fn OR Ctrl+0/Ctrl+L fails, clipboard & Ctrl+V MUST NEVER run (protects open code files!)
+        aborted_paste: list[str] = []
+        aborted_combos: list[list[int]] = []
+        res_focus_fail = desk_mod.send_prompt_to_ai_chat(
+            "Do not touch my code file",
+            window_finder=lambda _app, _hint: fake_win,
+            focus_fn=lambda _hwnd: False,
+            clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
+            key_combo_fn=lambda vks: (aborted_combos.append(vks) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_focus_fail.ok)
+        self.assertEqual(aborted_paste, [])
+        self.assertEqual(aborted_combos, [])
+
+        res_sidebar_fail = desk_mod.send_prompt_to_ai_chat(
+            "Do not touch my code file",
+            window_finder=lambda _app, _hint: fake_win,
+            focus_fn=lambda _hwnd: True,
+            clipboard_fn=lambda txt: (aborted_paste.append(txt) or True),
+            key_combo_fn=lambda vks: False,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_sidebar_fail.ok)
+        self.assertEqual(aborted_paste, [])
 
         # Missing Antigravity window returns clean guidance without crashing
         res_missing = desk_mod.send_prompt_to_ai_chat(
@@ -404,7 +456,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertTrue(t4a["expecting_long_speech"])
             self.assertIn("what's your prompt", t4a["spoken_reply"].lower())
 
-            # Task 4b: Dictated coding prompt -> Speak FIRST, then paste WITHOUT toggling Ctrl+L closed!
+            # Task 4b: Dictated coding prompt -> Speak FIRST, then ALWAYS focus chat panel (open_panel=True) cleanly!
             t4b = ctrl.handle_hud_command("Fix the login bug in auth.py", from_voice=True, defer_execution=True)
             self.assertEqual(t4b["action"], "send_ai_prompt")
             self.assertTrue(t4b["pending_action_id"])
@@ -413,7 +465,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertTrue(t4b_done["ok"])
             prompt_mock.assert_called_once()
             self.assertEqual(prompt_mock.call_args.args[0], "Fix the login bug in auth.py")
-            self.assertFalse(prompt_mock.call_args.kwargs["open_panel"])
+            self.assertTrue(prompt_mock.call_args.kwargs["open_panel"])
             self.assertIn("prompt has been sent", t4b_done["spoken_reply"].lower())
 
             # Cancel during awaiting_prompt clears prompt state cleanly
@@ -619,7 +671,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertTrue(p_exec["ok"])
             prompt_mock.assert_called_once()
             self.assertEqual(prompt_mock.call_args.args[0], "Hello fix the login bug")
-            self.assertFalse(prompt_mock.call_args.kwargs["open_panel"])
+            self.assertTrue(prompt_mock.call_args.kwargs["open_panel"])
 
             # 6. Auto-confirm standalone "that's all" / "that's it" skips 15s wait & "anything else?"!
             prompt_mock.reset_mock()
