@@ -134,17 +134,17 @@ _AI_PROMPT_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# Project folder patterns (including forgiving Whisper omissions like "can you the project folder named trackqa")
+# Project folder patterns (including forgiving Whisper omissions & commas like "open project folder, trackqa")
 _PROJECT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?:open|buksan|load|launch|can\s+you(?:\s+open)?)\s+(?:the\s+|my\s+)?(?:project\s+folder|project|folder|repo|repository)\s+"
-        r"(?:named|called|na)?\s*[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-\s]{0,44}?)[\"'`]?"
-        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
+        r"(?:open|buksan|load|launch|can\s+you(?:\s+open)?)\s+(?:the\s+|my\s+)?(?:project\s+folder|project|folder|repo|repository)[\s,:-]+"
+        r"(?:(?:named|called|na)[\s,:-]+)?[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-\s]{0,44}?)[\"'`]?"
+        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|entigravity|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?:open|buksan|load)\s+[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-]{1,36})[\"'`]?\s+(?:project\s+folder|project|folder|repo)"
-        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
+        r"(?:\s+(?:in|inside|on|sa)\s+(antigravity(?:\s+ide)?|entigravity|vs\s*code|vscode|cursor|windsurf|explorer))?(?:[\s,.!?]*)$",
         re.IGNORECASE,
     ),
 )
@@ -152,7 +152,7 @@ _PROJECT_PATTERNS: tuple[re.Pattern[str], ...] = (
 # Application launch patterns
 _OPEN_APP_RE = re.compile(
     r"\b(?:open|launch|start|buksan)\b\s+(?:up\s+)?(?:(a|an|another|new)\s+)?"
-    r"(antigravity(?:\s+ide)?|anti[\s\-]?gravity|vs\s*code|vscode|visual\s+studio\s+code|cursor|windsurf|"
+    r"(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|enti[\s\-]?gravity|vs\s*code|vscode|visual\s+studio\s+code|cursor|windsurf|"
     r"google\s+chrome|chrome|microsoft\s+edge|edge|firefox|notepad|windows\s+terminal|terminal|"
     r"file\s+explorer|explorer|spotify|discord)\b(?:\s+window)?",
     re.IGNORECASE,

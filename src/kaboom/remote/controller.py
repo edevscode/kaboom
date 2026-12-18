@@ -37,11 +37,13 @@ from kaboom.remote.telegram import TelegramAPIError, TelegramClient
 from kaboom.remote.tts import synthesize_wav_bytes
 from kaboom.remote.voice import (
     GroqWhisperTranscriber,
+    LocalWhisperTranscriber,
     MAX_VOICE_BYTES,
     MAX_VOICE_DURATION_SECONDS,
     VoiceTranscriber,
     VoiceTranscriptionError,
     filename_for_mime_type,
+    is_local_whisper_available,
 )
 from kaboom.shared.paths import get_default_log_dir, get_default_snapshot_path
 from kaboom.shared.snapshot import (
@@ -213,13 +215,12 @@ class KaboomRemoteController:
         self._web_app_url: Optional[str] = None
         if transcriber is not None:
             self._transcriber: Optional[VoiceTranscriber] = transcriber
-        elif config.groq_api_key:
-            self._transcriber = GroqWhisperTranscriber(
-                api_key=config.groq_api_key,
-                model=config.voice_model,
-            )
         else:
-            self._transcriber = None
+            self._transcriber = self._build_default_transcriber(
+                groq_api_key=config.groq_api_key,
+                voice_model=config.voice_model,
+            )
+        self.logger.info("Voice engine initialized: %s", self._voice_engine_label() or "none")
         self._intent_parser: IntentParser = intent_parser or RuleBasedIntentParser(
             assistant_name=config.voice_assistant_name
         )
@@ -247,6 +248,36 @@ class KaboomRemoteController:
         self._live_thread: Optional[threading.Thread] = None
         self._live_message_id: Optional[int] = None
         self._visual_monitor_enabled: bool = False
+
+    @staticmethod
+    def _build_default_transcriber(groq_api_key: str, voice_model: str) -> Optional[VoiceTranscriber]:
+        """Select optional Groq Whisper if configured, otherwise zero-API-key Local Whisper."""
+        if groq_api_key:
+            return GroqWhisperTranscriber(api_key=groq_api_key, model=voice_model)
+        if is_local_whisper_available():
+            return LocalWhisperTranscriber()
+        return None
+
+    def close_transcriber(self) -> None:
+        """Cleanly terminate any owned lazy local Whisper worker process."""
+        if self._custom_transcriber:
+            return
+        tx = self._transcriber
+        close_fn = getattr(tx, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    def _voice_engine_label(self) -> str:
+        if isinstance(self._transcriber, LocalWhisperTranscriber):
+            return "Local Whisper"
+        if isinstance(self._transcriber, GroqWhisperTranscriber):
+            return "Groq Whisper"
+        if self._transcriber is not None:
+            return "Voice Ready"
+        return ""
 
     def set_web_app_url(self, url: Optional[str]) -> None:
         """Register the live HTTPS Mini App URL shown on Telegram buttons."""
@@ -285,6 +316,7 @@ class KaboomRemoteController:
             "uptime": _format_uptime(),
             "busy_action": busy,
             "voice_ready": self._transcriber is not None,
+            "voice_engine": self._voice_engine_label(),
             "assistant_name": self.config.voice_assistant_name,
             "owner_name": self.config.owner_name,
             "greeting": self._assistant.build_greeting(),
@@ -319,8 +351,8 @@ class KaboomRemoteController:
         self._maybe_reload_voice_config()
         if self._transcriber is None:
             reply = (
-                "Voice listening needs your free Groq key set up once on your PC. "
-                "Run KABOOM-Remote with setup voice, and I will be able to hear you right away."
+                "Local voice recognition isn't installed on this PC yet. "
+                "Install faster-whisper in Python on your PC — no API key needed — and I will hear you right away."
             )
             self._set_hud_reply(reply)
             return {
@@ -670,10 +702,10 @@ class KaboomRemoteController:
         self.config.llm_model = fresh.llm_model
         self.config.ai_chat_shortcut = fresh.ai_chat_shortcut
         if not self._custom_transcriber:
-            self._transcriber = (
-                GroqWhisperTranscriber(api_key=fresh.groq_api_key, model=fresh.voice_model)
-                if fresh.groq_api_key
-                else None
+            self.close_transcriber()
+            self._transcriber = self._build_default_transcriber(
+                groq_api_key=fresh.groq_api_key,
+                voice_model=fresh.voice_model,
             )
         if not self._custom_intent_parser:
             self._intent_parser = RuleBasedIntentParser(assistant_name=fresh.voice_assistant_name)
@@ -725,10 +757,11 @@ class KaboomRemoteController:
             visual_on = self._visual_monitor_enabled
             live_active = self._live_thread is not None and self._live_thread.is_alive()
 
+        engine = self._voice_engine_label()
         voice_state = (
-            f"Ready ({self.config.voice_assistant_name} / Groq Whisper)"
-            if self._transcriber is not None
-            else f"Text ready (run --setup-voice for {self.config.voice_assistant_name} voice notes)"
+            f"Ready ({self.config.voice_assistant_name} / {engine})"
+            if self._transcriber is not None and engine
+            else f"Text ready (install faster-whisper or run --setup-voice for {self.config.voice_assistant_name} voice)"
         )
         monitor_state = (
             "LIVE NOW"

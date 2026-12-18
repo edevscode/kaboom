@@ -218,6 +218,13 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertNotIn("test-session-token-xyz", html)
         # Pure voice-first UI: no typing input box or chat log wall
         self.assertNotIn("<input", html)
+        # Mobile WebView regressions: single persistent mic stream + Web Audio decodeAudioData
+        self.assertIn("ensurePersistentMicStream", html)
+        self.assertIn("t.enabled = !muted", html)
+        self.assertIn("decodeAudioData", html)
+        self.assertIn("createBufferSource", html)
+        # Never auto-request microphone on status load before user's first orb tap
+        self.assertNotIn("startListening(true)", html)
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
 
         # Unauthenticated API calls strictly rejected (401)

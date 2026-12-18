@@ -459,45 +459,134 @@ class TestControllerVoiceAndDictation(unittest.TestCase):
         self.assertIn("Shutdown cancelled", client.edited_messages[-1]["text"])
 
     def test_text_dictation_and_hot_reload_without_restart(self) -> None:
-        # Start with voice notes disabled (no groq key yet)
+        # Start with voice notes disabled (no groq key and no local Whisper installed)
         self.cfg.groq_api_key = ""
         cfg_mod.save_remote_config_atomic(self.cfg, config_path=self.config_path)
 
         client = FakeVoiceTelegramClient()
-        ctrl = ctrl_mod.KaboomRemoteController(
-            config=self.cfg,
-            client=client,  # type: ignore[arg-type]
-            logger=self.logger,
-            snapshot_path=self.snapshot_path,
-            log_dir=self.tmp_dir,
-            use_global_escape=False,
-            hostname="TEST-PC",
-            config_path=self.config_path,
+        with mock.patch.object(ctrl_mod, "is_local_whisper_available", return_value=False):
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=self.cfg,
+                client=client,  # type: ignore[arg-type]
+                logger=self.logger,
+                snapshot_path=self.snapshot_path,
+                log_dir=self.tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                config_path=self.config_path,
+            )
+
+            # Text dictation works immediately even before --setup-voice
+            ctrl.handle_update(_make_text_update("DeeDee kamusta", update_id=1))
+            self.assertIn("TEST-PC", client.sent_messages[-1]["text"])
+
+            # Voice note before setup gives clear --setup-voice instructions
+            ctrl.handle_update(_make_voice_update(update_id=2))
+            self.assertIn("--setup-voice", client.sent_messages[-1]["text"])
+
+            # Simulate user running `--setup-voice` while background process stays alive
+            updated = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                groq_api_key=FAKE_GROQ_KEY,
+                voice_assistant_name="Jarvis",
+            )
+            cfg_mod.save_remote_config_atomic(updated, config_path=self.config_path)
+            # Ensure mtime advances deterministically on fast filesystems
+            future = time.time() + 2.0
+            os.utime(self.config_path, (future, future))
+
+            status = ctrl.build_status_text()
+            self.assertIn("Ready (Jarvis / Groq Whisper)", status)
+
+    def test_local_whisper_worker_lazy_reuse_and_auto_enable_without_groq_key(self) -> None:
+        spawn_calls: list[list[str]] = []
+
+        class _FakeWorkerProc:
+            def __init__(self, responses: list[str]) -> None:
+                self._responses = list(responses)
+                self._alive = True
+                self.written: list[str] = []
+                self.stdin = mock.Mock()
+                self.stdin.write.side_effect = self._on_write
+                self.stdout = mock.Mock()
+                self.stdout.readline.side_effect = self._on_readline
+
+            def _on_write(self, data: str) -> int:
+                self.written.append(data)
+                if '"quit"' in data:
+                    self._alive = False
+                return len(data)
+
+            def _on_readline(self) -> str:
+                return self._responses.pop(0) if self._responses else ""
+
+            def poll(self) -> Optional[int]:
+                return None if self._alive else 0
+
+            def terminate(self) -> None:
+                self._alive = False
+
+            def wait(self, timeout: float = 1.0) -> int:
+                self._alive = False
+                return 0
+
+            def kill(self) -> None:
+                self._alive = False
+
+        fake_proc = _FakeWorkerProc(
+            [
+                '{"ready": true}\n',
+                '{"ok": true, "text": "Hey DeeDee"}\n',
+                '{"ok": true, "text": "Open project folder trackqa"}\n',
+            ]
         )
 
-        # Text dictation works immediately even before --setup-voice
-        ctrl.handle_update(_make_text_update("DeeDee kamusta", update_id=1))
-        self.assertIn("TEST-PC", client.sent_messages[-1]["text"])
+        def _fake_popen(cmd: list[str], **kwargs: Any) -> Any:
+            spawn_calls.append(cmd)
+            return fake_proc
 
-        # Voice note before setup gives clear --setup-voice instructions
-        ctrl.handle_update(_make_voice_update(update_id=2))
-        self.assertIn("--setup-voice", client.sent_messages[-1]["text"])
-
-        # Simulate user running `--setup-voice` while background process stays alive
-        updated = cfg_mod.RemoteConfig(
-            bot_token=FAKE_BOT_TOKEN,
-            authorized_user_id=OWNER_UID,
-            authorized_chat_id=OWNER_CID,
-            groq_api_key=FAKE_GROQ_KEY,
-            voice_assistant_name="Jarvis",
+        tx = voice_mod.LocalWhisperTranscriber(
+            python_exe=r"C:\Python314\python.exe",
+            idle_timeout_seconds=60.0,
+            popen_factory=_fake_popen,
         )
-        cfg_mod.save_remote_config_atomic(updated, config_path=self.config_path)
-        # Ensure mtime advances deterministically on fast filesystems
-        future = time.time() + 2.0
-        os.utime(self.config_path, (future, future))
+        # Lazy: worker MUST NOT start until first audio clip arrives
+        self.assertEqual(len(spawn_calls), 0)
+        self.assertFalse(tx.is_worker_running)
 
-        status = ctrl.build_status_text()
-        self.assertIn("Ready (Jarvis / Groq Whisper)", status)
+        t1 = tx.transcribe(b"WEBM1", filename="voice.webm", prompt_hint="DeeDee")
+        t2 = tx.transcribe(b"WEBM2", filename="voice.webm", prompt_hint="trackqa")
+        self.assertEqual(t1, "Hey DeeDee")
+        self.assertEqual(t2, "Open project folder trackqa")
+        # Warm reuse: spawned ONLY once across both turns
+        self.assertEqual(len(spawn_calls), 1)
+        self.assertTrue(tx.is_worker_running)
+
+        tx.close()
+        self.assertFalse(tx.is_worker_running)
+        self.assertTrue(any('"quit"' in line for line in fake_proc.written))
+
+        # Controller automatically selects LocalWhisperTranscriber when groq_api_key == ""
+        self.cfg.groq_api_key = ""
+        client = FakeVoiceTelegramClient()
+        with mock.patch.object(ctrl_mod, "is_local_whisper_available", return_value=True):
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=self.cfg,
+                client=client,  # type: ignore[arg-type]
+                logger=self.logger,
+                snapshot_path=self.snapshot_path,
+                log_dir=self.tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+            )
+        self.assertIsInstance(ctrl._transcriber, voice_mod.LocalWhisperTranscriber)
+        hud_status = ctrl.get_hud_status_dict()
+        self.assertTrue(hud_status["voice_ready"])
+        self.assertEqual(hud_status["voice_engine"], "Local Whisper")
+        self.assertIn("Ready (DeeDee / Local Whisper)", ctrl.build_status_text())
+        ctrl.close_transcriber()
 
     def test_voice_setup_wizard_saves_verified_key_and_wake_name(self) -> None:
         self.cfg.groq_api_key = ""

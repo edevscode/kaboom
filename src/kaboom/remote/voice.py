@@ -1,22 +1,35 @@
 """Pluggable Speech-to-Text (STT) module for KABOOM - Remote voice commands.
 
-Uses pure Python stdlib HTTPS multipart upload (zero extra dependencies, zero idle RAM
-overhead) with Groq Whisper (`whisper-large-v3-turbo`) for fast, accurate English +
-Taglish voice note transcription. Designed around a clean `VoiceTranscriber` protocol so
-additional STT engines (e.g., Gemini or local whisper.cpp) can be plugged in cleanly.
+Supports two zero-bloat transcription engines behind a clean `VoiceTranscriber` protocol:
+1. `LocalWhisperTranscriber` (DEFAULT when `faster-whisper` is installed locally):
+   100% local, zero API keys, zero accounts, zero cloud uploads. Runs a lazy on-demand
+   low-priority background Python worker (`base` int8 via PyAV in-memory decoding) that
+   auto-unloads after 90 seconds of idle so PC RAM returns to ~10 MB.
+2. `GroqWhisperTranscriber` (optional cloud upgrade):
+   Pure Python stdlib HTTPS multipart upload (`whisper-large-v3-turbo`).
 """
 
 from __future__ import annotations
 
+import base64
 import http.client
+import importlib.util
 import json
+import os
+from pathlib import Path
 import secrets
+import shutil
 import ssl
+import subprocess
+import sys
+import threading
 import time
 from typing import Any, Callable, Optional, Protocol
 from urllib.parse import urlparse
 
 from kaboom.remote.config import DEFAULT_VOICE_MODEL, redact_token
+from kaboom.shared.paths import get_app_data_dir
+from kaboom.wakeup.restorer import _build_clean_child_env
 
 
 GROQ_API_BASE = "https://api.groq.com/openai/v1"
@@ -281,3 +294,405 @@ class GroqWhisperTranscriber:
                         pass
 
         raise VoiceTranscriptionError(self._scrub(f"Groq transcription network error: {last_err}"))
+
+
+# --- Zero-API-Key Local Faster-Whisper Worker (Lazy On-Demand + Idle Auto-Unload) ---
+
+DEFAULT_LOCAL_WHISPER_MODEL = "base"
+DEFAULT_LOCAL_WHISPER_IDLE_SECONDS = 90.0
+
+_LOCAL_WHISPER_WORKER_SCRIPT = r"""
+import base64
+import io
+import json
+import os
+import sys
+import wave
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+import av
+import numpy as np
+from faster_whisper import WhisperModel
+
+
+def _decode_audio_16k_mono(raw: bytes) -> np.ndarray:
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    chunks = []
+    try:
+        with av.open(io.BytesIO(raw), mode="r") as container:
+            stream = next((s for s in container.streams if s.type == "audio"), None)
+            if stream is None:
+                return np.zeros(0, dtype=np.float32)
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    chunks.append(resampled.to_ndarray().reshape(-1))
+            for resampled in resampler.resample(None):
+                chunks.append(resampled.to_ndarray().reshape(-1))
+    except Exception:
+        # Pure stdlib WAV fallback if container header is simple PCM WAV
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+            if sw == 2 and frames:
+                arr = np.frombuffer(frames, dtype=np.int16)
+                if ch > 1:
+                    arr = arr.reshape(-1, ch).mean(axis=1).astype(np.int16)
+                return arr.astype(np.float32) / 32768.0
+        raise
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32) / 32768.0
+
+
+def main() -> int:
+    model_name = os.environ.get("KABOOM_WHISPER_MODEL", "base")
+    model_dir = os.environ.get("KABOOM_WHISPER_MODEL_DIR", "")
+    if model_dir:
+        os.makedirs(model_dir, exist_ok=True)
+    kwargs = {"device": "cpu", "compute_type": "int8"}
+    if model_dir:
+        kwargs["download_root"] = model_dir
+    try:
+        model = WhisperModel(model_name, local_files_only=True, **kwargs)
+    except Exception:
+        model = WhisperModel(model_name, local_files_only=False, **kwargs)
+
+    sys.stdout.write(json.dumps({"ready": True}) + "\n")
+    sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if req.get("cmd") == "quit":
+                break
+            raw = base64.b64decode(req["audio_b64"])
+            prompt = str(req.get("prompt") or "")[:240]
+            audio_arr = _decode_audio_16k_mono(raw)
+            if audio_arr.size < 400:
+                text = ""
+            else:
+                segs, _ = model.transcribe(
+                    audio_arr,
+                    language="en",
+                    beam_size=1,
+                    vad_filter=True,
+                    initial_prompt=prompt or None,
+                )
+                text = " ".join(s.text.strip() for s in segs).strip()
+            sys.stdout.write(json.dumps({"ok": True, "text": text}, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def get_default_whisper_model_dir() -> Path:
+    """Return local cache directory for faster-whisper models (%LOCALAPPDATA%\\KABOOM\\models)."""
+    return get_app_data_dir() / "models"
+
+
+def find_host_python_executable() -> Optional[str]:
+    """Locate a real host `python.exe` usable even when running inside frozen KABOOM-Remote.exe."""
+    if not getattr(sys, "frozen", False):
+        exe = Path(sys.executable)
+        if exe.name.lower() == "pythonw.exe":
+            sibling = exe.with_name("python.exe")
+            if sibling.is_file():
+                return str(sibling)
+        if exe.is_file():
+            return str(exe)
+
+    candidates: list[Path] = []
+    which_py = shutil.which("python")
+    if which_py:
+        p = Path(which_py)
+        # Deprioritize Microsoft Store alias stub if a real Python exists
+        if "windowsapps" not in str(p).lower():
+            candidates.append(p)
+
+    local_py_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Python"
+    for root in (local_py_root, Path("C:\\"), Path(os.environ.get("ProgramFiles", r"C:\Program Files"))):
+        if not root.is_dir():
+            continue
+        try:
+            for child in sorted(root.glob("Python*"), reverse=True):
+                cand = child / "python.exe"
+                if cand.is_file():
+                    candidates.append(cand)
+        except OSError:
+            continue
+
+    if which_py and Path(which_py) not in candidates:
+        candidates.append(Path(which_py))
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+_LOCAL_WHISPER_CACHE_LOCK = threading.Lock()
+_LOCAL_WHISPER_AVAILABLE_CACHE: Optional[bool] = None
+_LOCAL_WHISPER_PYTHON_CACHE: Optional[str] = None
+
+
+def is_local_whisper_available(force_refresh: bool = False) -> bool:
+    """Return True if local `faster_whisper` + `av` + `numpy` are available on this PC."""
+    global _LOCAL_WHISPER_AVAILABLE_CACHE, _LOCAL_WHISPER_PYTHON_CACHE
+    with _LOCAL_WHISPER_CACHE_LOCK:
+        if not force_refresh and _LOCAL_WHISPER_AVAILABLE_CACHE is not None:
+            return _LOCAL_WHISPER_AVAILABLE_CACHE
+
+        py_exe = find_host_python_executable()
+        if not py_exe:
+            _LOCAL_WHISPER_AVAILABLE_CACHE = False
+            _LOCAL_WHISPER_PYTHON_CACHE = None
+            return False
+
+        # Fast in-process check when running unfrozen in the same interpreter
+        if not getattr(sys, "frozen", False):
+            ok = all(
+                importlib.util.find_spec(mod) is not None
+                for mod in ("faster_whisper", "av", "numpy")
+            )
+            _LOCAL_WHISPER_AVAILABLE_CACHE = ok
+            _LOCAL_WHISPER_PYTHON_CACHE = py_exe if ok else None
+            return ok
+
+        # Frozen KABOOM-Remote.exe: probe host python.exe once with clean env (no _PYI_*)
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            res = subprocess.run(
+                [
+                    py_exe,
+                    "-c",
+                    "import importlib.util, sys; "
+                    "sys.exit(0 if all(importlib.util.find_spec(m) for m in ('faster_whisper','av','numpy')) else 1)",
+                ],
+                capture_output=True,
+                timeout=8.0,
+                check=False,
+                env=_build_clean_child_env(),
+                creationflags=creation_flags,
+            )
+            ok = res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+
+        _LOCAL_WHISPER_AVAILABLE_CACHE = ok
+        _LOCAL_WHISPER_PYTHON_CACHE = py_exe if ok else None
+        return ok
+
+
+class LocalWhisperTranscriber:
+    """100% local, zero-API-key speech-to-text backed by lazy on-demand `faster-whisper`.
+
+    Spawns a hidden low-priority host `python.exe` worker only when the first audio clip
+    arrives, keeps the model warm across back-and-forth conversation turns (~1–2s/turn),
+    and automatically terminates the worker after `idle_timeout_seconds` (default 90s) so
+    background RAM returns to ~10 MB.
+    """
+
+    engine_label = "Local Whisper"
+
+    def __init__(
+        self,
+        model_name: str = DEFAULT_LOCAL_WHISPER_MODEL,
+        model_dir: Optional[Path] = None,
+        idle_timeout_seconds: float = DEFAULT_LOCAL_WHISPER_IDLE_SECONDS,
+        python_exe: Optional[str] = None,
+        startup_timeout: float = 45.0,
+        popen_factory: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self._model_name = (model_name or DEFAULT_LOCAL_WHISPER_MODEL).strip()
+        self._model_dir = Path(model_dir) if model_dir is not None else get_default_whisper_model_dir()
+        self._idle_timeout = max(5.0, float(idle_timeout_seconds))
+        self._python_exe = python_exe
+        self._startup_timeout = max(5.0, float(startup_timeout))
+        self._popen_factory = popen_factory or subprocess.Popen
+
+        self._lock = threading.Lock()
+        self._proc: Optional[Any] = None
+        self._idle_timer: Optional[threading.Timer] = None
+
+    def _cancel_idle_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle_timer_locked(self) -> None:
+        self._cancel_idle_timer_locked()
+        timer = threading.Timer(self._idle_timeout, self._on_idle_timeout)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _on_idle_timeout(self) -> None:
+        self.close()
+
+    def _terminate_proc_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if getattr(proc, "stdin", None) is not None:
+                try:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _ensure_worker_locked(self) -> Any:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+
+        self._terminate_proc_locked()
+        py_exe = self._python_exe or find_host_python_executable()
+        if not py_exe:
+            raise VoiceTranscriptionError("Local Python interpreter not found for local Whisper.")
+
+        env = _build_clean_child_env()
+        env["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        env["KABOOM_WHISPER_MODEL"] = self._model_name
+        env["KABOOM_WHISPER_MODEL_DIR"] = str(self._model_dir)
+
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+            subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000
+        )
+
+        try:
+            proc = self._popen_factory(
+                [py_exe, "-u", "-c", _LOCAL_WHISPER_WORKER_SCRIPT],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                creationflags=creation_flags,
+            )
+        except OSError as exc:
+            raise VoiceTranscriptionError(f"Could not start local Whisper worker: {exc}") from None
+
+        ready_line = ""
+        try:
+            ready_line = proc.stdout.readline() if proc.stdout is not None else ""
+        except OSError as exc:
+            self._proc = proc
+            self._terminate_proc_locked()
+            raise VoiceTranscriptionError(f"Local Whisper worker failed during startup: {exc}") from None
+
+        try:
+            ready_obj = json.loads(ready_line) if ready_line else {}
+        except json.JSONDecodeError:
+            ready_obj = {}
+
+        if not isinstance(ready_obj, dict) or not ready_obj.get("ready"):
+            self._proc = proc
+            self._terminate_proc_locked()
+            raise VoiceTranscriptionError("Local Whisper worker did not initialize cleanly.")
+
+        self._proc = proc
+        return proc
+
+    def transcribe(
+        self,
+        audio_bytes: bytes,
+        filename: str = "voice.webm",
+        mime_type: str = "audio/webm",
+        prompt_hint: str = "",
+    ) -> str:
+        """Transcribe audio bytes locally using faster-whisper with automatic idle unload."""
+        if not audio_bytes:
+            raise VoiceTranscriptionError("Voice message is empty.")
+        if len(audio_bytes) > MAX_VOICE_BYTES:
+            raise VoiceTranscriptionError("Voice message exceeds maximum supported size (5 MB).")
+
+        payload = json.dumps(
+            {
+                "audio_b64": base64.b64encode(audio_bytes).decode("ascii"),
+                "filename": filename,
+                "prompt": (prompt_hint or "")[:240],
+            },
+            ensure_ascii=False,
+        )
+
+        with self._lock:
+            self._cancel_idle_timer_locked()
+            try:
+                proc = self._ensure_worker_locked()
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(payload + "\n")
+                proc.stdin.flush()
+                raw_resp = proc.stdout.readline()
+            except VoiceTranscriptionError:
+                raise
+            except (OSError, BrokenPipeError, ValueError) as exc:
+                self._terminate_proc_locked()
+                raise VoiceTranscriptionError(f"Local Whisper worker error: {exc}") from None
+
+            if not raw_resp:
+                self._terminate_proc_locked()
+                raise VoiceTranscriptionError("Local Whisper worker exited unexpectedly.")
+
+            try:
+                resp = json.loads(raw_resp)
+            except json.JSONDecodeError as exc:
+                self._terminate_proc_locked()
+                raise VoiceTranscriptionError(f"Invalid response from local Whisper worker ({exc}).") from None
+
+            self._arm_idle_timer_locked()
+
+            if not isinstance(resp, dict) or not resp.get("ok"):
+                err = str(resp.get("error") or "Local transcription failed") if isinstance(resp, dict) else "Local transcription failed"
+                raise VoiceTranscriptionError(f"Local Whisper error: {err}")
+
+            return str(resp.get("text") or "").strip()
+
+    @property
+    def is_worker_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def close(self) -> None:
+        """Immediately stop the local Whisper worker and cancel any pending idle timer."""
+        with self._lock:
+            self._cancel_idle_timer_locked()
+            self._terminate_proc_locked()

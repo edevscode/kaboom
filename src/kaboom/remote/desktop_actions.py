@@ -52,6 +52,8 @@ _APP_ALIASES: dict[str, str] = {
     "antigravity ide": "antigravity",
     "anti gravity": "antigravity",
     "anti-gravity": "antigravity",
+    "entigravity": "antigravity",
+    "enti gravity": "antigravity",
     "ide": "antigravity",
     "vscode": "vscode",
     "vs code": "vscode",

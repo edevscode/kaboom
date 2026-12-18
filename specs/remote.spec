@@ -31,6 +31,12 @@ COMMON_EXCLUDES = [
     "flask",
     "streamlit",
     "fastapi",
+    "faster_whisper",
+    "ctranslate2",
+    "onnxruntime",
+    "av",
+    "huggingface_hub",
+    "tokenizers",
 ]
 
 a = Analysis(

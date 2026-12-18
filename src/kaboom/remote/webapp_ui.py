@@ -1,11 +1,18 @@
 """Pure Voice-First Mobile Assistant UI for DeeDee (KABOOM - Remote).
 
-Designed like a true conversational voice assistant (zero chat walls, zero typing input):
-- Standby -> Call "DeeDee" (wake chime + spoken greeting) -> Active back-and-forth
-  conversation (audible server `/api/tts` WAV voice with browser SpeechSynthesis fallback,
-  echo-safe mic pause while speaking) -> Return to Standby on goodbye ("That's all" /
-  "Bye DeeDee") or automatic 30s idle timeout (+ 90s deep mic release to save battery).
-- Optional on-demand Live PC Screen card (`👁️ Live` pill or voice "show while doing it").
+Designed for rock-solid Android & iOS Telegram WebView voice interaction:
+- ZERO repeated microphone permission popups: calls `getUserMedia()` ONCE on the user's
+  first orb tap, keeps that single `MediaStream` + `AnalyserNode` open across turns, and
+  simply mutes/unmutes `track.enabled` while thinking or speaking (never stopping &
+  re-requesting mic permission between turns!).
+- GUARANTEED audible voice on mobile WebViews: unlocks ONE persistent Web Audio
+  `AudioContext` synchronously inside the user's first tap, then decodes & plays server
+  `/api/tts` WAV audio via `decodeAudioData()` -> `AudioBufferSourceNode` (which stays
+  permanently unlocked even after async `fetch()` calls, unlike `<audio>.play()`).
+- Pure Voice-First flow (zero typing input, zero chat wall):
+  Tap orb once -> DeeDee greets you aloud -> continuous back-and-forth voice requests ->
+  say "That's all" / "Bye DeeDee" (or 30s idle) -> quiet Standby listening for "DeeDee"
+  on the SAME open mic stream -> 90s deep standby idle releases mic cleanly.
 """
 
 from __future__ import annotations
@@ -122,7 +129,7 @@ def render_deedee_hud_html(assistant_name: str = "DeeDee") -> str:
   .aura {{
     position: absolute; inset: -16px; border-radius: 50%;
     background: radial-gradient(circle, rgba(99,102,241,0.22), transparent 68%);
-    transition: transform 0.14s ease, background 0.35s ease; pointer-events: none;
+    transition: transform 0.12s ease, background 0.35s ease; pointer-events: none;
   }}
   .ring {{
     position: absolute; inset: 10px; border-radius: 50%;
@@ -162,11 +169,11 @@ def render_deedee_hud_html(assistant_name: str = "DeeDee") -> str:
     background: radial-gradient(circle at 35% 30%, #22c55e, #047857 78%);
     box-shadow: 0 0 54px rgba(34,197,94,0.52), inset 0 0 0 2px rgba(255,255,255,0.42);
   }}
-  /* Stopped / Mic Off */
+  /* Stopped / Ready to tap */
+  .orb-wrap.stopped .ring {{ animation: breathe 3.4s ease-in-out infinite; border-color: rgba(99,102,241,0.35); }}
   .orb-wrap.stopped .orb {{
-    background: radial-gradient(circle at 35% 30%, #1d2433, #0b0f18 75%);
-    box-shadow: 0 10px 30px rgba(0,0,0,0.55), inset 0 0 0 2px rgba(255,255,255,0.14);
-    opacity: 0.85;
+    background: radial-gradient(circle at 35% 30%, #253358, #0e1424 75%);
+    box-shadow: 0 12px 36px rgba(0,0,0,0.6), inset 0 0 0 2px rgba(99,102,241,0.45);
   }}
 
   @keyframes breathe {{
@@ -237,17 +244,17 @@ def render_deedee_hud_html(assistant_name: str = "DeeDee") -> str:
   </div>
 
   <div class="stage">
-    <div id="orbWrap" class="orb-wrap standby">
+    <div id="orbWrap" class="orb-wrap stopped">
       <div id="orbAura" class="aura"></div>
       <div id="orbRing" class="ring"></div>
-      <button id="orbBtn" class="orb" onclick="onOrbTap()" aria-label="Voice control for {safe_name}">🎙️</button>
+      <button id="orbBtn" class="orb" onclick="onOrbTap()" aria-label="Talk with {safe_name}">🎙️</button>
     </div>
-    <div id="stateTitle" class="state-title">Connecting...</div>
-    <div id="stateSub" class="state-sub">Call "{safe_name}" to start talking</div>
+    <div id="stateTitle" class="state-title">Tap orb to talk with {safe_name}</div>
+    <div id="stateSub" class="state-sub">1 tap unlocks voice &amp; audio (make sure media volume is up)</div>
   </div>
 
   <div class="footer">
-    <button id="modeBtn" class="foot-btn primary" onclick="toggleMicPower()">⏹️ Stop Mic</button>
+    <button id="modeBtn" class="foot-btn primary" onclick="toggleMicPower()">🎤 Start Voice</button>
   </div>
 </div>
 
@@ -284,25 +291,31 @@ const AWAKE_IDLE_MS = 30000;    // 30s quiet while awake -> return to standby
 const STANDBY_IDLE_MS = 90000;  // 90s quiet in standby -> release mic cleanly
 
 let assistantName = "{safe_name}";
+let serverGreeting = "Hi! I'm {safe_name}. How are you? How may I help you?";
 let voiceReadyServer = false;
-let sessionMode = "standby";
-let audioUnlocked = false;
-let micActive = false;
+let sessionMode = "stopped";
+let isRecordingTurn = false;
 let isSpeaking = false;
 let isThinking = false;
+let isStartingSession = false;
 let lastActivityTs = Date.now();
-let startedOnce = false;
 
-// Media & audio handles
+// Single persistent Web Audio context (permanently unlocked on 1st user tap -> guaranteed audible!)
+let playbackAudioCtx = null;
+let activeAudioSource = null;
+let speakFinishTimer = null;
+let lastTtsUrl = null;
+
+// Single persistent microphone stream (acquired ONCE -> ZERO repeat permission popups!)
+let persistentStream = null;
+let micAnalyser = null;
+let micSourceNode = null;
+let micMeterBuf = null;
 let activeRecorder = null;
-let activeStream = null;
-let activeAudioCtx = null;
-let activeSpeechRec = null;
-let chimeCtx = null;
+let activeTurnHeardSpeech = false;
 let silenceRaf = null;
 let recordTimeout = null;
 let resumeTimer = null;
-let lastTtsUrl = null;
 
 // Live screen handles
 let liveScreenOn = false;
@@ -317,69 +330,145 @@ function setVisualState(cls, icon, title, sub) {{
   document.getElementById("stateTitle").textContent = title;
   if (sub !== undefined) document.getElementById("stateSub").textContent = sub;
   const mBtn = document.getElementById("modeBtn");
-  mBtn.textContent = (sessionMode === "stopped") ? "🎤 Start Mic" : "⏹️ Stop Mic";
+  mBtn.textContent = (sessionMode === "stopped") ? "🎤 Start Voice" : "⏹️ Stop Mic";
+}}
+
+function unlockWebAudio() {{
+  try {{
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!playbackAudioCtx) {{
+      playbackAudioCtx = new Ctx();
+    }}
+    if (playbackAudioCtx.state === "suspended") {{
+      playbackAudioCtx.resume().catch(() => {{}});
+    }}
+    // Play a 1-sample silent buffer synchronously inside tap gesture to permanently unlock mobile WebView audio
+    const silentBuf = playbackAudioCtx.createBuffer(1, 1, 22050);
+    const silentSrc = playbackAudioCtx.createBufferSource();
+    silentSrc.buffer = silentBuf;
+    silentSrc.connect(playbackAudioCtx.destination);
+    silentSrc.start(0);
+    return playbackAudioCtx;
+  }} catch (_) {{
+    return null;
+  }}
 }}
 
 function playChime(type) {{
   try {{
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return;
-    if (!chimeCtx) chimeCtx = new Ctx();
-    if (chimeCtx.state === "suspended") chimeCtx.resume();
-    const now = chimeCtx.currentTime;
+    const ctx = playbackAudioCtx || unlockWebAudio();
+    if (!ctx) return;
+    if (ctx.state === "suspended") ctx.resume().catch(() => {{}});
+    const now = ctx.currentTime + 0.01;
     const notes = type === "wake" ? [523.25, 659.25] : [523.25, 392.0];
     notes.forEach((freq, idx) => {{
-      const osc = chimeCtx.createOscillator();
-      const gain = chimeCtx.createGain();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
       osc.type = "sine";
       osc.frequency.setValueAtTime(freq, now + idx * 0.11);
       gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
-      gain.gain.exponentialRampToValueAtTime(0.11, now + idx * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.14, now + idx * 0.11 + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.18);
       osc.connect(gain);
-      gain.connect(chimeCtx.destination);
+      gain.connect(ctx.destination);
       osc.start(now + idx * 0.11);
       osc.stop(now + idx * 0.11 + 0.2);
     }});
   }} catch (_) {{}}
 }}
 
-function unlockMobileAudio() {{
-  if (audioUnlocked) return;
-  audioUnlocked = true;
+function setMicTracksMuted(muted) {{
+  if (!persistentStream) return;
   try {{
-    const player = document.getElementById("ttsPlayer");
-    // Tiny silent WAV unlock for iOS/Android autoplay policy on first gesture
-    player.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-    player.play().catch(() => {{}});
-  }} catch (_) {{}}
-  try {{
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (Ctx && !chimeCtx) chimeCtx = new Ctx();
-    if (chimeCtx && chimeCtx.state === "suspended") chimeCtx.resume();
+    persistentStream.getAudioTracks().forEach(t => {{
+      t.enabled = !muted;
+    }});
   }} catch (_) {{}}
 }}
 
-function cleanupMic() {{
-  micActive = false;
+function hasLivePersistentMic() {{
+  if (!persistentStream) return false;
+  const tracks = persistentStream.getAudioTracks();
+  return tracks.length > 0 && tracks.some(t => t.readyState === "live");
+}}
+
+async function ensurePersistentMicStream() {{
+  if (hasLivePersistentMic()) {{
+    return persistentStream;
+  }}
+  releasePersistentMic();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+    throw new Error("Microphone unavailable in this WebView");
+  }}
+  const stream = await navigator.mediaDevices.getUserMedia({{
+    audio: {{
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    }}
+  }});
+  persistentStream = stream;
+
+  // Bind ONE persistent analyser onto the same unlocked AudioContext (zero leak!)
+  try {{
+    const ctx = playbackAudioCtx || unlockWebAudio();
+    if (ctx) {{
+      micSourceNode = ctx.createMediaStreamSource(stream);
+      micAnalyser = ctx.createAnalyser();
+      micAnalyser.fftSize = 512;
+      micSourceNode.connect(micAnalyser);
+      micMeterBuf = new Uint8Array(micAnalyser.fftSize);
+    }}
+  }} catch (_) {{
+    micAnalyser = null;
+  }}
+  return stream;
+}}
+
+function stopCurrentRecorder(discard) {{
+  isRecordingTurn = false;
   if (silenceRaf) {{ cancelAnimationFrame(silenceRaf); silenceRaf = null; }}
   if (recordTimeout) {{ clearTimeout(recordTimeout); recordTimeout = null; }}
   if (resumeTimer) {{ clearTimeout(resumeTimer); resumeTimer = null; }}
-  if (activeAudioCtx) {{ try {{ activeAudioCtx.close(); }} catch (_) {{}} activeAudioCtx = null; }}
-  if (activeStream) {{
-    try {{ activeStream.getTracks().forEach(t => t.stop()); }} catch (_) {{}}
-    activeStream = null;
-  }}
-  if (activeSpeechRec) {{
-    try {{ activeSpeechRec.onend = null; activeSpeechRec.onerror = null; activeSpeechRec.stop(); }} catch (_) {{}}
-    activeSpeechRec = null;
-  }}
+  const rec = activeRecorder;
   activeRecorder = null;
+  if (rec) {{
+    if (discard) {{
+      rec.ondataavailable = null;
+      rec.onstop = null;
+    }}
+    try {{
+      if (rec.state === "recording") rec.stop();
+    }} catch (_) {{}}
+  }}
+  // Pause mic tracks cleanly WITHOUT closing stream (zero repeat permission popups!)
+  setMicTracksMuted(true);
   document.getElementById("orbAura").style.transform = "scale(1)";
+}}
+
+function releasePersistentMic() {{
+  stopCurrentRecorder(true);
+  if (micSourceNode) {{
+    try {{ micSourceNode.disconnect(); }} catch (_) {{}}
+    micSourceNode = null;
+  }}
+  micAnalyser = null;
+  micMeterBuf = null;
+  if (persistentStream) {{
+    try {{ persistentStream.getTracks().forEach(t => t.stop()); }} catch (_) {{}}
+    persistentStream = null;
+  }}
 }}
 
 function stopSpeaking() {{
   isSpeaking = false;
+  if (speakFinishTimer) {{ clearTimeout(speakFinishTimer); speakFinishTimer = null; }}
+  if (activeAudioSource) {{
+    try {{ activeAudioSource.onended = null; activeAudioSource.stop(); }} catch (_) {{}}
+    try {{ activeAudioSource.disconnect(); }} catch (_) {{}}
+    activeAudioSource = null;
+  }}
   const player = document.getElementById("ttsPlayer");
   try {{ player.pause(); player.currentTime = 0; }} catch (_) {{}}
   if (window.speechSynthesis) {{
@@ -394,7 +483,7 @@ async function speakAloud(text, onDone) {{
     return;
   }}
 
-  cleanupMic();
+  stopCurrentRecorder(true);
   stopSpeaking();
   isSpeaking = true;
   setVisualState("speaking", "🔊", assistantName + " is speaking", "Tap orb to interrupt");
@@ -403,20 +492,48 @@ async function speakAloud(text, onDone) {{
   const finish = () => {{
     if (finished) return;
     finished = true;
+    if (speakFinishTimer) {{ clearTimeout(speakFinishTimer); speakFinishTimer = null; }}
+    activeAudioSource = null;
     isSpeaking = false;
     lastActivityTs = Date.now();
     if (onDone) onDone();
   }};
 
-  // Primary: server-synthesized Windows Zira WAV (works 100% reliably inside Telegram WebView!)
+  // Primary: Server WAV decoded & played through gesture-unlocked Web Audio AudioContext
+  // (Stays 100% audible inside Android & iOS Telegram WebViews even after async fetch()!)
   try {{
     const res = await fetch("/api/tts", {{
       method: "POST",
       headers: authHeaders({{ "Content-Type": "application/json" }}),
       body: JSON.stringify({{ text: clean }})
     }});
-    if (res.ok) {{
-      const blob = await res.blob();
+    if (res.ok && isSpeaking) {{
+      const arrBuf = await res.arrayBuffer();
+      if (!isSpeaking) return;
+
+      const ctx = playbackAudioCtx || unlockWebAudio();
+      if (ctx) {{
+        if (ctx.state === "suspended") {{
+          await ctx.resume().catch(() => {{}});
+        }}
+        const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+        if (!isSpeaking) return;
+        const src = ctx.createBufferSource();
+        const gain = ctx.createGain();
+        gain.gain.value = 1.45;
+        src.buffer = decoded;
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        activeAudioSource = src;
+        src.onended = finish;
+        const safetyMs = Math.min(20000, Math.max(1800, Math.ceil(decoded.duration * 1000) + 1200));
+        speakFinishTimer = setTimeout(finish, safetyMs);
+        src.start(0);
+        return;
+      }}
+
+      // Secondary fallback: HTML5 <audio> element
+      const blob = new Blob([arrBuf], {{ type: "audio/wav" }});
       const url = URL.createObjectURL(blob);
       if (lastTtsUrl) URL.revokeObjectURL(lastTtsUrl);
       lastTtsUrl = url;
@@ -424,15 +541,12 @@ async function speakAloud(text, onDone) {{
       player.onended = finish;
       player.onerror = () => fallbackBrowserTTS(clean, finish);
       player.src = url;
-      const playPromise = player.play();
-      if (playPromise !== undefined) {{
-        await playPromise;
-        return;
-      }}
+      await player.play();
       return;
     }}
   }} catch (_) {{}}
 
+  if (!isSpeaking) return;
   fallbackBrowserTTS(clean, finish);
 }}
 
@@ -448,7 +562,7 @@ function fallbackBrowserTTS(clean, finish) {{
     utt.rate = 1.03;
     utt.onend = finish;
     utt.onerror = finish;
-    setTimeout(finish, Math.min(16000, Math.max(2500, clean.length * 90)));
+    speakFinishTimer = setTimeout(finish, Math.min(16000, Math.max(2500, clean.length * 90)));
     window.speechSynthesis.speak(utt);
   }} catch (_) {{
     setTimeout(finish, 800);
@@ -459,8 +573,8 @@ function scheduleListenLoop(delayMs) {{
   if (resumeTimer) clearTimeout(resumeTimer);
   resumeTimer = setTimeout(() => {{
     resumeTimer = null;
-    if (sessionMode !== "stopped" && !micActive && !isSpeaking && !isThinking && !document.hidden) {{
-      startListening(true);
+    if (sessionMode !== "stopped" && !isRecordingTurn && !isSpeaking && !isThinking && !document.hidden) {{
+      startTurnRecording();
     }}
   }}, delayMs);
 }}
@@ -475,213 +589,186 @@ function enterStandby(withChime) {{
 
 function enterStopped(reason) {{
   sessionMode = "stopped";
-  cleanupMic();
+  isStartingSession = false;
   stopSpeaking();
-  setVisualState("stopped", "🎤", "Mic Off", reason || 'Tap orb to talk to ' + assistantName);
+  releasePersistentMic();
+  setVisualState("stopped", "🎙️", "Tap orb to talk with " + assistantName, reason || "1 tap unlocks voice & audio");
+}}
+
+async function beginVoiceSession() {{
+  if (isStartingSession) return;
+  isStartingSession = true;
+  unlockWebAudio();
+  setVisualState("thinking", "🎙️", "Connecting mic...", "Allow mic once — never asks again");
+  try {{
+    await ensurePersistentMicStream();
+  }} catch (_) {{
+    isStartingSession = false;
+    enterStopped("Please allow Microphone permission once, then tap orb");
+    return;
+  }}
+  isStartingSession = false;
+  if (playbackAudioCtx && playbackAudioCtx.state === "suspended") {{
+    await playbackAudioCtx.resume().catch(() => {{}});
+  }}
+  sessionMode = "awake";
+  lastActivityTs = Date.now();
+  playChime("wake");
+  // Immediately speak greeting aloud through unlocked Web Audio so user hears DeeDee right away!
+  speakAloud(serverGreeting, () => {{
+    if (sessionMode === "stopped") return;
+    setVisualState("listening", "🎙️", "Listening...", "Go ahead — tell me what you need");
+    scheduleListenLoop(220);
+  }});
 }}
 
 function toggleMicPower() {{
-  unlockMobileAudio();
+  unlockWebAudio();
   if (sessionMode === "stopped") {{
-    sessionMode = "standby";
-    lastActivityTs = Date.now();
-    startListening(false);
+    beginVoiceSession();
   }} else {{
-    enterStopped("Paused — tap orb to resume");
+    enterStopped("Paused — tap orb to talk again");
   }}
 }}
 
 function onOrbTap() {{
-  unlockMobileAudio();
+  unlockWebAudio();
   if (tg && tg.HapticFeedback) {{
     try {{ tg.HapticFeedback.impactOccurred("light"); }} catch (_) {{}}
   }}
 
-  // Interrupt DeeDee mid-sentence so you can speak immediately
+  // 1. First tap (or after stopped) -> acquire mic ONCE, unlock audio, and greet aloud!
+  if (sessionMode === "stopped" || !hasLivePersistentMic()) {{
+    beginVoiceSession();
+    return;
+  }}
+
+  // 2. Interrupt DeeDee mid-sentence so you can speak immediately
   if (isSpeaking) {{
     stopSpeaking();
     sessionMode = "awake";
     lastActivityTs = Date.now();
-    startListening(false);
+    setVisualState("listening", "🎙️", "Listening...", "Go ahead — tell me what you need");
+    scheduleListenLoop(160);
     return;
   }}
-  // If stopped or blocked before 1st tap -> wake into Standby listening immediately!
-  if (sessionMode === "stopped" || !micActive) {{
-    sessionMode = "standby";
-    lastActivityTs = Date.now();
-    startListening(false);
-    return;
-  }}
-  // If actively recording while awake, finish current utterance early
-  if (activeRecorder && activeRecorder.state === "recording") {{
+
+  // 3. If actively recording while awake, finish current utterance early & send immediately
+  if (sessionMode === "awake" && activeRecorder && activeRecorder.state === "recording") {{
+    activeTurnHeardSpeech = true;
     activeRecorder.stop();
     return;
   }}
-  // Tapping orb in Standby manually wakes DeeDee with chime
+
+  // 4. Tapping orb in Standby manually wakes DeeDee with chime + greeting (same mic stream!)
   if (sessionMode === "standby") {{
+    stopCurrentRecorder(true);
     sessionMode = "awake";
     lastActivityTs = Date.now();
     playChime("wake");
-    setVisualState("listening", "🎙️", "Listening...", "Go ahead — tell me what you need");
-  }}
-}}
-
-async function startListening(isAuto) {{
-  if (sessionMode === "stopped" || micActive || isSpeaking || isThinking) return;
-
-  const isStandby = sessionMode === "standby";
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-  // Prefer Groq Whisper server capture when configured; else browser Web Speech API
-  if (!voiceReadyServer && SpeechRec) {{
-    startBrowserSpeechRec(SpeechRec, isAuto, isStandby);
-    return;
-  }}
-  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {{
-    await startAudioRecorder(isAuto, isStandby);
-    return;
-  }}
-  if (SpeechRec) {{
-    startBrowserSpeechRec(SpeechRec, isAuto, isStandby);
-    return;
-  }}
-  enterStopped("Microphone unavailable in this WebView");
-}}
-
-function startBrowserSpeechRec(SpeechRec, isAuto, isStandby) {{
-  try {{
-    const rec = new SpeechRec();
-    activeSpeechRec = rec;
-    micActive = true;
-    rec.lang = "en-US";
-    rec.interimResults = false;
-    rec.continuous = false;
-
-    if (isStandby) {{
-      setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
-    }} else {{
+    speakAloud("Yes, I'm listening. How may I help you?", () => {{
+      if (sessionMode === "stopped") return;
       setVisualState("listening", "🎙️", "Listening...", "Speak your request");
-    }}
+      scheduleListenLoop(200);
+    }});
+  }}
+}}
 
-    let finalText = "";
-    rec.onresult = (ev) => {{
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {{
-        if (ev.results[i].isFinal) finalText += ev.results[i][0].transcript;
-      }}
-    }};
-    rec.onerror = (ev) => {{
-      const err = ev.error;
-      cleanupMic();
-      if (isAuto && (err === "not-allowed" || err === "service-not-allowed")) {{
-        setVisualState("stopped", "🎤", "Tap once to activate mic", "Your phone needs 1 tap to unlock hands-free voice");
-        return;
-      }}
-      if (sessionMode !== "stopped") scheduleListenLoop(450);
-    }};
-    rec.onend = () => {{
-      const spoken = finalText.trim();
-      cleanupMic();
-      if (spoken) {{
-        sendVoiceTranscript(spoken);
-      }} else if (sessionMode !== "stopped") {{
-        scheduleListenLoop(350);
-      }}
-    }};
-    rec.start();
+function startTurnRecording() {{
+  if (sessionMode === "stopped" || isRecordingTurn || isSpeaking || isThinking) return;
+  if (!hasLivePersistentMic() || !window.MediaRecorder) {{
+    enterStopped("Tap orb to reconnect microphone");
+    return;
+  }}
+
+  const isStandby = (sessionMode === "standby");
+  // Re-enable the SAME persistent mic tracks (ZERO getUserMedia calls -> ZERO permission popups!)
+  setMicTracksMuted(false);
+
+  const chunks = [];
+  const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+  const pickedMime = mimeCandidates.find(m => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+
+  let rec;
+  try {{
+    rec = pickedMime
+      ? new MediaRecorder(persistentStream, {{ mimeType: pickedMime }})
+      : new MediaRecorder(persistentStream);
   }} catch (_) {{
-    cleanupMic();
-    setVisualState("stopped", "🎤", "Tap once to activate mic", "Hands-free voice runs automatically after first tap");
+    enterStopped("Tap orb to restart microphone");
+    return;
   }}
-}}
 
-async function startAudioRecorder(isAuto, isStandby) {{
-  try {{
-    const stream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
-    activeStream = stream;
-    micActive = true;
-    const chunks = [];
+  activeRecorder = rec;
+  isRecordingTurn = true;
+  if (isStandby) {{
+    setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
+  }} else {{
+    setVisualState("listening", "🎙️", "Listening...", "Speak your request");
+  }}
 
-    const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
-    const pickedMime = mimeCandidates.find(m => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
-    const rec = pickedMime ? new MediaRecorder(stream, {{ mimeType: pickedMime }}) : new MediaRecorder(stream);
-    activeRecorder = rec;
-
-    if (isStandby) {{
-      setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
-    }} else {{
-      setVisualState("listening", "🎙️", "Listening...", "Speak your request");
+  activeTurnHeardSpeech = false;
+  rec.ondataavailable = (ev) => {{
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  }};
+  rec.onstop = async () => {{
+    const mime = rec.mimeType || pickedMime || "audio/webm";
+    const blob = new Blob(chunks, {{ type: mime }});
+    const spoke = activeTurnHeardSpeech;
+    stopCurrentRecorder(false);
+    if (sessionMode === "stopped") return;
+    if (!spoke || blob.size < 450) {{
+      scheduleListenLoop(220);
+      return;
     }}
+    await sendVoiceAudio(blob, mime);
+  }};
 
-    let heardSpeech = false;
-    rec.ondataavailable = (ev) => {{ if (ev.data && ev.data.size > 0) chunks.push(ev.data); }};
-    rec.onstop = async () => {{
-      const mime = rec.mimeType || pickedMime || "audio/webm";
-      const blob = new Blob(chunks, {{ type: mime }});
-      const spoke = heardSpeech;
-      cleanupMic();
-      if (!spoke || blob.size < 450) {{
-        if (sessionMode !== "stopped") scheduleListenLoop(350);
-        return;
-      }}
-      await sendVoiceAudio(blob, mime);
-    }};
-
+  try {{
     rec.start(200);
-
-    // Live reactive orb aura + smart silence auto-stop
-    try {{
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
-      activeAudioCtx = ctx;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      src.connect(analyser);
-      const buf = new Uint8Array(analyser.fftSize);
-      let silenceStart = 0;
-
-      const tick = () => {{
-        if (!micActive) return;
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {{
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
-        }}
-        const rms = Math.sqrt(sum / buf.length);
-        const scale = 1 + Math.min(0.32, rms * 2.4);
-        document.getElementById("orbAura").style.transform = "scale(" + scale.toFixed(2) + ")";
-
-        const now = performance.now();
-        if (rms > 0.032) {{
-          heardSpeech = true;
-          silenceStart = 0;
-        }} else if (heardSpeech) {{
-          if (!silenceStart) silenceStart = now;
-          else if (now - silenceStart > 1250 && activeRecorder && activeRecorder.state === "recording") {{
-            activeRecorder.stop();
-            return;
-          }}
-        }}
-        silenceRaf = requestAnimationFrame(tick);
-      }};
-      silenceRaf = requestAnimationFrame(tick);
-    }} catch (_) {{
-      heardSpeech = true;
-    }}
-
-    // Cap single turn at 10s (standby) or 14s (awake)
-    recordTimeout = setTimeout(() => {{
-      if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
-    }}, isStandby ? 7500 : 14000);
   }} catch (_) {{
-    cleanupMic();
-    if (isAuto) {{
-      setVisualState("stopped", "🎤", "Tap once to activate mic", "Your phone needs 1 tap to unlock hands-free voice");
-    }} else {{
-      enterStopped("Allow Microphone permission to talk with " + assistantName);
-    }}
+    stopCurrentRecorder(true);
+    scheduleListenLoop(450);
+    return;
   }}
+
+  // Live reactive orb aura + smart silence auto-stop on persistent AnalyserNode
+  const speechThreshold = isStandby ? 0.022 : 0.015;
+  if (micAnalyser && micMeterBuf) {{
+    let silenceStart = 0;
+    const tick = () => {{
+      if (!isRecordingTurn || !micAnalyser) return;
+      micAnalyser.getByteTimeDomainData(micMeterBuf);
+      let sum = 0;
+      for (let i = 0; i < micMeterBuf.length; i++) {{
+        const v = (micMeterBuf[i] - 128) / 128;
+        sum += v * v;
+      }}
+      const rms = Math.sqrt(sum / micMeterBuf.length);
+      const scale = 1 + Math.min(0.32, rms * 2.5);
+      document.getElementById("orbAura").style.transform = "scale(" + scale.toFixed(2) + ")";
+
+      const now = performance.now();
+      if (rms > speechThreshold) {{
+        activeTurnHeardSpeech = true;
+        silenceStart = 0;
+      }} else if (activeTurnHeardSpeech) {{
+        if (!silenceStart) silenceStart = now;
+        else if (now - silenceStart > 1150 && activeRecorder && activeRecorder.state === "recording") {{
+          activeRecorder.stop();
+          return;
+        }}
+      }}
+      silenceRaf = requestAnimationFrame(tick);
+    }};
+    silenceRaf = requestAnimationFrame(tick);
+  }} else {{
+    activeTurnHeardSpeech = true;
+  }}
+
+  recordTimeout = setTimeout(() => {{
+    if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
+  }}, isStandby ? 7000 : 13000);
 }}
 
 async function sendVoiceAudio(blob, mime) {{
@@ -704,34 +791,13 @@ async function sendVoiceAudio(blob, mime) {{
     handleTurnResult(data, wasStandby);
   }} catch (_) {{
     isThinking = false;
-    if (sessionMode !== "stopped") scheduleListenLoop(800);
-  }}
-}}
-
-async function sendVoiceTranscript(text) {{
-  const wasStandby = (sessionMode === "standby");
-  isThinking = true;
-  if (!wasStandby) {{
-    setVisualState("thinking", "⏳", assistantName + " is thinking...", "");
-  }}
-  try {{
-    const res = await fetch("/api/command", {{
-      method: "POST",
-      headers: authHeaders({{ "Content-Type": "application/json" }}),
-      body: JSON.stringify({{ text, require_wake_word: wasStandby }})
-    }});
-    const data = await res.json();
-    isThinking = false;
-    handleTurnResult(data, wasStandby);
-  }} catch (_) {{
-    isThinking = false;
-    if (sessionMode !== "stopped") scheduleListenLoop(800);
+    if (sessionMode !== "stopped") scheduleListenLoop(700);
   }}
 }}
 
 async function sendDirectControl(cmd) {{
-  unlockMobileAudio();
-  cleanupMic();
+  unlockWebAudio();
+  stopCurrentRecorder(true);
   stopSpeaking();
   isThinking = true;
   setVisualState("thinking", "⏳", "Working...", "");
@@ -746,7 +812,7 @@ async function sendDirectControl(cmd) {{
     handleTurnResult(data, false);
   }} catch (_) {{
     isThinking = false;
-    scheduleListenLoop(600);
+    if (sessionMode !== "stopped") scheduleListenLoop(500);
   }}
 }}
 
@@ -755,15 +821,14 @@ function handleTurnResult(data, wasStandby) {{
   if (data.show_live === true) setLiveScreen(true);
   if (data.show_live === false) setLiveScreen(false);
 
-  // Ignored background noise during Standby -> stay quietly in Standby!
+  // Ignored background noise during Standby -> stay quietly in Standby (same open mic!)
   if (data.ignored) {{
-    if (sessionMode !== "stopped") scheduleListenLoop(250);
+    if (sessionMode !== "stopped") scheduleListenLoop(220);
     return;
   }}
 
   lastActivityTs = Date.now();
 
-  // Transitioned from Standby -> Awake!
   if (wasStandby && data.awake) {{
     sessionMode = "awake";
     playChime("wake");
@@ -778,12 +843,13 @@ function handleTurnResult(data, wasStandby) {{
   const wentToStandby = (data.action === "stop_conversation");
 
   speakAloud(spoken, () => {{
+    if (sessionMode === "stopped") return;
     if (wentToStandby) {{
       enterStandby(true);
       return;
     }}
     if (!shouldKeepMic) {{
-      enterStopped("Setup Groq voice key once via --setup-voice");
+      enterStopped("Voice engine unavailable on PC");
       return;
     }}
     if (sessionMode === "awake") {{
@@ -791,11 +857,11 @@ function handleTurnResult(data, wasStandby) {{
     }} else {{
       setVisualState("standby", "🎙️", "Standby", 'Say "' + assistantName + '" to wake me');
     }}
-    scheduleListenLoop(350);
+    scheduleListenLoop(240);
   }});
 }}
 
-// Idle timeout supervisor (30s Awake -> Standby; 90s Standby -> Stop Mic)
+// Idle timeout supervisor (30s Awake -> Standby; 90s Standby -> Release Mic)
 setInterval(() => {{
   if (sessionMode === "stopped" || isSpeaking || isThinking || document.hidden) return;
   const idleMs = Date.now() - lastActivityTs;
@@ -803,15 +869,15 @@ setInterval(() => {{
   if (sessionMode === "awake") {{
     const remSec = Math.ceil((AWAKE_IDLE_MS - idleMs) / 1000);
     if (remSec <= 0) {{
-      cleanupMic();
+      stopCurrentRecorder(true);
       sessionMode = "standby";
       lastActivityTs = Date.now();
       speakAloud("Going back to standby now. Just call my name whenever you need me.", () => {{
-        enterStandby(true);
+        if (sessionMode !== "stopped") enterStandby(true);
       }});
       return;
     }}
-    if (remSec <= 15 && micActive) {{
+    if (remSec <= 15 && isRecordingTurn) {{
       document.getElementById("stateSub").textContent = "Listening • auto-standby in " + remSec + "s";
     }}
   }} else if (sessionMode === "standby") {{
@@ -821,6 +887,11 @@ setInterval(() => {{
   }}
 }}, 1000);
 
+window.addEventListener("pagehide", () => {{
+  stopSpeaking();
+  releasePersistentMic();
+}});
+
 function applyStatusPayload(data) {{
   if (!data) return;
   voiceReadyServer = !!data.voice_ready;
@@ -828,9 +899,13 @@ function applyStatusPayload(data) {{
     assistantName = data.assistant_name;
     document.getElementById("assistantTitle").textContent = "⚡ " + assistantName;
   }}
+  if (data.greeting) {{
+    serverGreeting = data.greeting;
+  }}
   const dot = document.getElementById("statusDot");
   dot.className = "dot" + (data.busy_action ? " busy" : "");
-  const st = data.busy_action ? ("Running " + data.busy_action) : (data.last_project || "Online");
+  const engineTag = data.voice_engine ? (" • " + data.voice_engine) : "";
+  const st = data.busy_action ? ("Running " + data.busy_action) : ((data.last_project || "Online") + engineTag);
   document.getElementById("hostSub").textContent = (data.hostname || "PC") + " • " + st;
 
   const confirmBanner = document.getElementById("confirmBanner");
@@ -842,13 +917,6 @@ function applyStatusPayload(data) {{
     confirmBanner.style.display = "none";
   }}
   document.getElementById("cancelBanner").style.display = (data.busy_action === "Rest Well") ? "block" : "none";
-
-  if (!startedOnce) {{
-    startedOnce = true;
-    sessionMode = "standby";
-    lastActivityTs = Date.now();
-    startListening(true);
-  }}
 }}
 
 async function refreshStatus() {{

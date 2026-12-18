@@ -199,10 +199,19 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
         import base64, subprocess
         fake_wav = b"RIFF" + b"\x00" * 44
         wav_out = tts_mod.synthesize_wav_bytes(
-            "Hello Eron",
+            "Hello Tester",
             runner=lambda _b64, _t: subprocess.CompletedProcess([], 0, stdout=base64.b64encode(fake_wav).decode(), stderr=""),
         )
         self.assertEqual(wav_out, fake_wav)
+
+        # Phonetic Whisper variations ("Entigravity" & comma before folder name) still route cleanly
+        deedee = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
+        r_enti = deedee.respond("open another Entigravity window")
+        self.assertEqual(r_enti.action, "open_app")
+        self.assertEqual(r_enti.params["app"], "antigravity")
+        r_comma = deedee.respond("now open project folder, trackqa.")
+        self.assertEqual(r_comma.action, "open_project")
+        self.assertEqual(r_comma.params["project"], "trackqa")
 
     def test_llm_fallback_enforces_strict_action_allowlist_and_confirm_guard(self) -> None:
         scripted_llm_replies = [

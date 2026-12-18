@@ -633,11 +633,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         tunnel: Optional[CloudflareQuickTunnel] = None
 
         def _stop_webapp_and_tunnel() -> None:
+            if controller is not None:
+                controller.close_transcriber()
             if tunnel is not None:
                 tunnel.stop()
             if webapp_server is not None:
                 webapp_server.stop()
 
+        controller: Optional[KaboomRemoteController] = None
         controller = KaboomRemoteController(
             config=config,
             client=client,
@@ -681,6 +684,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print("\n  Stopped KABOOM - Remote cleanly.")
         finally:
             controller.stop_live_screen(wait=True)
+            controller.close_transcriber()
             _stop_webapp_and_tunnel()
             client.close()
         return 0

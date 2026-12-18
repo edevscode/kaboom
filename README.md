@@ -67,14 +67,12 @@ Control **Rest Well** and **Wake Up** directly from your phone over Wi-Fi or mob
 2. Run `.\dist\KABOOM-Remote.exe --setup` on your PC, paste the token, and send the displayed 6-digit `/pair <code>` to your new bot in a private chat.
 3. Choose whether to enable delayed Windows login auto-start (`Y/n`). Your phone immediately receives the control buttons.
 
-### Voice Command Upgrade ("DeeDee" + Groq Whisper)
-Hold the mic in Telegram to send voice notes (or dictate text with your phone keyboard) in **English or Taglish** — e.g., *"DeeDee, rest well na"*, *"DeeDee, wake up"*, *"DeeDee, preview rest well"*, *"DeeDee, kamusta"*, or *"DeeDee, cancel!"*:
-- **Zero Extra PC Overhead:** Uses pure-stdlib HTTPS multipart upload to **Groq Whisper (`whisper-large-v3-turbo`, free tier)** — zero extra dependencies, zero `ffmpeg`, stays ~6 MB RAM idle, and responds in ~0.4–1s.
+### Voice Command Upgrade ("DeeDee" — 100% Local Zero-API-Key Whisper + Optional Groq)
+Speak naturally with **DeeDee** in **English or Taglish** — e.g., *"DeeDee, open another Antigravity window"*, *"Now open the project folder named trackqa"*, *"DeeDee, rest well na"*, *"DeeDee, wake up"*, or *"DeeDee, cancel!"*:
+- **100% Local Zero-API-Key Default (`LocalWhisperTranscriber`):** When `faster-whisper` is installed in Python (`pip install faster-whisper`), `KABOOM-Remote` automatically runs a lazy on-demand local `base` (int8) speech worker with **zero API keys, zero signups, and zero cloud uploads**. The worker only spawns when you actually speak, transcribes warm turns in ~1.5s using in-memory PyAV decoding (zero `ffmpeg`), and **automatically unloads after 90 seconds of idle** so background RAM drops right back to ~10 MB.
+- **Optional Groq Cloud Upgrade (`--setup-voice`):** If you prefer cloud transcription (`whisper-large-v3-turbo`) or open-ended Groq Llama 3.3 Q&A, you can optionally run `.\dist\KABOOM-Remote.exe --setup-voice` to connect a free Groq API key (hot-reloads automatically).
 - **Voice Safety:** Destructive actions like **Rest Well** always require confirmation (tap **✅ Confirm** OR reply **"confirm" / "oo" / "sige"** within 30s), and **"cancel" / "wag"** takes highest precedence over shutdown. Voice notes are strictly authorized to the single owner and size/duration-capped (`5 MB` / `120s`).
-- **One-Command Voice Setup (Hot-Reloads Automatically):**
-  1. Get a free API key (`gsk_...`) at `https://console.groq.com/keys`.
-  2. Run `.\dist\KABOOM-Remote.exe --setup-voice` on your PC, paste the key, and confirm your wake name (default **`DeeDee`**). The running background agent hot-reloads the new config automatically!
-- **Extensible Architecture:** Built around a pluggable `VoiceTranscriber` (`voice.py`) and multi-step `IntentPlan` / `ActionStep` router (`intents.py`), ready for future multi-step PC/IDE voice automation.
+- **Extensible Architecture:** Built around a pluggable `VoiceTranscriber` (`voice.py`) and multi-step `IntentPlan` / `ActionStep` router (`intents.py`).
 
 ### On-Demand Live Visual Monitoring (`📸 Screen` / `👁️ Live View`)
 Verify what your PC is doing right from Telegram whenever you want — with **0% idle CPU/RAM** when off and **zero screenshot files written to disk**:
@@ -84,7 +82,7 @@ Verify what your PC is doing right from Telegram whenever you want — with **0%
 
 ### Two-Way Conversational DeeDee Assistant HUD (`🎤 Open DeeDee HUD`)
 When `cloudflared` (Cloudflare Quick Tunnel) is available on your PC, `KABOOM-Remote` automatically hosts a localhost-only mobile HUD (`127.0.0.1`) tunneled over HTTPS and pins a permanent **`🎤 DeeDee`** button right inside your Telegram chat bar (`setChatMenuButton`) + top menu button:
-- **Pure Voice-First Assistant Flow (`webapp_ui.py` + `tts.py`):** Zero chat walls or typing boxes — opens straight into a full-stage reactive voice orb in **Standby** (ignoring background noise until you call `"DeeDee"`), wakes with a harmonic chime and speaks back audibly via Windows built-in `Microsoft Zira` `/api/tts` WAV audio (echo-safe mic pause while speaking), stays awake for continuous multi-turn requests, and automatically returns to Standby on goodbye (*"That's all"* / *"Bye DeeDee"*) or 30s idle (+ 90s deep mic release).
+- **Pure Voice-First Assistant Flow (`webapp_ui.py` + `tts.py`):** Zero chat walls or typing boxes. Tap the glowing orb **once** to unlock both audio playback (persistent Web Audio `AudioContext.decodeAudioData` for guaranteed audible Windows `Microsoft Zira` `/api/tts` WAV voice in Android/iOS Telegram WebViews) and a **single persistent microphone stream** (zero repeated mic permission popups between turns!). DeeDee greets you aloud right away, handles continuous multi-turn requests, drops quietly into **Standby** on goodbye (*"That's all"* / *"Bye DeeDee"*) or 30s idle while listening for `"DeeDee"` on the same open stream, and releases the mic after 90s deep idle.
 - **Program Assistant Actions (`desktop_actions.py` + `assistant.py`):**
   - Open allowlisted desktop apps & new IDE windows (*"DeeDee, can you open another Antigravity window?"*).
   - Fuzzy-find & open local project folders (*"Now open the project folder named trackqa"*).
@@ -179,7 +177,7 @@ KABOOM/
 │       ├── __main__.py           # `python -m kaboom.remote`
 │       ├── config.py             # Local-only remote_config.json validation, atomic I/O & secret redaction
 │       ├── telegram.py           # Zero-dependency Keep-Alive HTTPS Telegram Bot API & file download client
-│       ├── voice.py              # Pluggable VoiceTranscriber & Groq Whisper HTTPS multipart client
+│       ├── voice.py              # Pluggable VoiceTranscriber: lazy Local Whisper (zero API key) + Groq Whisper
 │       ├── screen.py             # Pure-Win32 DPI-aware in-memory PNG screen capture (zero deps)
 │       ├── tunnel.py             # Hidden BelowNormal cloudflared HTTPS quick-tunnel supervisor
 │       ├── webapp_ui.py          # Pure voice-first mobile DeeDee orb UI (Standby/Wake/TTS/Auto-Idle)
