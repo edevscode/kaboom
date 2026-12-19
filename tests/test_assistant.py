@@ -1059,7 +1059,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             )
             self.assertEqual(r_ask2.action, "await_prompt")
 
-            # "previous tab" and "next tab"
+            # "previous tab", "next tab", and comma-paused "Switch, Tab."
             t_tp = ctrl.handle_hud_command(
                 "previous tab", from_voice=True, require_wake_word=True,
                 defer_execution=True, strict_keywords=True,
@@ -1067,6 +1067,14 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertEqual(t_tp["action"], "switch_tab")
             ctrl.execute_pending_hud_action(t_tp["pending_action_id"])
             self.assertEqual(tab_mock.call_args.kwargs["direction"], "previous")
+
+            t_tc = ctrl.handle_hud_command(
+                "Switch, Tab.", from_voice=True, require_wake_word=True,
+                defer_execution=True, strict_keywords=True,
+            )
+            self.assertEqual(t_tc["action"], "switch_tab")
+            ctrl.execute_pending_hud_action(t_tc["pending_action_id"])
+            self.assertEqual(tab_mock.call_args.kwargs["direction"], "next")
 
             # "close current tab"
             t_ct = ctrl.handle_hud_command(

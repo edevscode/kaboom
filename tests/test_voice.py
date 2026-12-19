@@ -537,9 +537,9 @@ class TestControllerVoiceAndDictation(unittest.TestCase):
 
         fake_proc = _FakeWorkerProc(
             [
-                '{"ready": true}\n',
-                '{"ok": true, "text": "Hey DeeDee"}\n',
-                '{"ok": true, "text": "Open project folder trackqa"}\n',
+                '{"ready": true, "cpu_threads": 2}\n',
+                '{"ok": true, "text": "Hey DeeDee", "metrics": {"audio_sec": 1.2, "dsp_ms": 12.0, "whisper_ms": 480.0, "snr_db": 11.5}}\n',
+                '{"ok": true, "text": "Open project folder trackqa", "metrics": {"audio_sec": 2.0, "dsp_ms": 18.0, "whisper_ms": 820.0, "snr_db": 10.2}}\n',
             ]
         )
 
@@ -560,6 +560,8 @@ class TestControllerVoiceAndDictation(unittest.TestCase):
         t2 = tx.transcribe(b"WEBM2", filename="voice.webm", prompt_hint="trackqa")
         self.assertEqual(t1, "Hey DeeDee")
         self.assertEqual(t2, "Open project folder trackqa")
+        self.assertEqual(tx.last_metrics["snr_db"], 10.2)
+        self.assertEqual(voice_mod.DEFAULT_LOCAL_WHISPER_IDLE_SECONDS, 300.0)
         # Warm reuse: spawned ONLY once across both turns
         self.assertEqual(len(spawn_calls), 1)
         self.assertTrue(tx.is_worker_running)

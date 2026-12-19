@@ -399,6 +399,7 @@ class KaboomRemoteController:
                 folder_hints = []
             prompt_hint = self._intent_parser.build_whisper_prompt_hint(extra_folder_names=folder_hints)
         filename = filename_for_mime_type(mime_type)
+        t_tx_start = time.monotonic()
         try:
             transcript = self._transcriber.transcribe(
                 audio_bytes=audio_bytes,
@@ -443,7 +444,22 @@ class KaboomRemoteController:
                 "status": self.get_hud_status_dict(),
             }
 
+        tx_total_ms = (time.monotonic() - t_tx_start) * 1000.0
+        tx_metrics = getattr(self._transcriber, "last_metrics", None)
+        if not isinstance(tx_metrics, dict):
+            tx_metrics = {}
+        metrics_str = (
+            f"tx={tx_total_ms:.0f}ms"
+            + (f" audio={tx_metrics.get('audio_sec')}s" if tx_metrics.get("audio_sec") is not None else "")
+            + (f" dsp={tx_metrics.get('dsp_ms')}ms" if tx_metrics.get("dsp_ms") is not None else "")
+            + (f" whisper={tx_metrics.get('whisper_ms')}ms" if tx_metrics.get("whisper_ms") is not None else "")
+            + (f" snr={tx_metrics.get('snr_db')}dB" if tx_metrics.get("snr_db") is not None else "")
+            + (" skipped_noise=True" if tx_metrics.get("skipped_noise") else "")
+        )
+
         if not transcript.strip():
+            if tx_metrics.get("skipped_noise"):
+                self.logger.debug("HUD voice skipped ambient noise: %s", metrics_str)
             return {
                 "transcript": "",
                 "spoken_reply": "",
@@ -471,13 +487,14 @@ class KaboomRemoteController:
         result["transcript"] = transcript.strip()
         preview = redact_token(transcript.strip()[:80], self.config.bot_token, (self.config.groq_api_key,))
         self.logger.info(
-            "HUD voice turn: strict=%s, pmode=%s, heard=%r, action=%s, deferred=%s, ignored=%s",
+            "HUD voice turn: strict=%s, pmode=%s, heard=%r, action=%s, deferred=%s, ignored=%s, %s",
             strict_keywords,
             result.get("prompt_mode", "idle"),
             preview,
             result.get("action"),
             bool(result.get("pending_action_id")),
             bool(result.get("ignored")),
+            metrics_str,
         )
         return result
 

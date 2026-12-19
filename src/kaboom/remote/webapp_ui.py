@@ -315,7 +315,12 @@ let lastTtsUrl = null;
 let persistentStream = null;
 let micAnalyser = null;
 let micSourceNode = null;
+let micHighpassNode = null;
+let micLowpassNode = null;
+let micPresenceNode = null;
 let micMeterBuf = null;
+let micFreqBuf = null;
+let rollingNoiseFloor = 0.008;
 let activeRecorder = null;
 let activeTurnHeardSpeech = false;
 let silenceRaf = null;
@@ -407,25 +412,53 @@ async function ensurePersistentMicStream() {{
     throw new Error("Microphone unavailable in this WebView");
   }}
   // echoCancellation: false keeps Android WebView on the LOUD main media speaker
-  // instead of switching to quiet VoIP earpiece mode (we mute mic tracks while DeeDee speaks!)
+  // instead of switching to quiet VoIP earpiece mode (we mute mic tracks while DeeDee speaks!).
+  // autoGainControl: false stops the phone mic from boosting distant TV/fan noise during pauses;
+  // server-side DSP voice isolation normalizes your isolated speech cleanly instead.
   const stream = await navigator.mediaDevices.getUserMedia({{
     audio: {{
-      echoCancellation: false,
-      noiseSuppression: true,
-      autoGainControl: true
+      echoCancellation: {{ ideal: false }},
+      noiseSuppression: {{ ideal: true }},
+      autoGainControl: {{ ideal: false }},
+      voiceIsolation: {{ ideal: true }}
     }}
   }});
   persistentStream = stream;
 
-  // Bind ONE persistent analyser onto the same unlocked AudioContext (zero leak!)
+  // Bind ONE persistent voice-isolated analyser chain onto the unlocked AudioContext
+  // (High-pass 115 Hz cuts fan/AC/rumble -> Low-pass 3800 Hz cuts hiss -> Presence boost 1600 Hz)
   try {{
     const ctx = playbackAudioCtx || unlockWebAudio();
     if (ctx) {{
       micSourceNode = ctx.createMediaStreamSource(stream);
+      micHighpassNode = ctx.createBiquadFilter();
+      micHighpassNode.type = "highpass";
+      micHighpassNode.frequency.value = 115;
+      micHighpassNode.Q.value = 0.707;
+
+      micLowpassNode = ctx.createBiquadFilter();
+      micLowpassNode.type = "lowpass";
+      micLowpassNode.frequency.value = 3800;
+      micLowpassNode.Q.value = 0.707;
+
+      micPresenceNode = ctx.createBiquadFilter();
+      micPresenceNode.type = "peaking";
+      micPresenceNode.frequency.value = 1600;
+      micPresenceNode.Q.value = 1.0;
+      micPresenceNode.gain.value = 2.5;
+
       micAnalyser = ctx.createAnalyser();
       micAnalyser.fftSize = 512;
-      micSourceNode.connect(micAnalyser);
+      micAnalyser.smoothingTimeConstant = 0.35;
+
+      micSourceNode.connect(micHighpassNode);
+      micHighpassNode.connect(micLowpassNode);
+      micLowpassNode.connect(micPresenceNode);
+      micPresenceNode.connect(micAnalyser);
+
       micMeterBuf = new Uint8Array(micAnalyser.fftSize);
+      micFreqBuf = new Uint8Array(micAnalyser.frequencyBinCount);
+      rollingNoiseFloor = 0.008;
     }}
   }} catch (_) {{
     micAnalyser = null;
@@ -456,12 +489,19 @@ function stopCurrentRecorder(discard) {{
 
 function releasePersistentMic() {{
   stopCurrentRecorder(true);
-  if (micSourceNode) {{
-    try {{ micSourceNode.disconnect(); }} catch (_) {{}}
-    micSourceNode = null;
+  for (const node of [micSourceNode, micHighpassNode, micLowpassNode, micPresenceNode]) {{
+    if (node) {{
+      try {{ node.disconnect(); }} catch (_) {{}}
+    }}
   }}
+  micSourceNode = null;
+  micHighpassNode = null;
+  micLowpassNode = null;
+  micPresenceNode = null;
   micAnalyser = null;
   micMeterBuf = null;
+  micFreqBuf = null;
+  rollingNoiseFloor = 0.008;
   if (persistentStream) {{
     try {{ persistentStream.getTracks().forEach(t => t.stop()); }} catch (_) {{}}
     persistentStream = null;
@@ -640,7 +680,7 @@ async function beginVoiceSession() {{
   speakAloud(serverGreeting, () => {{
     if (sessionMode === "stopped") return;
     setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
-    scheduleListenLoop(220);
+    scheduleListenLoop(140);
   }});
 }}
 
@@ -772,14 +812,21 @@ function startTurnRecording() {{
     return;
   }}
 
-  // Live reactive orb aura + noise-proof end-of-speech silence auto-stop.
-  // - Require sustained close-up speech (voiceFrames >= 6) before resetting silenceStart,
-  //   so single 16ms room clicks / fan bumps NEVER drag out a command to the hard cap!
-  // - After speech ends: wait 2.2s of true silence in Standby (2.5s in prompt collect),
-  //   plus a post-speech cap so DeeDee responds cleanly in ~3s total!
-  const speechThreshold = isStandby ? 0.022 : 0.024;
-  const silenceStopMs = isPromptCollect ? 2200 : 2000;
-  const maxAfterSpeechMs = isPromptCollect ? 12000 : 5200;
+  // Live reactive orb aura + voice-isolated adaptive SNR end-of-speech auto-stop:
+  // - Bandpass-filtered analyser strips <115 Hz hum/fan and >3800 Hz hiss BEFORE measuring RMS.
+  // - Adaptive rolling noise floor adjusts automatically to quiet vs noisy rooms.
+  // - Frequency-domain speech-band ratio (300–3400 Hz) filters out thumps, clicks, and bass rumble.
+  // - Snappy 900ms silence stop in Standby (1500ms in prompt collect) cuts response lag dramatically!
+  const silenceStopMs = isPromptCollect ? 1500 : (isPromptConfirm ? 1050 : 900);
+  const maxAfterSpeechMs = isPromptCollect ? 12000 : 4000;
+  const minSpeechFloor = isStandby ? 0.018 : 0.015;
+  const snrFactor = isStandby ? 2.7 : 2.3;
+  const minFramesToTrigger = isStandby ? 4 : 3;
+  const srHz = (playbackAudioCtx && playbackAudioCtx.sampleRate) ? playbackAudioCtx.sampleRate : 48000;
+  const binHz = srHz / (micAnalyser ? micAnalyser.fftSize : 512);
+  const loVoiceBin = Math.max(1, Math.floor(300 / binHz));
+  const hiVoiceBin = Math.min((micFreqBuf ? micFreqBuf.length - 1 : 255), Math.ceil(3400 / binHz));
+
   if (micAnalyser && micMeterBuf) {{
     let silenceStart = 0;
     let speechStartedAt = 0;
@@ -793,13 +840,30 @@ function startTurnRecording() {{
         sum += v * v;
       }}
       const rms = Math.sqrt(sum / micMeterBuf.length);
-      const scale = 1 + Math.min(0.32, rms * 2.8);
+      const scale = 1 + Math.min(0.32, rms * 3.1);
       document.getElementById("orbAura").style.transform = "scale(" + scale.toFixed(2) + ")";
 
+      // Check speech-band energy ratio (300–3400 Hz vs rest) to reject low rumble / sharp hiss
+      let speechDominant = true;
+      if (micFreqBuf) {{
+        micAnalyser.getByteFrequencyData(micFreqBuf);
+        let voiceEnergy = 0;
+        let totalEnergy = 1;
+        for (let b = 0; b < micFreqBuf.length; b++) {{
+          const mag = micFreqBuf[b];
+          totalEnergy += mag;
+          if (b >= loVoiceBin && b <= hiVoiceBin) voiceEnergy += mag;
+        }}
+        speechDominant = (voiceEnergy / totalEnergy) >= 0.42;
+      }}
+
+      const triggerThresh = Math.min(0.095, Math.max(minSpeechFloor, rollingNoiseFloor * snrFactor));
+      const holdThresh = activeTurnHeardSpeech ? (triggerThresh * 0.85) : triggerThresh;
       const now = performance.now();
-      if (rms > speechThreshold) {{
-        voiceFrames = Math.min(20, voiceFrames + 1);
-        if (voiceFrames >= 6) {{
+
+      if (rms > holdThresh && speechDominant) {{
+        voiceFrames = Math.min(18, voiceFrames + 1);
+        if (voiceFrames >= minFramesToTrigger) {{
           if (!activeTurnHeardSpeech) {{
             activeTurnHeardSpeech = true;
             speechStartedAt = now;
@@ -809,6 +873,15 @@ function startTurnRecording() {{
         }}
       }} else {{
         voiceFrames = Math.max(0, voiceFrames - 1);
+        // Adapt noise floor smoothly only when NOT actively speaking
+        if (!activeTurnHeardSpeech) {{
+          if (rms < rollingNoiseFloor) {{
+            rollingNoiseFloor = rollingNoiseFloor * 0.85 + rms * 0.15;
+          }} else if (rms < triggerThresh * 1.1) {{
+            rollingNoiseFloor = rollingNoiseFloor * 0.985 + rms * 0.015;
+          }}
+          rollingNoiseFloor = Math.max(0.004, Math.min(0.045, rollingNoiseFloor));
+        }}
         if (activeTurnHeardSpeech) {{
           if (!silenceStart) silenceStart = now;
           else if (
@@ -829,7 +902,7 @@ function startTurnRecording() {{
 
   recordTimeout = setTimeout(() => {{
     if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
-  }}, isPromptCollect ? 14000 : 7500);
+  }}, isPromptCollect ? 14000 : 6000);
 }}
 
 async function sendVoiceAudio(blob, mime) {{
@@ -947,7 +1020,7 @@ function handleTurnResult(data, wasStandby) {{
     if (promptMode === "idle" && sessionMode !== "stopped") {{
       document.getElementById("stateSub").textContent = "Listening only for exact commands";
     }}
-    if (sessionMode !== "stopped") scheduleListenLoop(180);
+    if (sessionMode !== "stopped") scheduleListenLoop(120);
     return;
   }}
 
@@ -959,7 +1032,7 @@ function handleTurnResult(data, wasStandby) {{
     promptMode = "collecting";
     promptHasText = true;
     lastPromptSpeechTs = Date.now();
-    scheduleListenLoop(180);
+    scheduleListenLoop(120);
     return;
   }}
 
@@ -997,7 +1070,7 @@ function handleTurnResult(data, wasStandby) {{
       sessionMode = "standby";
       setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
     }}
-    scheduleListenLoop(220);
+    scheduleListenLoop(140);
   }});
 }}
 

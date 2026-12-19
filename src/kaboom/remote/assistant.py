@@ -227,8 +227,8 @@ _SWITCH_TAB_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 _SWITCH_TAB_DIR_RE = re.compile(
-    r"\b(previous|prev|last|back)\s+tab\b"
-    r"|\b(next|switch|change|lipat)\s+(?:to\s+(?:the\s+)?)?(?:(previous|prev|next)\s+)?tab\b",
+    r"\b(previous|prev|last|back)[\s,]+tab\b"
+    r"|\b(next|switch|change|lipat)[\s,]+(?:to[\s,]+(?:the[\s,]+)?)?(?:(previous|prev|next)[\s,]+)?tab\b",
     re.IGNORECASE,
 )
 

@@ -299,7 +299,7 @@ class GroqWhisperTranscriber:
 # --- Zero-API-Key Local Faster-Whisper Worker (Lazy On-Demand + Idle Auto-Unload) ---
 
 DEFAULT_LOCAL_WHISPER_MODEL = "base"
-DEFAULT_LOCAL_WHISPER_IDLE_SECONDS = 90.0
+DEFAULT_LOCAL_WHISPER_IDLE_SECONDS = 300.0
 
 _LOCAL_WHISPER_WORKER_SCRIPT = r"""
 import base64
@@ -307,6 +307,7 @@ import io
 import json
 import os
 import sys
+import time
 import wave
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -314,6 +315,111 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 import av
 import numpy as np
 from faster_whisper import WhisperModel
+
+try:
+    from scipy.signal import butter as _butter, sosfiltfilt as _sosfiltfilt
+    _HAS_SCIPY_SIGNAL = True
+except Exception:
+    _HAS_SCIPY_SIGNAL = False
+
+
+def _bandpass_speech(x: np.ndarray, sr: int = 16000, low_hz: float = 110.0, high_hz: float = 3800.0) -> np.ndarray:
+    if _HAS_SCIPY_SIGNAL and x.size >= 32:
+        nyq = sr * 0.5
+        sos = _butter(4, [low_hz / nyq, min(high_hz / nyq, 0.98)], btype="bandpass", output="sos")
+        return _sosfiltfilt(sos, x).astype(np.float32)
+    # Pure-NumPy smooth rFFT cosine-tapered bandpass fallback
+    spec = np.fft.rfft(x)
+    freqs = np.fft.rfftfreq(x.size, d=1.0 / sr)
+    mask = np.ones_like(freqs, dtype=np.float32)
+    mask[freqs < (low_hz * 0.7)] = 0.0
+    lo_ramp = (freqs >= (low_hz * 0.7)) & (freqs < low_hz)
+    if np.any(lo_ramp):
+        mask[lo_ramp] = 0.5 - 0.5 * np.cos(np.pi * (freqs[lo_ramp] - low_hz * 0.7) / (low_hz * 0.3))
+    mask[freqs > (high_hz * 1.15)] = 0.0
+    hi_ramp = (freqs > high_hz) & (freqs <= (high_hz * 1.15))
+    if np.any(hi_ramp):
+        mask[hi_ramp] = 0.5 + 0.5 * np.cos(np.pi * (freqs[hi_ramp] - high_hz) / (high_hz * 0.15))
+    return np.fft.irfft(spec * mask, n=x.size).astype(np.float32)
+
+
+def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarray, dict]:
+    # Isolate human speech via bandpass filtering, adaptive STFT spectral gating, and RMS normalization.
+    t0 = time.perf_counter()
+    audio_sec = float(audio.size) / float(sr) if sr > 0 else 0.0
+    if audio.size < 400:
+        return audio, {"dsp_ms": 0.0, "audio_sec": round(audio_sec, 2), "snr_db": 0.0, "skipped_noise": True}
+
+    x = audio.astype(np.float32) - float(np.mean(audio))
+    x = _bandpass_speech(x, sr=sr, low_hz=110.0, high_hz=3800.0)
+
+    n_fft = 512
+    hop = 160
+    snr_db = 0.0
+    active_rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+
+    if x.size >= n_fft:
+        win = np.hanning(n_fft).astype(np.float32)
+        pad_len = (hop - (x.size - n_fft) % hop) % hop
+        xp = np.pad(x, (0, pad_len))
+        n_frames = 1 + (xp.size - n_fft) // hop
+        frames = np.lib.stride_tricks.sliding_window_view(xp, n_fft)[::hop] * win
+        spec = np.fft.rfft(frames, axis=1)
+        mag = np.abs(spec)
+        frame_energy = np.mean(mag * mag, axis=1)
+
+        q_count = max(1, int(n_frames * 0.25))
+        quiet_idx = np.argpartition(frame_energy, q_count - 1)[:q_count]
+        noise_mag = np.percentile(mag[quiet_idx], 75, axis=0, keepdims=True)
+        noise_e = float(np.mean(frame_energy[quiet_idx]) + 1e-10)
+        speech_e = float(np.percentile(frame_energy, 85) + 1e-10)
+        snr_db = float(10.0 * np.log10(max(speech_e, 1e-10) / noise_e))
+
+        # Keep gain floor gentle on very short clips so crisp 1-word commands stay intact
+        oversub = 1.50 if audio_sec >= 1.5 else 1.10
+        floor = 0.11 if audio_sec >= 1.5 else 0.18
+        gain = np.maximum(floor, 1.0 - oversub * (noise_mag / (mag + 1e-7)))
+        if n_frames >= 3:
+            g_smooth = gain.copy()
+            g_smooth[1:-1] = 0.2 * gain[:-2] + 0.6 * gain[1:-1] + 0.2 * gain[2:]
+            gain = g_smooth
+
+        out_frames = np.fft.irfft(spec * gain, n=n_fft, axis=1) * win
+        y = np.zeros(xp.size, dtype=np.float32)
+        wsum = np.zeros(xp.size, dtype=np.float32)
+        win2 = win * win
+        for i in range(n_frames):
+            s = i * hop
+            y[s:s + n_fft] += out_frames[i]
+            wsum[s:s + n_fft] += win2
+        valid = wsum > 1e-6
+        y[valid] /= wsum[valid]
+        x = y[:x.size]
+
+        # Recompute active RMS on isolated signal
+        frame_sq = np.mean(np.lib.stride_tricks.sliding_window_view(np.pad(x, (0, pad_len)), n_fft)[::hop] ** 2, axis=1)
+        active_rms = float(np.sqrt(np.percentile(frame_sq, 85)) + 1e-8)
+
+    # Skip pure dead silence or sustained very-low-SNR ambient noise before invoking Whisper
+    skipped_noise = bool(
+        active_rms < 0.004
+        or (audio_sec >= 2.2 and snr_db < 2.2 and active_rms < 0.012)
+    )
+    if skipped_noise:
+        dsp_ms = (time.perf_counter() - t0) * 1000.0
+        return x, {"dsp_ms": round(dsp_ms, 1), "audio_sec": round(audio_sec, 2), "snr_db": round(snr_db, 1), "skipped_noise": True}
+
+    # Peak-safe RMS normalization so softly spoken isolated voice hits Whisper clearly
+    rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+    if rms > 0.002:
+        gain_scale = min(6.0, 0.09 / rms)
+        x = x * gain_scale
+        peak = float(np.max(np.abs(x)) + 1e-8)
+        if peak > 0.92:
+            x = x * (0.92 / peak)
+
+    dsp_ms = (time.perf_counter() - t0) * 1000.0
+    return x.astype(np.float32), {"dsp_ms": round(dsp_ms, 1), "audio_sec": round(audio_sec, 2), "snr_db": round(snr_db, 1), "skipped_noise": False}
 
 
 def _decode_audio_16k_mono(raw: bytes) -> np.ndarray:
@@ -351,7 +457,9 @@ def main() -> int:
     model_dir = os.environ.get("KABOOM_WHISPER_MODEL_DIR", "")
     if model_dir:
         os.makedirs(model_dir, exist_ok=True)
-    kwargs = {"device": "cpu", "compute_type": "int8"}
+    # Match physical core count to avoid hyperthreading contention on low-core laptops
+    cpu_threads = max(1, min(4, (os.cpu_count() or 2) // 2 or 2))
+    kwargs = {"device": "cpu", "compute_type": "int8", "cpu_threads": cpu_threads}
     if model_dir:
         kwargs["download_root"] = model_dir
     try:
@@ -359,7 +467,7 @@ def main() -> int:
     except Exception:
         model = WhisperModel(model_name, local_files_only=False, **kwargs)
 
-    sys.stdout.write(json.dumps({"ready": True}) + "\n")
+    sys.stdout.write(json.dumps({"ready": True, "cpu_threads": cpu_threads}) + "\n")
     sys.stdout.flush()
 
     for line in sys.stdin:
@@ -373,18 +481,35 @@ def main() -> int:
             raw = base64.b64decode(req["audio_b64"])
             prompt = str(req.get("prompt") or "")[:240]
             audio_arr = _decode_audio_16k_mono(raw)
-            if audio_arr.size < 400:
+            iso_arr, metrics = _isolate_voice_signal(audio_arr, sr=16000)
+            whisper_ms = 0.0
+            if metrics.get("skipped_noise") or iso_arr.size < 400:
                 text = ""
             else:
+                tw = time.perf_counter()
                 segs, _ = model.transcribe(
-                    audio_arr,
+                    iso_arr,
                     language="en",
                     beam_size=1,
+                    temperature=0.0,
+                    without_timestamps=True,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6,
+                    compression_ratio_threshold=2.2,
+                    log_prob_threshold=-1.0,
                     vad_filter=True,
+                    vad_parameters={
+                        "threshold": 0.55,
+                        "min_speech_duration_ms": 200,
+                        "min_silence_duration_ms": 300,
+                        "speech_pad_ms": 140,
+                    },
                     initial_prompt=prompt or None,
                 )
                 text = " ".join(s.text.strip() for s in segs).strip()
-            sys.stdout.write(json.dumps({"ok": True, "text": text}, ensure_ascii=False) + "\n")
+                whisper_ms = (time.perf_counter() - tw) * 1000.0
+            metrics["whisper_ms"] = round(whisper_ms, 1)
+            sys.stdout.write(json.dumps({"ok": True, "text": text, "metrics": metrics}, ensure_ascii=False) + "\n")
         except Exception as exc:
             sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
         sys.stdout.flush()
@@ -524,6 +649,12 @@ class LocalWhisperTranscriber:
         self._lock = threading.Lock()
         self._proc: Optional[Any] = None
         self._idle_timer: Optional[threading.Timer] = None
+        self._last_metrics: dict[str, Any] = {}
+
+    @property
+    def last_metrics(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._last_metrics)
 
     def _cancel_idle_timer_locked(self) -> None:
         if self._idle_timer is not None:
@@ -684,6 +815,8 @@ class LocalWhisperTranscriber:
                 err = str(resp.get("error") or "Local transcription failed") if isinstance(resp, dict) else "Local transcription failed"
                 raise VoiceTranscriptionError(f"Local Whisper error: {err}")
 
+            raw_metrics = resp.get("metrics")
+            self._last_metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
             return str(resp.get("text") or "").strip()
 
     @property
