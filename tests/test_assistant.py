@@ -1819,9 +1819,31 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
         assert s_pause is not None
         self.assertEqual(s_pause[1], "pause")
 
-        # Whisper artist spelling forgiveness ("Lanie" -> "LANY", "Bruno Marz" -> "Bruno Mars")
+        # Whisper artist + song phonetic / homophone / 3-letter forgiveness (real log regression guards!)
         self.assertIsNotNone(desk_mod._score_spotify_song_artist_button("Play XXL by LANY", "xxl", "lanie"))
+        self.assertIsNotNone(desk_mod._score_spotify_song_artist_button("Play XXL by LANY", "xsl", "lany"))
+        self.assertIsNotNone(desk_mod._score_spotify_song_artist_button("Play you! by LANY", "u", "laney"))
+        self.assertIsNotNone(desk_mod._score_spotify_song_artist_button("Play Out Of My League by LANY", "out of my week", "layna"))
         self.assertIsNotNone(desk_mod._score_spotify_song_artist_button("Play Somewhere in Brooklyn by Bruno Mars", "somewhere in brooklyn", "bruno marz"))
+
+        # Offline mocked catalog self-correction (fixes Whisper slips BEFORE searching Spotify!)
+        def _mock_itunes(term: str, attr: str, _limit: int) -> list[tuple[str, str]]:
+            if attr == "artistTerm" and "lany" in term.lower():
+                return [("XXL", "LANY"), ("Stuck", "LANY"), ("Out Of My League", "LANY"), ("you!", "LANY")]
+            return []
+
+        self.assertEqual(
+            desk_mod.resolve_spotify_song_artist_via_catalog("XSL", "LANY", itunes_fetch_fn=_mock_itunes),
+            ("XXL", "LANY"),
+        )
+        self.assertEqual(
+            desk_mod.resolve_spotify_song_artist_via_catalog("Out of My Week", "Layna", itunes_fetch_fn=_mock_itunes),
+            ("Out Of My League", "LANY"),
+        )
+        self.assertEqual(
+            desk_mod.resolve_spotify_song_artist_via_catalog("U", "Laney", itunes_fetch_fn=_mock_itunes),
+            ("you!", "LANY"),
+        )
 
         # Strict rejection of wrong artist, wrong song, karaoke, cover, tribute, slowed
         for bad_btn, q_song, q_art in [
@@ -2023,7 +2045,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 ctrl.execute_pending_hud_action(t["pending_action_id"])
                 media_mock.assert_called_once()
 
-            # Strict Standby safety against everyday "X by Y" idioms & TV chatter!
+            # Strict Standby safety against everyday "X by Y" idioms, TV chatter & Whisper repetition loops!
             d = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
             for bg in (
                 "step by step",
@@ -2034,9 +2056,15 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 "written by the author",
                 "made by hand",
                 "we will finish by tomorrow",
+                "Google, open Google, open Google, open Google, open Google, open Google, open Google",
             ):
                 r_bg = d.respond(bg, strict_keywords=True, folder_exists_fn=lambda _q: False, installed_app_exists_fn=lambda _q: False)
-                self.assertTrue(r_bg.ignored, f"Must ignore everyday idiom in Standby: {bg!r}")
+                self.assertTrue(r_bg.ignored, f"Must ignore everyday idiom/loop in Standby: {bg!r}")
+
+            # Filipino-English Whisper slip "open BScode" routes to VS Code (open_app), not bscode.com!
+            r_vs = d.respond("open BScode.", strict_keywords=True)
+            self.assertEqual(r_vs.action, "open_app")
+            self.assertEqual(r_vs.params.get("app"), "vscode")
 
 
 if __name__ == "__main__":

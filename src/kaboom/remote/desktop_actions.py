@@ -35,6 +35,8 @@ import threading
 import time
 from typing import Callable, Iterator, Optional
 from urllib.parse import quote, quote_plus
+import urllib.request
+import json
 import uuid
 import webbrowser
 try:
@@ -81,6 +83,8 @@ _APP_ALIASES: dict[str, str] = {
     "ide": "antigravity",
     "vscode": "vscode",
     "vs code": "vscode",
+    "bscode": "vscode",
+    "bs code": "vscode",
     "visual studio code": "vscode",
     "code": "vscode",
     "cursor": "cursor",
@@ -3913,6 +3917,33 @@ _SPOTIFY_UNWANTED_VERSION_TOKENS: tuple[str, ...] = (
 )
 
 
+_SPOTIFY_SONG_HOMOPHONES: dict[str, str] = {
+    "u": "you",
+    "ur": "your",
+    "r": "are",
+    "2": "two",
+    "4": "for",
+    "8": "eight",
+    "n": "and",
+    "cuz": "because",
+    "wanna": "want to",
+    "gonna": "going to",
+}
+
+_SPOTIFY_ARTIST_PHONETIC_FIXES: dict[str, str] = {
+    "laney": "LANY",
+    "lanie": "LANY",
+    "lanny": "LANY",
+    "layna": "LANY",
+    "lenny": "LANY",
+    "bruno marz": "Bruno Mars",
+    "taylor swif": "Taylor Swift",
+    "ed sheer": "Ed Sheeran",
+    "the weekend": "The Weeknd",
+    "weekend": "The Weeknd",
+}
+
+
 def _norm_spotify_text(text: str) -> str:
     """Normalize a song or artist string cleanly for strict comparison (strips punctuation, extra spaces)."""
     clean = (text or "").strip().lower()
@@ -3920,6 +3951,24 @@ def _norm_spotify_text(text: str) -> str:
     clean = re.sub(r"['’`\".,!?;:/\\()\[\]\-–—•]+", " ", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
     return clean
+
+
+def _fold_spotify_homophones(norm_text: str) -> str:
+    """Fold spoken music homophones ('u' -> 'you', '8' -> 'eight', 'n' -> 'and') cleanly."""
+    words = [_SPOTIFY_SONG_HOMOPHONES.get(w, w) for w in (norm_text or "").split()]
+    return " ".join(words)
+
+
+def _consonant_skeleton(norm_text: str) -> str:
+    """Return collapsed consonant skeleton (e.g. 'layna' -> 'ln', 'lany' -> 'ln', 'league' -> 'lg')."""
+    compact = re.sub(r"[^a-z0-9]", "", (norm_text or "").lower())
+    compact = compact.replace("ph", "f").replace("ck", "k").replace("qu", "k").replace("x", "ks")
+    if not compact:
+        return ""
+    first = compact[0]
+    rest = re.sub(r"[aeiouyh]+", "", compact[1:])
+    skel = first + rest
+    return re.sub(r"([a-z0-9])\1+", r"\1", skel)
 
 
 def _strip_track_edition_suffix(title: str) -> str:
@@ -3930,13 +3979,120 @@ def _strip_track_edition_suffix(title: str) -> str:
 
 
 def _phonetic_spotify_artist(norm_text: str) -> str:
-    """Light phonetic fold for Whisper artist spellings (e.g. 'lanie'/'laney'/'lanny' -> 'lany', 'marz' -> 'mars')."""
+    """Light phonetic fold for Whisper artist spellings (e.g. 'lanie'/'laney'/'lanny'/'layna' -> 'lany', 'marz' -> 'mars')."""
     compact = (norm_text or "").replace(" ", "")
     compact = re.sub(r"([a-z])\1+", r"\1", compact)  # collapse double letters (lanny -> lany)
     compact = compact.replace("ph", "f")
     compact = re.sub(r"(?:ie|ey|ee|i)$", "y", compact)
     compact = re.sub(r"z$", "s", compact)
     return compact
+
+
+def _score_spotify_artist_match(req_artist: str, cand_artist: str) -> Optional[int]:
+    """Return match score (lower is better) if `cand_artist` matches `req_artist`, else None."""
+    req_norm = _norm_spotify_text(req_artist)
+    cand_norm = _norm_spotify_text(cand_artist)
+    if not req_norm or not cand_norm:
+        return None
+    parts = [
+        _norm_spotify_text(p)
+        for p in re.split(r"\s*,\s*|\s+feat\.?\s+|\s+ft\.?\s+", cand_artist, flags=re.IGNORECASE)
+        if p.strip()
+    ] or [cand_norm]
+
+    req_compact = req_norm.replace(" ", "")
+    req_phon = _phonetic_spotify_artist(req_norm)
+    req_skel = _consonant_skeleton(req_norm)
+
+    for idx, part in enumerate(parts):
+        part_compact = part.replace(" ", "")
+        if part == req_norm or (len(req_compact) >= 3 and part_compact == req_compact):
+            return 0 if idx == 0 else 5
+        if len(req_phon) >= 3 and _phonetic_spotify_artist(part) == req_phon:
+            return 8 if idx == 0 else 12
+        # Consonant-skeleton match for short/vowel-shifted Whisper spellings (e.g. "Layna" -> "LANY" -> "ln")
+        if (
+            len(req_skel) >= 2
+            and _consonant_skeleton(part) == req_skel
+            and req_compact[:1] == part_compact[:1]
+            and abs(len(req_compact) - len(part_compact)) <= 2
+            and SequenceMatcher(None, req_compact, part_compact).ratio() >= 0.60
+        ):
+            return 14 if idx == 0 else 18
+
+    if len(req_norm) >= 3 and re.search(rf"\b{re.escape(req_norm)}\b", cand_norm):
+        return 16
+
+    best_ratio = max(
+        (SequenceMatcher(None, req_compact, p.replace(" ", "")).ratio() for p in parts if p),
+        default=0.0,
+    )
+    if len(req_compact) >= 4 and best_ratio >= 0.78:
+        return 24 + int((1.0 - best_ratio) * 100)
+    if len(req_compact) >= 3 and best_ratio >= 0.72 and req_compact[:1] == parts[0].replace(" ", "")[:1]:
+        return 32 + int((1.0 - best_ratio) * 100)
+    return None
+
+
+def _score_spotify_song_match(req_song: str, cand_song: str, artist_exact: bool = False) -> Optional[int]:
+    """Return match score (lower is better) if `cand_song` matches `req_song`, else None."""
+    req_norm = _norm_spotify_text(req_song)
+    cand_norm = _norm_spotify_text(cand_song)
+    cand_base = _strip_track_edition_suffix(cand_song)
+    if not req_norm or not cand_norm:
+        return None
+
+    req_fold = _fold_spotify_homophones(req_norm)
+    cand_fold = _fold_spotify_homophones(cand_norm)
+    cand_base_fold = _fold_spotify_homophones(cand_base)
+
+    req_compact = req_fold.replace(" ", "")
+    req_words = req_fold.split()
+    cand_words = cand_fold.split()
+    cand_base_words = cand_base_fold.split()
+
+    if cand_fold == req_fold or (len(req_compact) >= 2 and cand_fold.replace(" ", "") == req_compact):
+        return 0
+    if cand_base_fold == req_fold or (len(req_compact) >= 2 and cand_base_fold.replace(" ", "") == req_compact):
+        return 6
+    if len(req_words) >= 2 and all(w in cand_base_words for w in req_words):
+        extra = abs(len(cand_base_words) - len(req_words))
+        if extra <= 3:
+            return 12 + extra * 4
+    if len(req_fold) >= 3 and re.search(rf"\b{re.escape(req_fold)}\b", cand_base_fold):
+        extra = max(0, len(cand_base_words) - len(req_words))
+        if extra <= 3:
+            return 16 + extra * 4
+
+    # High word-overlap tolerance when artist is verified (e.g. "Out of My Week" vs "Out Of My League" -> 3/4 words exact!)
+    if len(req_words) >= 3 and len(cand_base_words) >= 3:
+        req_set = set(req_words)
+        cand_set = set(cand_base_words)
+        overlap = len(req_set & cand_set)
+        denom = max(len(req_set), len(cand_set))
+        if overlap / float(denom) >= 0.72:
+            return 22 + int((1.0 - overlap / float(denom)) * 40)
+
+    ratio_full = SequenceMatcher(None, req_fold, cand_fold).ratio()
+    ratio_base = SequenceMatcher(None, req_fold, cand_base_fold).ratio()
+    best_ratio = max(ratio_full, ratio_base)
+    if len(req_compact) >= 4 and best_ratio >= 0.78:
+        return 26 + int((1.0 - best_ratio) * 100)
+
+    # Short 3-char song-title tolerance when artist is verified (e.g. "XSL" -> "XXL" by LANY!)
+    if artist_exact and len(req_compact) == 3 and len(cand_base_fold.replace(" ", "")) == 3:
+        cb = cand_base_fold.replace(" ", "")
+        same_pos = sum(1 for a, b in zip(req_compact, cb) if a == b)
+        if same_pos >= 2:
+            return 24
+
+    # Single-word acoustic/consonant tolerance when artist is verified (e.g. "Start" -> "Stuck" by LANY!)
+    if artist_exact and len(req_words) == 1 and len(cand_base_words) == 1 and len(req_compact) >= 4:
+        cb = cand_base_words[0]
+        if best_ratio >= 0.58 and req_compact[:2] == cb[:2] and abs(len(req_compact) - len(cb)) <= 2:
+            return 34 + int((1.0 - best_ratio) * 60)
+
+    return None
 
 
 def _score_spotify_song_artist_button(
@@ -3961,13 +4117,6 @@ def _score_spotify_song_artist_button(
     if not req_song_norm or not req_artist_norm:
         return None
 
-    cand_song_norm = _norm_spotify_text(raw_song)
-    cand_song_base = _strip_track_edition_suffix(raw_song)
-    cand_artist_norm = _norm_spotify_text(raw_artist)
-    cand_artist_parts = [_norm_spotify_text(p) for p in re.split(r"\s*,\s*|\s+feat\.?\s+|\s+ft\.?\s+", raw_artist, flags=re.IGNORECASE) if p.strip()]
-    if not cand_artist_parts:
-        cand_artist_parts = [cand_artist_norm]
-
     req_combined = f"{req_song_norm} {req_artist_norm}"
     cand_combined = f"{raw_song.lower()} {raw_artist.lower()}"
 
@@ -3976,61 +4125,11 @@ def _score_spotify_song_artist_button(
         if bad in cand_combined and bad not in req_combined:
             return None
 
-    # --- 1. Strict Artist Verification (MANDATORY!) ---
-    artist_score: Optional[int] = None
-    req_artist_compact = req_artist_norm.replace(" ", "")
-    req_artist_phon = _phonetic_spotify_artist(req_artist_norm)
-    for idx, part in enumerate(cand_artist_parts):
-        part_compact = part.replace(" ", "")
-        if part == req_artist_norm or (len(req_artist_compact) >= 3 and part_compact == req_artist_compact):
-            artist_score = 0 if idx == 0 else 5
-            break
-        if len(req_artist_phon) >= 3 and _phonetic_spotify_artist(part) == req_artist_phon:
-            artist_score = 8 if idx == 0 else 12
-            break
-    if artist_score is None:
-        if len(req_artist_norm) >= 3 and re.search(rf"\b{re.escape(req_artist_norm)}\b", cand_artist_norm):
-            artist_score = 12
-        else:
-            # Forgive slight Whisper artist spelling slips (e.g. "Lanie" -> "LANY", "Bruno Marz" -> "Bruno Mars")
-            best_art_ratio = max(
-                (SequenceMatcher(None, req_artist_compact, p.replace(" ", "")).ratio() for p in cand_artist_parts if p),
-                default=0.0,
-            )
-            if len(req_artist_compact) >= 4 and best_art_ratio >= 0.80:
-                artist_score = 25 + int((1.0 - best_art_ratio) * 100)
-            elif len(req_artist_compact) >= 3 and best_art_ratio >= 0.75 and req_artist_compact[0] == cand_artist_parts[0].replace(" ", "")[:1]:
-                artist_score = 35 + int((1.0 - best_art_ratio) * 100)
-
+    artist_score = _score_spotify_artist_match(requested_artist, raw_artist)
     if artist_score is None:
         return None
 
-    # --- 2. Strict Song Title Verification (MANDATORY!) ---
-    song_score: Optional[int] = None
-    req_song_compact = req_song_norm.replace(" ", "")
-    req_song_words = req_song_norm.split()
-    cand_song_words = cand_song_norm.split()
-    cand_base_words = cand_song_base.split()
-
-    if cand_song_norm == req_song_norm or (len(req_song_compact) >= 2 and cand_song_norm.replace(" ", "") == req_song_compact):
-        song_score = 0
-    elif cand_song_base == req_song_norm or (len(req_song_compact) >= 2 and cand_song_base.replace(" ", "") == req_song_compact):
-        song_score = 6
-    elif len(req_song_words) >= 2 and all(w in cand_base_words for w in req_song_words):
-        extra = abs(len(cand_base_words) - len(req_song_words))
-        if extra <= 3:
-            song_score = 14 + extra * 4
-    elif len(req_song_norm) >= 3 and re.search(rf"\b{re.escape(req_song_norm)}\b", cand_song_base):
-        extra = max(0, len(cand_base_words) - len(req_song_words))
-        if extra <= 3:
-            song_score = 18 + extra * 4
-    else:
-        ratio_full = SequenceMatcher(None, req_song_norm, cand_song_norm).ratio()
-        ratio_base = SequenceMatcher(None, req_song_norm, cand_song_base).ratio()
-        best_ratio = max(ratio_full, ratio_base)
-        if len(req_song_compact) >= 4 and best_ratio >= 0.80:
-            song_score = 28 + int((1.0 - best_ratio) * 100)
-
+    song_score = _score_spotify_song_match(requested_song, raw_song, artist_exact=(artist_score <= 18))
     if song_score is None:
         return None
 
@@ -4040,9 +4139,107 @@ def _score_spotify_song_artist_button(
         if ed in raw_song.lower() and ed not in req_song_norm:
             edition_pen += 15
 
-    # Prefer original track over slightly longer variants when scores tie
+    cand_song_words = _norm_spotify_text(raw_song).split()
+    req_song_words = req_song_norm.split()
     total_score = song_score * 2 + artist_score * 2 + edition_pen + min(20, max(0, len(cand_song_words) - len(req_song_words)))
     return (total_score, verb, raw_song, raw_artist)
+
+
+def _extract_visible_spotify_artists(buttons: list[tuple[str, tuple[int, int, int, int]]]) -> list[str]:
+    """Extract real artist names visible in the user's Spotify sidebar/rows (e.g. 'Play LANY', 'Play XXL by LANY')."""
+    artists: list[str] = []
+    seen: set[str] = set()
+    for nm, _rc in buttons:
+        m_by = _SPOTIFY_PLAY_BY_RE.match((nm or "").strip())
+        if m_by:
+            art = m_by.group(3).strip()
+            for part in re.split(r"\s*,\s*", art):
+                p = part.strip()
+                if p and p.lower() not in seen:
+                    seen.add(p.lower())
+                    artists.append(p)
+        elif nm.lower().startswith("play ") and "liked songs" not in nm.lower() and "playlist" not in nm.lower():
+            cand = nm[5:].strip()
+            if 2 <= len(cand) <= 32 and cand.lower() not in seen:
+                seen.add(cand.lower())
+                artists.append(cand)
+    return artists
+
+
+def resolve_spotify_song_artist_via_catalog(
+    song: str,
+    artist: str,
+    visible_artists: Optional[list[str]] = None,
+    itunes_fetch_fn: Optional[Callable[[str, str, int], list[tuple[str, str]]]] = None,
+) -> tuple[str, str]:
+    """Self-correct noisy Whisper `(song, artist)` against visible Spotify artists & Apple iTunes discography.
+
+    Example: ('XSL', 'LANY') -> ('XXL', 'LANY'); ('Out of My Week', 'Layna') -> ('Out Of My League', 'LANY').
+    Returns `(canonical_song, canonical_artist)` (falls back cleanly to original inputs if offline/unmatched).
+    """
+    clean_song = (song or "").strip()
+    clean_artist = (artist or "").strip()
+    if not clean_song or not clean_artist:
+        return clean_song, clean_artist
+
+    # 1. Snap known Whisper phonetic artist spellings (e.g. "Layna"/"Laney" -> "LANY")
+    art_low = _norm_spotify_text(clean_artist)
+    snapped_artist = _SPOTIFY_ARTIST_PHONETIC_FIXES.get(art_low, clean_artist)
+
+    # 2. Also snap against real artists visible in the user's own Spotify Library/screen!
+    if visible_artists and snapped_artist == clean_artist:
+        best_vis: Optional[tuple[int, str]] = None
+        for v_art in visible_artists:
+            sc = _score_spotify_artist_match(clean_artist, v_art)
+            if sc is not None and sc <= 24 and (best_vis is None or sc < best_vis[0]):
+                best_vis = (sc, v_art)
+        if best_vis is not None:
+            snapped_artist = best_vis[1]
+
+    def _default_itunes_fetch(term: str, attribute: str, limit: int) -> list[tuple[str, str]]:
+        params = f"term={quote_plus(term)}&entity=song&limit={limit}"
+        if attribute:
+            params += f"&attribute={quote_plus(attribute)}"
+        url = f"https://itunes.apple.com/search?{params}"
+        req = urllib.request.Request(url, headers={"User-Agent": "KABOOM-Remote/1.5"})
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return []
+        out: list[tuple[str, str]] = []
+        for item in data.get("results", []):
+            tn = str(item.get("trackName") or "").strip()
+            an = str(item.get("artistName") or "").strip()
+            if tn and an:
+                out.append((tn, an))
+        return out
+
+    fetcher = itunes_fetch_fn or _default_itunes_fetch
+
+    # 3. Fast combined lookup (~40ms) first; only fetch full artist discography if fast lookup didn't find a strong match!
+    def _pick_best(cands: list[tuple[str, str]]) -> Optional[tuple[int, str, str]]:
+        best: Optional[tuple[int, str, str]] = None
+        for cand_song, cand_artist in cands:
+            scored = _score_spotify_song_artist_button(f"Play {cand_song} by {cand_artist}", clean_song, snapped_artist)
+            if scored is not None:
+                sc, _verb, m_song, m_artist = scored
+                if best is None or sc < best[0]:
+                    best = (sc, m_song, m_artist)
+        return best
+
+    fast_hit = _pick_best(fetcher(f"{clean_song} {snapped_artist}", "", 10))
+    if fast_hit is not None and fast_hit[0] <= 24:
+        return fast_hit[1], fast_hit[2]
+
+    discog_hit = _pick_best(fetcher(snapped_artist, "artistTerm", 80))
+    best_match = fast_hit
+    if discog_hit is not None and (best_match is None or discog_hit[0] < best_match[0]):
+        best_match = discog_hit
+
+    if best_match is not None:
+        return best_match[1], best_match[2]
+    return clean_song, snapped_artist
 
 
 def _list_spotify_uia_buttons(hwnd: int) -> list[tuple[str, tuple[int, int, int, int]]]:
@@ -4346,6 +4543,7 @@ def spotify_play_song_by_artist(
     list_buttons_fn: Callable[[int], list[tuple[str, tuple[int, int, int, int]]]] = _list_spotify_uia_buttons,
     invoke_button_fn: Callable[[int, str, bool], bool] = _invoke_spotify_uia_button_by_name,
     navigate_url_fn: Optional[Callable[[int, str], bool]] = None,
+    catalog_resolver_fn: Optional[Callable[[str, str, list[str]], tuple[str, str]]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> DesktopActionResult:
     """Search Spotify Web for an exact `<Song> by <Artist>` track and play ONLY a verified artist+song match."""
@@ -4367,31 +4565,43 @@ def spotify_play_song_by_artist(
     url_nav = navigate_url_fn or (
         lambda h, u: _navigate_browser_tab_url(h, u, foreground_fn=foreground_fn, focus_fn=focus_fn, sleep_fn=sleep_fn)
     )
+    # Only call live iTunes API when no mock list_buttons_fn is injected (unless catalog_resolver_fn is explicitly injected)
+    use_default_catalog = catalog_resolver_fn is None and list_buttons_fn is _list_spotify_uia_buttons
 
-    def _find_best_verified_match(buttons: list[tuple[str, tuple[int, int, int, int]]]) -> Optional[tuple[int, str, str, str, str]]:
+    def _find_best_verified_match(
+        buttons: list[tuple[str, tuple[int, int, int, int]]],
+        query_pairs: list[tuple[str, str]],
+    ) -> Optional[tuple[int, str, str, str, str]]:
         best: Optional[tuple[int, str, str, str, str]] = None
         for nm, _rc in buttons:
-            scored = _score_spotify_song_artist_button(nm, clean_song, clean_artist)
-            if scored is not None:
-                sc, verb, m_song, m_artist = scored
-                cand = (sc, verb, m_song, m_artist, nm)
-                if best is None or cand[0] < best[0]:
-                    best = cand
+            for q_s, q_a in query_pairs:
+                scored = _score_spotify_song_artist_button(nm, q_s, q_a)
+                if scored is not None:
+                    sc, verb, m_song, m_artist = scored
+                    cand = (sc, verb, m_song, m_artist, nm)
+                    if best is None or cand[0] < best[0]:
+                        best = cand
         return best
 
-    encoded_query = quote(f"{clean_song} {clean_artist}", safe="")
-    search_url = f"https://open.spotify.com/search/{encoded_query}/tracks"
+    search_song = clean_song
+    search_artist = _SPOTIFY_ARTIST_PHONETIC_FIXES.get(_norm_spotify_text(clean_artist), clean_artist)
+    query_pairs: list[tuple[str, str]] = [(clean_song, clean_artist)]
+    if search_artist != clean_artist:
+        query_pairs.append((clean_song, search_artist))
 
     tab_res = tab_switcher("spotify")
     chrome_hwnd: Optional[int] = None
     had_spotify_tab = bool(tab_res is not None and tab_res.ok)
+    visible_artists: list[str] = []
 
     if had_spotify_tab:
         sleep_fn(0.18)
         chrome_hwnd = _find_active_browser_hwnd(foreground_fn, enum_windows_fn, proc_name_fn)
         if chrome_hwnd:
+            initial_buttons = list_buttons_fn(chrome_hwnd)
+            visible_artists = _extract_visible_spotify_artists(initial_buttons)
             # Fast path (0 navigation!): check if exact verified song+artist is ALREADY visible on Spotify!
-            instant_hit = _find_best_verified_match(list_buttons_fn(chrome_hwnd))
+            instant_hit = _find_best_verified_match(initial_buttons, query_pairs)
             if instant_hit is not None:
                 _sc, verb, m_song, m_artist, btn_name = instant_hit
                 if verb == "pause":
@@ -4408,8 +4618,42 @@ def spotify_play_song_by_artist(
                         detail=f"spotify_song_instant hwnd={chrome_hwnd} btn={btn_name!r}",
                         app_canonical="chrome",
                     )
-            # Not on current page -> navigate the same Spotify tab straight to Songs search results!
-            url_nav(chrome_hwnd, search_url)
+
+    # Self-correct noisy Whisper song/artist via visible Spotify library + free Apple iTunes discography BEFORE searching!
+    if catalog_resolver_fn is not None:
+        search_song, search_artist = catalog_resolver_fn(search_song, search_artist, visible_artists)
+    elif use_default_catalog:
+        search_song, search_artist = resolve_spotify_song_artist_via_catalog(
+            search_song, search_artist, visible_artists=visible_artists
+        )
+    if (search_song, search_artist) not in query_pairs:
+        query_pairs.insert(0, (search_song, search_artist))
+
+    # Re-check current Spotify page with the self-corrected official title/artist before even navigating!
+    if had_spotify_tab and chrome_hwnd and (search_song != clean_song or search_artist != clean_artist):
+        recheck_hit = _find_best_verified_match(list_buttons_fn(chrome_hwnd), query_pairs)
+        if recheck_hit is not None:
+            _sc, verb, m_song, m_artist, btn_name = recheck_hit
+            if verb == "pause":
+                return DesktopActionResult(
+                    ok=True,
+                    summary=f"{m_song} by {m_artist} is already playing on Spotify!",
+                    detail=f"spotify_song_already_playing hwnd={chrome_hwnd} btn={btn_name!r}",
+                    app_canonical="chrome",
+                )
+            if invoke_button_fn(chrome_hwnd, btn_name, True):
+                return DesktopActionResult(
+                    ok=True,
+                    summary=f"Done! Playing {m_song} by {m_artist} on Spotify.",
+                    detail=f"spotify_song_corrected_instant hwnd={chrome_hwnd} btn={btn_name!r}",
+                    app_canonical="chrome",
+                )
+
+    encoded_query = quote(f"{search_song} {search_artist}", safe="")
+    search_url = f"https://open.spotify.com/search/{encoded_query}/tracks"
+
+    if had_spotify_tab and chrome_hwnd:
+        url_nav(chrome_hwnd, search_url)
     else:
         open_res = url_opener(search_url)
         if not open_res.ok:
@@ -4426,7 +4670,7 @@ def spotify_play_song_by_artist(
         if not chrome_hwnd:
             chrome_hwnd = _find_active_browser_hwnd(foreground_fn, enum_windows_fn, proc_name_fn)
         if chrome_hwnd:
-            hit = _find_best_verified_match(list_buttons_fn(chrome_hwnd))
+            hit = _find_best_verified_match(list_buttons_fn(chrome_hwnd), query_pairs)
             if hit is not None:
                 _sc, verb, m_song, m_artist, btn_name = hit
                 if verb == "pause":
@@ -4440,14 +4684,14 @@ def spotify_play_song_by_artist(
                     return DesktopActionResult(
                         ok=True,
                         summary=f"Done! Playing {m_song} by {m_artist} on Spotify.",
-                        detail=f"spotify_song_searched hwnd={chrome_hwnd} btn={btn_name!r}",
+                        detail=f"spotify_song_searched hwnd={chrome_hwnd} q=({search_song!r},{search_artist!r}) btn={btn_name!r}",
                         app_canonical="chrome",
                     )
         sleep_fn(0.4)
 
     return DesktopActionResult(
         ok=False,
-        summary=f"I searched Spotify for {clean_song} by {clean_artist}, but couldn't find an exact match by {clean_artist} on screen.",
-        detail=f"spotify_song_no_verified_match song={clean_song!r} artist={clean_artist!r} hwnd={chrome_hwnd or 0}",
+        summary=f"I searched Spotify for {search_song} by {search_artist}, but couldn't find an exact match by {search_artist} on screen.",
+        detail=f"spotify_song_no_verified_match song={search_song!r} artist={search_artist!r} hwnd={chrome_hwnd or 0}",
         app_canonical="chrome",
     )

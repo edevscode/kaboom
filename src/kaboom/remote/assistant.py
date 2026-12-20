@@ -316,7 +316,7 @@ _SPOTIFY_LIKED_SONGS_RE = re.compile(
     r"(?:(shuffle)|(?:i[\-\s]?play|play|resume))"
     r"(?:[\s,]+(?:mo|na|naman))?"
     r"(?:[\s,]+(?:all|lahat|ng|ang|yung|the|my|ko))*"
-    r"[\s,]+(?:spotify[\s,]+)?liked[\s,]+songs?"
+    r"[\s,]+(?:spotify[\s,]+)?(?:liked|like)[\s,]+songs?"
     r"(?:[\s,]+(?:ko|playlist))?"
     r"(?:[\s,]+(?:on|in|sa)[\s,]+spotify)?"
     r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
@@ -668,7 +668,7 @@ def _is_safe_bare_website_candidate(cand: str, article: str = "") -> bool:
 _OPEN_APP_RE = re.compile(
     r"\b(?:open|launch|start|buksan)\b\s+(?:up\s+)?(?:(a|an|another|new|the)\s+)?"
     r"(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|enti[\s\-]?gravity|auntie\s+gravity|and\s+gravity|"
-    r"vs\s*code|vscode|visual\s+studio\s+code|cursor|windsurf|"
+    r"vs\s*code|vscode|bs\s*code|bscode|visual\s+studio\s+code|cursor|windsurf|"
     r"google\s+chrome|chrome|microsoft\s+edge|edge|firefox|notepad|windows\s+terminal|terminal|"
     r"file\s+explorer|file\s+manager|explorer|discord|telegram|"
     r"microsoft\s+word|ms\s+word|word|microsoft\s+excel|ms\s+excel|excel|"
@@ -945,6 +945,20 @@ class DeeDeeAssistant:
         with self._lock:
             p_stage = self.memory.prompt_stage
             mem_app = self._target_ide_app_locked()
+
+        # Guard against degenerate Whisper repetition-loop hallucinations (e.g. "Google, open Google, open Google...")
+        if strict_keywords and p_stage == "idle":
+            _loop_toks = [t.strip(".,!?;:\"'").lower() for t in raw.split() if t.strip(".,!?;:\"'")]
+            if len(_loop_toks) >= 8 and (len(set(_loop_toks)) / float(len(_loop_toks))) < 0.30:
+                return AssistantTurnResult(
+                    spoken_reply="",
+                    action="none",
+                    awake=False,
+                    ignored=True,
+                    continue_listening=True,
+                    prompt_mode="idle",
+                    prompt_has_text=False,
+                )
 
         # 0A. Active Prompt Collection Mode ("collecting"):
         #     Accumulate spoken prompt chunks silently until 15s idle (or explicit cancel/done)!
@@ -1391,7 +1405,7 @@ class DeeDeeAssistant:
         m_gsearch = _GOOGLE_SEARCH_RE.match(clean_body)
         if m_gsearch:
             search_q = m_gsearch.group(1).strip(" .,:;!?\"'`")
-            if search_q:
+            if search_q and len(search_q.split()) <= 12:
                 reply = f"Okay{who}, I will search Google for {search_q} in Chrome now."
                 self._remember(raw, reply)
                 return AssistantTurnResult(

@@ -355,7 +355,7 @@ except Exception:
     _HAS_SCIPY_SIGNAL = False
 
 
-def _bandpass_speech(x: np.ndarray, sr: int = 16000, low_hz: float = 110.0, high_hz: float = 3800.0) -> np.ndarray:
+def _bandpass_speech(x: np.ndarray, sr: int = 16000, low_hz: float = 80.0, high_hz: float = 7600.0) -> np.ndarray:
     if _HAS_SCIPY_SIGNAL and x.size >= 32:
         nyq = sr * 0.5
         sos = _butter(4, [low_hz / nyq, min(high_hz / nyq, 0.98)], btype="bandpass", output="sos")
@@ -368,22 +368,24 @@ def _bandpass_speech(x: np.ndarray, sr: int = 16000, low_hz: float = 110.0, high
     lo_ramp = (freqs >= (low_hz * 0.7)) & (freqs < low_hz)
     if np.any(lo_ramp):
         mask[lo_ramp] = 0.5 - 0.5 * np.cos(np.pi * (freqs[lo_ramp] - low_hz * 0.7) / (low_hz * 0.3))
-    mask[freqs > (high_hz * 1.15)] = 0.0
-    hi_ramp = (freqs > high_hz) & (freqs <= (high_hz * 1.15))
-    if np.any(hi_ramp):
-        mask[hi_ramp] = 0.5 + 0.5 * np.cos(np.pi * (freqs[hi_ramp] - high_hz) / (high_hz * 0.15))
+    hi_cut = min(high_hz * 1.04, sr * 0.495)
+    mask[freqs > hi_cut] = 0.0
+    hi_ramp = (freqs > high_hz) & (freqs <= hi_cut)
+    if np.any(hi_ramp) and hi_cut > high_hz:
+        mask[hi_ramp] = 0.5 + 0.5 * np.cos(np.pi * (freqs[hi_ramp] - high_hz) / (hi_cut - high_hz))
     return np.fft.irfft(spec * mask, n=x.size).astype(np.float32)
 
 
 def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarray, dict]:
-    # Isolate human speech via bandpass filtering, adaptive STFT spectral gating, and RMS normalization.
+    # Isolate human speech cleanly: 80-7600Hz bandpass (preserves crisp S/T/K/X/F consonants!),
+    # SNR-adaptive spectral gating (ZERO harsh gating when voice is already clean >= 16dB!), and RMS normalization.
     t0 = time.perf_counter()
     audio_sec = float(audio.size) / float(sr) if sr > 0 else 0.0
     if audio.size < 400:
         return audio, {"dsp_ms": 0.0, "audio_sec": round(audio_sec, 2), "snr_db": 0.0, "skipped_noise": True}
 
     x = audio.astype(np.float32) - float(np.mean(audio))
-    x = _bandpass_speech(x, sr=sr, low_hz=110.0, high_hz=3800.0)
+    x = _bandpass_speech(x, sr=sr, low_hz=80.0, high_hz=7600.0)
 
     n_fft = 512
     hop = 160
@@ -407,36 +409,40 @@ def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarra
         speech_e = float(np.percentile(frame_energy, 85) + 1e-10)
         snr_db = float(10.0 * np.log10(max(speech_e, 1e-10) / noise_e))
 
-        # Keep gain floor gentle on very short clips so crisp 1-word commands stay intact
-        oversub = 1.50 if audio_sec >= 1.5 else 1.10
-        floor = 0.11 if audio_sec >= 1.5 else 0.18
-        gain = np.maximum(floor, 1.0 - oversub * (noise_mag / (mag + 1e-7)))
-        if n_frames >= 3:
-            g_smooth = gain.copy()
-            g_smooth[1:-1] = 0.2 * gain[:-2] + 0.6 * gain[1:-1] + 0.2 * gain[2:]
-            gain = g_smooth
+        # Only apply spectral subtraction when background noise is actually significant!
+        # Clean voice (snr >= 16 dB) bypasses spectral subtraction completely to avoid consonant distortion.
+        if snr_db < 16.0:
+            if snr_db < 10.0 and audio_sec >= 1.5:
+                oversub, floor = 1.15, 0.16
+            else:
+                oversub, floor = 0.65, 0.25
+            gain = np.maximum(floor, 1.0 - oversub * (noise_mag / (mag + 1e-7)))
+            if n_frames >= 3:
+                g_smooth = gain.copy()
+                g_smooth[1:-1] = 0.2 * gain[:-2] + 0.6 * gain[1:-1] + 0.2 * gain[2:]
+                gain = g_smooth
 
-        out_frames = np.fft.irfft(spec * gain, n=n_fft, axis=1) * win
-        y = np.zeros(xp.size, dtype=np.float32)
-        wsum = np.zeros(xp.size, dtype=np.float32)
-        win2 = win * win
-        for i in range(n_frames):
-            s = i * hop
-            y[s:s + n_fft] += out_frames[i]
-            wsum[s:s + n_fft] += win2
-        valid = wsum > 1e-6
-        y[valid] /= wsum[valid]
-        x = y[:x.size]
+            out_frames = np.fft.irfft(spec * gain, n=n_fft, axis=1) * win
+            y = np.zeros(xp.size, dtype=np.float32)
+            wsum = np.zeros(xp.size, dtype=np.float32)
+            win2 = win * win
+            for i in range(n_frames):
+                s = i * hop
+                y[s:s + n_fft] += out_frames[i]
+                wsum[s:s + n_fft] += win2
+            valid = wsum > 1e-6
+            y[valid] /= wsum[valid]
+            x = y[:x.size]
 
         # Recompute active RMS on isolated signal and trim leading/trailing dead silence
         frame_sq = np.mean(np.lib.stride_tricks.sliding_window_view(np.pad(x, (0, pad_len)), n_fft)[::hop] ** 2, axis=1)
         active_rms = float(np.sqrt(np.percentile(frame_sq, 85)) + 1e-8)
         frame_rms = np.sqrt(frame_sq)
         noise_floor_rms = float(np.percentile(frame_rms, 25))
-        speech_gate = max(0.0045, noise_floor_rms * 2.2, active_rms * 0.22)
+        speech_gate = max(0.0045, noise_floor_rms * 2.2, active_rms * 0.20)
         active_idx = np.flatnonzero(frame_rms >= speech_gate)
         if active_idx.size > 0:
-            pad_samples = int(sr * 0.18)
+            pad_samples = int(sr * 0.22)
             start_s = max(0, int(active_idx[0]) * hop - pad_samples)
             end_s = min(x.size, int(active_idx[-1]) * hop + n_fft + pad_samples)
             if (end_s - start_s) >= 400 and (end_s - start_s) < int(x.size * 0.92):
@@ -532,8 +538,10 @@ def main() -> int:
                 segs, _ = model.transcribe(
                     iso_arr,
                     language="en",
-                    beam_size=1,
-                    temperature=0.0,
+                    beam_size=2,
+                    temperature=(0.0, 0.2),
+                    repetition_penalty=1.2,
+                    no_repeat_ngram_size=3,
                     without_timestamps=True,
                     condition_on_previous_text=False,
                     no_speech_threshold=0.6,
@@ -541,14 +549,20 @@ def main() -> int:
                     log_prob_threshold=-1.0,
                     vad_filter=True,
                     vad_parameters={
-                        "threshold": 0.55,
-                        "min_speech_duration_ms": 200,
+                        "threshold": 0.42,
+                        "min_speech_duration_ms": 160,
                         "min_silence_duration_ms": 300,
-                        "speech_pad_ms": 140,
+                        "speech_pad_ms": 220,
                     },
                     initial_prompt=prompt or None,
                 )
                 text = " ".join(s.text.strip() for s in segs).strip()
+                # Drop degenerate Whisper repetition loops (e.g. "open Google, open Google, ...")
+                tokens = [t.strip(".,!?;:\"'").lower() for t in text.split() if t.strip(".,!?;:\"'")]
+                if len(tokens) >= 8:
+                    unique_ratio = len(set(tokens)) / float(len(tokens))
+                    if unique_ratio < 0.28:
+                        text = ""
                 whisper_ms = (time.perf_counter() - tw) * 1000.0
             metrics["whisper_ms"] = round(whisper_ms, 1)
             sys.stdout.write(json.dumps({"ok": True, "text": text, "metrics": metrics}, ensure_ascii=False) + "\n")
