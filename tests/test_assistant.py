@@ -626,8 +626,11 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertIn("cancelled", t_cancel["spoken_reply"].lower())
             self.assertEqual(prompt_mock.call_count, 1)
 
-            # Direct short project open ("open trackqa") also routes to open_project
-            t_short = ctrl.handle_hud_command("open trackqa", from_voice=True, defer_execution=True)
+            # Two-turn interactive folder open ("open folder" -> DeeDee asks name -> "trackqa" -> open_project!)
+            t_ask_f = ctrl.handle_hud_command("open folder", from_voice=True, defer_execution=True)
+            self.assertEqual(t_ask_f["action"], "await_folder")
+            self.assertIn("folder", t_ask_f["spoken_reply"].lower())
+            t_short = ctrl.handle_hud_command("trackqa", from_voice=True, defer_execution=True)
             self.assertEqual(t_short["action"], "open_project")
 
             # Status speaks real PC status aloud
@@ -2239,28 +2242,64 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             cur_ctx["val"] = desk_mod.ForegroundContext(branch="desktop")
             self.assertEqual(ctrl.handle_hud_command("open antigravity", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
             self.assertEqual(ctrl.handle_hud_command("open chrome", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
-            for blocked in ("open project folder trackqa", "open chat panel", "type this prompt", "new tab", "open incognito", "open youtube", "open website github", "search on google python"):
+            for blocked in ("open folder", "open project folder trackqa", "open chat panel", "type this prompt", "new tab", "open incognito", "open youtube", "open website github", "search on google python"):
                 r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
                 self.assertEqual(r["action"], "none", f"Must reject {blocked!r} on Desktop")
                 self.assertIn("rejected", r["spoken_reply"].lower())
 
-            # B. Inside Antigravity (Branch 1 IDE): project/chat/prompt + same-level PC apps + play <song> allowed; Chrome inner REJECTED!
+            # B. Inside Antigravity (Branch 1 IDE): 2-turn "open folder" -> "TrackQA", chat/prompt, same-level PC apps, and play <song> allowed; Chrome inner REJECTED!
             cur_ctx["val"] = desk_mod.ForegroundContext(branch="ide", app_canonical="antigravity", hwnd=802)
+            # 2-turn interactive folder flow: "open folder" asks for folder name -> "TrackQA" opens it!
+            r_ask_f = ctrl.handle_hud_command("open folder", from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(r_ask_f["action"], "await_folder")
+            self.assertTrue(r_ask_f["awake"])
+            self.assertIn("name of the folder", r_ask_f["spoken_reply"].lower())
+            r_f_name = ctrl.handle_hud_command("TrackQA", from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(r_f_name["action"], "open_project")
+            ctrl.execute_pending_hud_action(r_f_name["pending_action_id"])
+            proj_mock.assert_called_once()
+
+            # Cancel during awaiting_folder exits cleanly
+            r_ask_f2 = ctrl.handle_hud_command("open folder", from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(r_ask_f2["action"], "await_folder")
+            r_f_cancel = ctrl.handle_hud_command("cancel", from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(r_f_cancel["action"], "none")
+            self.assertIn("cancelled", r_f_cancel["spoken_reply"].lower())
+
+            # Regression guard for 16:02-16:13 remote.log: prompt-echo noise ("Open app", "Open Hub", "Open app, open website") MUST NEVER open a folder or app!
+            for echo_noise in (
+                "Open app",
+                "Open Hub",
+                "Open app, open website",
+                "Open app, open",
+                "Open app, open the internet and write it through",
+                "website, open app",
+                "Word, open app",
+                "Google, open app",
+            ):
+                r_noise = ctrl.handle_hud_command(echo_noise, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertTrue(r_noise["ignored"], f"Must ignore Whisper prompt-echo noise: {echo_noise!r}")
+
             self.assertEqual(ctrl.handle_hud_command("open project folder trackqa", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_project")
             self.assertEqual(ctrl.handle_hud_command("open chat panel", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_chat_panel")
             self.assertEqual(ctrl.handle_hud_command("open chrome", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
             self.assertEqual(ctrl.handle_hud_command("play XXL by LANY", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "spotify_control")
-            for blocked in ("new tab", "open incognito", "open youtube", "open website spotify", "search on google python"):
+            for blocked in ("new tab", "NewTab", "open incognito", "open youtube", "open website spotify", "search on google python"):
                 r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
                 self.assertEqual(r["action"], "none", f"Must reject Chrome inner {blocked!r} inside Antigravity")
                 self.assertIn("rejected", r["spoken_reply"].lower())
 
-            # C. Inside Chrome on Facebook (Branch 2A Browser Page): new tab + incognito + same-level PC apps allowed; websites REJECTED until New Tab!
+            # C. Inside Chrome on Facebook (Branch 2A Browser Page): new tab (including one-word 'NewTab'/'Newtab,') + incognito + same-level PC apps allowed; websites & open folder REJECTED!
             cur_ctx["val"] = desk_mod.ForegroundContext(branch="browser", sub_branch="page", app_canonical="chrome", hwnd=803, title="Facebook - Google Chrome")
-            self.assertEqual(ctrl.handle_hud_command("new tab", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "browser_new_tab")
+            for nt_phrase in ("new tab", "NewTab", "Newtab,"):
+                self.assertEqual(
+                    ctrl.handle_hud_command(nt_phrase, from_voice=True, defer_execution=True, strict_keywords=True)["action"],
+                    "browser_new_tab",
+                    f"Must match new tab for {nt_phrase!r}",
+                )
             self.assertEqual(ctrl.handle_hud_command("open incognito", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "browser_incognito")
             self.assertEqual(ctrl.handle_hud_command("open antigravity", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
-            for blocked in ("open youtube", "open website spotify", "search on google python", "open project folder trackqa", "open chat panel"):
+            for blocked in ("open youtube", "open website spotify", "search on google python", "open folder", "open project folder trackqa", "open chat panel"):
                 r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
                 self.assertEqual(r["action"], "none", f"Must reject {blocked!r} on existing Browser tab")
                 self.assertIn("rejected", r["spoken_reply"].lower())

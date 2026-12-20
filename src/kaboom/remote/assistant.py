@@ -19,6 +19,7 @@ import json
 import re
 import ssl
 import threading
+import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
@@ -47,6 +48,7 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "smart_close",
         "window_state",
         "open_project",
+        "await_folder",
         "open_chat_panel",
         "close_window",
         "switch_window",
@@ -104,6 +106,7 @@ class ConversationMemory:
     last_project_name: str = ""
     last_project_path: str = ""
     chat_panel_open: bool = False
+    awaiting_folder_until: float = 0.0
     prompt_stage: str = "idle"  # "idle" | "collecting" | "confirming"
     prompt_chunks: list[str] = field(default_factory=list)
     turns: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=20))
@@ -337,11 +340,20 @@ _SPOTIFY_PLAY_SONG_BY_ARTIST_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Browser-only inner branch commands ("new tab", "open new tab", "open incognito")
+# Two-turn interactive folder request inside Antigravity ("open folder" -> "What is the name of the folder?")
+_ASK_FOLDER_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:open|buksan|load)[\s,]+(?:a[\s,]+|the[\s,]+|my[\s,]+)?"
+    r"(?:project[\s,]+folder|folder|project)(?:[\s,]+(?:inside|in|on|sa)[\s,]+antigravity)?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Browser-only inner branch commands ("new tab", "NewTab", "open new tab", "open incognito")
 _BROWSER_NEW_TAB_RE = re.compile(
     r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
     r"(?:(?:open|add|create|buksan)[\s,]+(?:a[\s,]+|another[\s,]+)?)?"
-    r"(?:new[\s,]+tab|bagong[\s,]+tab)"
+    r"(?:new[\s,]*tab|bagong[\s,]+tab)"
     r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
     re.IGNORECASE,
 )
@@ -395,11 +407,16 @@ _MEDIA_SKIP_RE = re.compile(
 )
 
 # Explicit PC-app-ONLY identifier ("open app UiPath", "open app VS Code", "open program Word") — ZERO browser fallback!
+# Requires space (not comma!) after 'app' so Whisper prompt echoes like "Open app, open website" are rejected.
 _OPEN_APP_EXPLICIT_RE = re.compile(
     r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
-    r"(?:open|launch|start|buksan)[\s,]+(?:the[\s,]+|my[\s,]+)?"
-    r"(?:app|application|program|software|tool)[\s,:-]+(.+?)(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    r"(?:open|launch|start|buksan)\s+(?:the\s+|my\s+)?"
+    r"(?:app|application|program|software|tool)\s+([a-zA-Z0-9][a-zA-Z0-9._\-\s]{1,36}?)"
+    r"(?:\s+(?:now|please|pls|na))?[\s,.!?]*$",
     re.IGNORECASE,
+)
+_EXPLICIT_APP_BLOCKED_FIRST_WORDS: frozenset[str] = frozenset(
+    {"open", "website", "site", "app", "application", "folder", "project", "google", "the", "a", "an", "to", "for", "and", "or", "on", "in"}
 )
 
 # Explicit open-website & Google search patterns (NO bare "Google <anything>" so "Google Play" never false-triggers!)
@@ -485,6 +502,8 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("switch to github", "switch_window", {"target": "github", "direction": "next"}),
     ("open chat panel", "open_chat_panel", {"app": "antigravity"}),
     ("open ai chat panel", "open_chat_panel", {"app": "antigravity"}),
+    ("open folder", "await_folder", {}),
+    ("open project folder", "await_folder", {}),
     ("type this prompt", "await_prompt", {}),
     ("wake up", "wake_up", {}),
     ("status", "status", {}),
@@ -575,6 +594,14 @@ _DIRECT_OPEN_TARGET_RE = re.compile(
 )
 _NON_PROJECT_OPEN_WORDS: frozenset[str] = frozenset(
     {
+        "app",
+        "apps",
+        "application",
+        "website",
+        "site",
+        "folder",
+        "project",
+        "open",
         "chat",
         "chat panel",
         "ai chat",
@@ -585,7 +612,6 @@ _NON_PROJECT_OPEN_WORDS: frozenset[str] = frozenset(
         "live view",
         "menu",
         "status",
-        "apps",
         "my apps",
         "workspace",
         "my workspace",
@@ -882,14 +908,17 @@ class DeeDeeAssistant:
         sub = foreground_ctx.sub_branch
 
         # Branch 1: IDE inner actions ONLY allowed when focused inside an IDE (Antigravity / VS Code / etc.)
-        if act in ("open_project", "open_chat_panel", "await_prompt", "send_ai_prompt"):
+        if act in ("open_project", "await_folder", "open_chat_panel", "await_prompt", "send_ai_prompt"):
             if branch != "ide":
                 if act == "await_prompt":
                     with self._lock:
                         self.memory.prompt_stage = "idle"
                         self.memory.prompt_chunks.clear()
-                if act == "open_project":
-                    msg = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first before opening a project folder."
+                elif act == "await_folder":
+                    with self._lock:
+                        self.memory.awaiting_folder_until = 0.0
+                if act in ("open_project", "await_folder"):
+                    msg = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first before opening a folder."
                 else:
                     msg = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first."
                 return AssistantTurnResult(
@@ -1008,6 +1037,10 @@ class DeeDeeAssistant:
         with self._lock:
             p_stage = self.memory.prompt_stage
             mem_app = self._target_ide_app_locked()
+            now_mono = time.monotonic()
+            awaiting_folder = self.memory.awaiting_folder_until > now_mono
+            if not awaiting_folder and self.memory.awaiting_folder_until > 0.0:
+                self.memory.awaiting_folder_until = 0.0
 
         # Guard against degenerate Whisper repetition-loop hallucinations (e.g. "Google, open Google, open Google...")
         if strict_keywords and p_stage == "idle":
@@ -1200,6 +1233,65 @@ class DeeDeeAssistant:
                 prompt_mode="confirming",
                 prompt_has_text=True,
             )
+
+        # 0C. Active Two-Turn Folder Name Prompt ("open folder" -> DeeDee asked "What is the name of the folder?"):
+        if awaiting_folder and p_stage == "idle":
+            target_txt = (clean_body or raw).strip()
+            if _CANCEL_PROMPT_RE.match(target_txt):
+                with self._lock:
+                    self.memory.awaiting_folder_until = 0.0
+                reply = f"Okay{who}, cancelled opening a folder."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            if foreground_ctx is not None and foreground_ctx.branch != "ide":
+                with self._lock:
+                    self.memory.awaiting_folder_until = 0.0
+                reply = f"Rejected{who}, focus left Antigravity. Switch back to Antigravity and say open folder again."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            cand_folder = re.sub(
+                r"^(?:(?:open|the|my|folder|project(?:\s+folder)?|named|called)\s+)+",
+                "",
+                target_txt,
+                flags=re.IGNORECASE,
+            ).strip(" .,:;!?\"'`")
+            cand_folder = re.sub(r"\s+(?:folder|project)$", "", cand_folder, flags=re.IGNORECASE).strip(" .,:;!?\"'`")
+
+            if (
+                cand_folder
+                and len(cand_folder.split()) <= 4
+                and cand_folder.lower() not in _NON_PROJECT_OPEN_WORDS
+                and cand_folder.lower() not in _NON_WEBSITE_OPEN_WORDS
+            ):
+                checker = folder_exists_fn or (lambda q: find_project_folder(q) is not None)
+                if folder_exists_fn is None or bool(checker(cand_folder)):
+                    with self._lock:
+                        self.memory.awaiting_folder_until = 0.0
+                        target_app = (
+                            foreground_ctx.app_canonical
+                            if (foreground_ctx is not None and foreground_ctx.app_canonical)
+                            else self._target_ide_app_locked()
+                        )
+                    ide_label = "Antigravity" if target_app == "antigravity" else target_app.title()
+                    reply = f"Okay{who}, I will open the {cand_folder} folder inside {ide_label} now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="open_project",
+                        params={"project": cand_folder, "app": target_app, "new_window": False},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+                with self._lock:
+                    self.memory.awaiting_folder_until = time.monotonic() + 30.0
+                reply = f"I couldn't find a folder named {cand_folder}{who}. Say the folder name again, or say cancel."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="await_folder", awake=True)
+
+            # Unrelated chatter while awaiting folder name -> stay waiting quietly
+            return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
 
         # In Standby require_wake_word mode (when NOT in strict_keywords universal-trigger mode),
         # ignore background chatter unless user calls DeeDee's name or urgent shutdown cancel/confirm.
@@ -1464,11 +1556,17 @@ class DeeDeeAssistant:
             )
 
         #    4c-2b. Explicit PC-App-ONLY identifier ("open app UiPath", "open app VS Code", "open app Word")
-        #           NEVER falls back to browser or Google Search!
+        #           NEVER falls back to browser or Google Search! Rejects prompt-echo noise like "Open app, open website".
         m_app_exp = _OPEN_APP_EXPLICIT_RE.match(clean_body)
         if m_app_exp:
             exp_app = m_app_exp.group(1).strip(" .,:;!?\"'`")
-            if exp_app and exp_app.lower() not in _NON_PROJECT_OPEN_WORDS:
+            exp_words = exp_app.lower().split()
+            if (
+                exp_app
+                and 1 <= len(exp_words) <= 3
+                and exp_words[0] not in _EXPLICIT_APP_BLOCKED_FIRST_WORDS
+                and exp_app.lower() not in _NON_PROJECT_OPEN_WORDS
+            ):
                 canon_exp = normalize_app_key(exp_app)
                 if canon_exp in ("antigravity", "vscode", "cursor", "windsurf", "chrome", "edge", "firefox"):
                     label = "Antigravity" if canon_exp == "antigravity" else canon_exp.title()
@@ -1711,6 +1809,19 @@ class DeeDeeAssistant:
                 awake=not strict_keywords,
             )
 
+        #    4e-0. Two-Turn Interactive Folder Prompt ("open folder" / "open project folder" -> DeeDee asks for folder name!)
+        if _ASK_FOLDER_RE.match(clean_body):
+            with self._lock:
+                self.memory.awaiting_folder_until = time.monotonic() + 30.0
+            reply = f"Okay{who}, what is the name of the folder you want to open?"
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="await_folder",
+                show_live=visual_mod,
+                awake=True,
+            )
+
         #    4e. Open ANY Project Folder Dynamically ("open project folder <NAME>", "open folder <NAME>")
         for pat in _PROJECT_PATTERNS:
             m = pat.search(clean_body)
@@ -1799,24 +1910,9 @@ class DeeDeeAssistant:
                         awake=not strict_keywords,
                     )
 
-                # 3) Existing local project folder on this PC (e.g. "open trackqa", "open kaboom")
-                if normalize_app_key(cand) is None and cand.lower() not in _NON_WEBSITE_OPEN_WORDS:
-                    checker = folder_exists_fn or (lambda q: find_project_folder(q) is not None)
-                    if bool(checker(cand)):
-                        with self._lock:
-                            target_app = self.memory.last_app or "antigravity"
-                        ide_label = "Antigravity" if target_app == "antigravity" else target_app.title()
-                        reply = f"Okay{who}, I will open the {cand} project folder inside {ide_label} now."
-                        self._remember(raw, reply)
-                        return AssistantTurnResult(
-                            spoken_reply=reply,
-                            action="open_project",
-                            params={"project": cand, "app": target_app, "new_window": False},
-                            show_live=visual_mod,
-                            awake=not strict_keywords,
-                        )
-
-                # 4) Universal installed PC app discovery (Start Menu .lnk + App Paths + Windows StartApps)
+                # 3) Universal installed PC app discovery (Start Menu .lnk + App Paths + Windows StartApps)
+                #    NOTE: Plain "open <word>" NEVER opens project folders anymore (zero random 'app'/'Hub' folder opens!).
+                #    To open a project folder inside Antigravity, say "open folder" -> DeeDee asks for the folder name!
                 if not article and cand.lower() not in _NON_WEBSITE_OPEN_WORDS and bool(app_checker(cand)):
                     label = cand.title() if cand.islower() else cand
                     reply = f"Okay{who}, I will open {label} now."
@@ -1829,7 +1925,7 @@ class DeeDeeAssistant:
                         awake=not strict_keywords,
                     )
 
-                # 5) Inside Browser -> New Tab branch ONLY: allow unlimited bare website open ("open animepahe")!
+                # 4) Inside Browser -> New Tab branch ONLY: allow unlimited bare website open ("open animepahe")!
                 if (
                     foreground_ctx is not None
                     and foreground_ctx.branch == "browser"
@@ -1875,6 +1971,17 @@ class DeeDeeAssistant:
         fuzzy_hit = _match_fuzzy_safe_command(clean_body)
         if fuzzy_hit is not None:
             f_act, f_params = fuzzy_hit
+            if f_act == "await_folder":
+                with self._lock:
+                    self.memory.awaiting_folder_until = time.monotonic() + 30.0
+                reply = f"Okay{who}, what is the name of the folder you want to open?"
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="await_folder",
+                    show_live=visual_mod,
+                    awake=True,
+                )
             if f_act == "await_prompt":
                 with self._lock:
                     self.memory.prompt_stage = "collecting"

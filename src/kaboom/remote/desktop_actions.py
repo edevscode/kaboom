@@ -3529,9 +3529,11 @@ def _score_installed_app_candidate(query: str, entry: _InstalledAppEntry) -> Opt
             continue
         if n_low == cand_q or n_compact == cand_compact:
             return (0, q_idx * 10 + sec_penalty)
-        if len(cand_q) >= 3 and re.search(rf"\b{re.escape(cand_q)}\b", n_low):
+        if (len(cand_q) >= 4 or cand_q in _APP_QUERY_ALIASES) and re.search(rf"\b{re.escape(cand_q)}\b", n_low):
             return (1, q_idx * 10 + len(n_low) + sec_penalty)
-        if len(cand_words) >= 1 and all(any(nw == cw or (len(cw) >= 4 and nw.startswith(cw)) for nw in n_words) for cw in cand_words):
+        if len(cand_words) >= 2 and all(any(nw == cw or (len(cw) >= 4 and nw.startswith(cw)) for nw in n_words) for cw in cand_words):
+            return (2, q_idx * 10 + len(n_low) + sec_penalty)
+        if len(cand_words) == 1 and len(cand_q) >= 4 and any(nw.startswith(cand_q) for nw in n_words):
             return (2, q_idx * 10 + len(n_low) + sec_penalty)
         if len(cand_compact) >= 4 and cand_compact in n_compact:
             return (3, q_idx * 10 + len(n_low) + sec_penalty)
