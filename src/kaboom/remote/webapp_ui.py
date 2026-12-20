@@ -332,6 +332,17 @@ let liveScreenOn = false;
 let liveTimer = null;
 let screenInFlight = false;
 let lastScreenUrl = null;
+let lastScreenEtag = "";
+
+function triggerWarmup() {{
+  try {{
+    fetch("/api/warmup", {{
+      method: "POST",
+      headers: authHeaders({{ "Content-Type": "application/json" }}),
+      body: "{{}}"
+    }}).catch(() => {{}});
+  }} catch (_) {{}}
+}}
 
 function setVisualState(cls, icon, title, sub) {{
   const wrap = document.getElementById("orbWrap");
@@ -523,7 +534,15 @@ function stopSpeaking() {{
   }}
 }}
 
-async function speakAloud(text, onDone) {{
+function decodeBase64ToArrayBuffer(b64) {{
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}}
+
+async function speakAloud(text, onDone, inlineTtsB64) {{
   const clean = (text || "").trim();
   if (!clean) {{
     if (onDone) onDone();
@@ -546,16 +565,23 @@ async function speakAloud(text, onDone) {{
     if (onDone) onDone();
   }};
 
-  // Primary: Server WAV decoded & played through gesture-unlocked Web Audio AudioContext
-  // (Stays 100% audible inside Android & iOS Telegram WebViews even after async fetch()!)
+  // Primary: Use inline WAV from /api/voice or /api/execute (0ms network wait!), else fetch /api/tts
   try {{
-    const res = await fetch("/api/tts", {{
-      method: "POST",
-      headers: authHeaders({{ "Content-Type": "application/json" }}),
-      body: JSON.stringify({{ text: clean }})
-    }});
-    if (res.ok && isSpeaking) {{
-      const arrBuf = await res.arrayBuffer();
+    let arrBuf = null;
+    if (inlineTtsB64) {{
+      try {{ arrBuf = decodeBase64ToArrayBuffer(inlineTtsB64); }} catch (_) {{ arrBuf = null; }}
+    }}
+    if (!arrBuf) {{
+      const res = await fetch("/api/tts", {{
+        method: "POST",
+        headers: authHeaders({{ "Content-Type": "application/json" }}),
+        body: JSON.stringify({{ text: clean }})
+      }});
+      if (res.ok && isSpeaking) {{
+        arrBuf = await res.arrayBuffer();
+      }}
+    }}
+    if (arrBuf && isSpeaking) {{
       if (!isSpeaking) return;
 
       const ctx = playbackAudioCtx || unlockWebAudio();
@@ -659,6 +685,7 @@ async function beginVoiceSession() {{
   if (isStartingSession) return;
   isStartingSession = true;
   unlockWebAudio();
+  triggerWarmup();
   setVisualState("thinking", "🎙️", "Connecting mic...", "Allow mic once — never asks again");
   try {{
     await ensurePersistentMicStream();
@@ -764,12 +791,20 @@ function startTurnRecording() {{
 
   let rec;
   try {{
-    rec = pickedMime
-      ? new MediaRecorder(persistentStream, {{ mimeType: pickedMime }})
-      : new MediaRecorder(persistentStream);
+    // 16 kbps Opus = crystal-clear 16 kHz wideband voice at ~2 KB/s (ultra-low mobile data!)
+    const recOpts = pickedMime
+      ? {{ mimeType: pickedMime, audioBitsPerSecond: 16000 }}
+      : {{ audioBitsPerSecond: 16000 }};
+    rec = new MediaRecorder(persistentStream, recOpts);
   }} catch (_) {{
-    enterStopped("Tap orb to restart microphone");
-    return;
+    try {{
+      rec = pickedMime
+        ? new MediaRecorder(persistentStream, {{ mimeType: pickedMime }})
+        : new MediaRecorder(persistentStream);
+    }} catch (_e2) {{
+      enterStopped("Tap orb to restart microphone");
+      return;
+    }}
   }}
 
   activeRecorder = rec;
@@ -814,22 +849,29 @@ function startTurnRecording() {{
 
   // Live reactive orb aura + voice-isolated adaptive SNR end-of-speech auto-stop:
   // - Bandpass-filtered analyser strips <115 Hz hum/fan and >3800 Hz hiss BEFORE measuring RMS.
-  // - Adaptive rolling noise floor adjusts automatically to quiet vs noisy rooms.
-  // - Frequency-domain speech-band ratio (300–3400 Hz) filters out thumps, clicks, and bass rumble.
-  // - Snappy 900ms silence stop in Standby (1500ms in prompt collect) cuts response lag dramatically!
-  const silenceStopMs = isPromptCollect ? 1500 : (isPromptConfirm ? 1050 : 900);
-  const maxAfterSpeechMs = isPromptCollect ? 12000 : 4000;
-  const minSpeechFloor = isStandby ? 0.018 : 0.015;
-  const snrFactor = isStandby ? 2.7 : 2.3;
+  // - Peak-relative drop detection (rms < peakSpeechRms * 0.34) stops cleanly 650ms after speech ends
+  //   even in noisy rooms, and rolling silent cycles prevent mid-command cutoff!
+  const silenceStopMs = isPromptCollect ? 1400 : (isPromptConfirm ? 900 : 650);
+  const maxAfterSpeechMs = isPromptCollect ? 12000 : 3200;
+  const minSpeechFloor = isStandby ? 0.017 : 0.014;
+  const snrFactor = isStandby ? 2.5 : 2.2;
   const minFramesToTrigger = isStandby ? 4 : 3;
   const srHz = (playbackAudioCtx && playbackAudioCtx.sampleRate) ? playbackAudioCtx.sampleRate : 48000;
   const binHz = srHz / (micAnalyser ? micAnalyser.fftSize : 512);
   const loVoiceBin = Math.max(1, Math.floor(300 / binHz));
   const hiVoiceBin = Math.min((micFreqBuf ? micFreqBuf.length - 1 : 255), Math.ceil(3400 / binHz));
 
+  const armSpeechHardStop = () => {{
+    if (recordTimeout) clearTimeout(recordTimeout);
+    recordTimeout = setTimeout(() => {{
+      if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
+    }}, maxAfterSpeechMs + 450);
+  }};
+
   if (micAnalyser && micMeterBuf) {{
     let silenceStart = 0;
     let speechStartedAt = 0;
+    let peakSpeechRms = 0;
     let voiceFrames = 0;
     const tick = () => {{
       if (!isRecordingTurn || !micAnalyser) return;
@@ -854,11 +896,13 @@ function startTurnRecording() {{
           totalEnergy += mag;
           if (b >= loVoiceBin && b <= hiVoiceBin) voiceEnergy += mag;
         }}
-        speechDominant = (voiceEnergy / totalEnergy) >= 0.42;
+        speechDominant = (voiceEnergy / totalEnergy) >= 0.40;
       }}
 
       const triggerThresh = Math.min(0.095, Math.max(minSpeechFloor, rollingNoiseFloor * snrFactor));
-      const holdThresh = activeTurnHeardSpeech ? (triggerThresh * 0.85) : triggerThresh;
+      const holdThresh = activeTurnHeardSpeech
+        ? Math.max(triggerThresh * 0.85, peakSpeechRms * 0.34)
+        : triggerThresh;
       const now = performance.now();
 
       if (rms > holdThresh && speechDominant) {{
@@ -867,6 +911,10 @@ function startTurnRecording() {{
           if (!activeTurnHeardSpeech) {{
             activeTurnHeardSpeech = true;
             speechStartedAt = now;
+            peakSpeechRms = rms;
+            armSpeechHardStop();
+          }} else if (rms > peakSpeechRms) {{
+            peakSpeechRms = rms;
           }}
           if (promptMode === "collecting") lastPromptSpeechTs = Date.now();
           silenceStart = 0;
@@ -900,9 +948,10 @@ function startTurnRecording() {{
     activeTurnHeardSpeech = true;
   }}
 
+  // Recycle silent buffers every 2.8s in Standby (0 bytes uploaded!) so clips never carry 4-5s of dead silence
   recordTimeout = setTimeout(() => {{
     if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
-  }}, isPromptCollect ? 14000 : 6000);
+  }}, isPromptCollect ? 14000 : 2800);
 }}
 
 async function sendVoiceAudio(blob, mime) {{
@@ -921,7 +970,8 @@ async function sendVoiceAudio(blob, mime) {{
         "X-DeeDee-Standby": wasStandby ? "1" : "0",
         "X-DeeDee-Defer": "1",
         "X-DeeDee-Strict": "1",
-        "X-DeeDee-Prompt-Mode": "multi"
+        "X-DeeDee-Prompt-Mode": "multi",
+        "X-DeeDee-Inline-TTS": "1"
       }}),
       body: blob
     }});
@@ -981,7 +1031,7 @@ async function runDeferredAction(actionId) {{
   try {{
     const res = await fetch("/api/execute", {{
       method: "POST",
-      headers: authHeaders({{ "Content-Type": "application/json" }}),
+      headers: authHeaders({{ "Content-Type": "application/json", "X-DeeDee-Inline-TTS": "1" }}),
       body: JSON.stringify({{ action_id: actionId }})
     }});
     const execData = await res.json();
@@ -995,8 +1045,8 @@ async function runDeferredAction(actionId) {{
       speakAloud(doneSpeech, () => {{
         if (sessionMode === "stopped") return;
         setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
-        scheduleListenLoop(240);
-      }});
+        scheduleListenLoop(140);
+      }}, execData.tts_b64 || "");
       return;
     }}
   }} catch (_) {{
@@ -1071,7 +1121,7 @@ function handleTurnResult(data, wasStandby) {{
       setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
     }}
     scheduleListenLoop(140);
-  }});
+  }}, data.tts_b64 || "");
 }}
 
 // Supervisor: 15s prompt idle -> ask "anything else to add?"; 3 min Standby idle -> release mic
@@ -1155,10 +1205,11 @@ function setLiveScreen(enabled) {{
   pill.textContent = liveScreenOn ? "👁️ Live ON" : "👁️ Live";
   if (liveTimer) {{ clearInterval(liveTimer); liveTimer = null; }}
   if (liveScreenOn) {{
+    lastScreenEtag = "";
     captureScreenOnce();
     liveTimer = setInterval(() => {{
       if (!document.hidden && liveScreenOn) captureScreenOnce();
-    }}, 1300);
+    }}, 2500);
   }}
 }}
 
@@ -1171,7 +1222,12 @@ async function captureScreenOnce() {{
   const placeholder = document.getElementById("screenPlaceholder");
   const img = document.getElementById("screenImg");
   try {{
-    const res = await fetch("/api/screen?t=" + Date.now(), {{ headers: authHeaders() }});
+    const hdrs = authHeaders(lastScreenEtag ? {{ "If-None-Match": lastScreenEtag }} : {{}});
+    const res = await fetch("/api/screen?fmt=jpeg&t=" + Date.now(), {{ headers: hdrs }});
+    if (res.status === 304) {{
+      document.getElementById("screenClock").textContent = new Date().toLocaleTimeString();
+      return;
+    }}
     if (!res.ok) {{
       let msg = "Screen unavailable";
       try {{ msg = (await res.json()).error || msg; }} catch (_) {{}}
@@ -1181,6 +1237,8 @@ async function captureScreenOnce() {{
       if (res.status === 423) setLiveScreen(false);
       return;
     }}
+    const newEtag = res.headers.get("ETag") || "";
+    if (newEtag) lastScreenEtag = newEtag;
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     img.src = url;
@@ -1197,7 +1255,8 @@ async function captureScreenOnce() {{
 }}
 
 refreshStatus();
-setInterval(() => {{ if (!document.hidden) refreshStatus(); }}, 2500);
+triggerWarmup();
+setInterval(() => {{ if (!document.hidden) refreshStatus(); }}, 6000);
 </script>
 </body>
 </html>

@@ -277,9 +277,20 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
             ("POST", "/api/tts"),
             ("POST", "/api/execute"),
             ("POST", "/api/prompt_idle"),
+            ("POST", "/api/warmup"),
         ]:
             st, _, _ = self._req(method, path, body=b"{}")
             self.assertEqual(st, 401, f"{method} {path} must require auth")
+
+        # Authenticated /api/warmup succeeds immediately
+        st_w, raw_w, _ = self._req(
+            "POST",
+            "/api/warmup",
+            body=b"{}",
+            headers={"Authorization": "Bearer test-session-token-xyz", "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_w, 200)
+        self.assertTrue(json.loads(raw_w.decode("utf-8"))["ok"])
 
         # Authenticated /api/tts returns audio/wav bytes
         st_tts, wav_bytes, tts_hdrs = self._req(
@@ -314,6 +325,13 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(hdrs.get("content-type"), "image/png")
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        etag = hdrs.get("etag", "")
+        self.assertTrue(etag)
+
+        # Unchanged screen returns 304 Not Modified with 0 bytes (saves mobile data!)
+        st_304, body_304, _ = self._req("GET", "/api/screen", headers={**auth, "If-None-Match": etag})
+        self.assertEqual(st_304, 304)
+        self.assertEqual(body_304, b"")
 
         self.capture_fn.side_effect = screen_mod.ScreenLockedError("locked")
         st_lock, raw_lock, _ = self._req("GET", "/api/screen", headers=auth)
@@ -332,7 +350,7 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
                 "POST",
                 "/api/voice",
                 body=b"WEBM_FAKE_AUDIO_BYTES",
-                headers={**auth, "Content-Type": "audio/webm;codecs=opus"},
+                headers={**auth, "Content-Type": "audio/webm;codecs=opus", "X-DeeDee-Inline-TTS": "1"},
             )
             self.ctrl.wait_for_worker(timeout=3.0)
 
@@ -341,6 +359,9 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertEqual(res["transcript"], "DeeDee, wake up and show while doing it")
         self.assertTrue(res["show_live"])
         self.assertEqual(self.transcriber.seen_filenames[-1], "voice.webm")
+        self.assertTrue(res.get("tts_b64"))
+        import base64 as _b64
+        self.assertTrue(_b64.b64decode(res["tts_b64"]).startswith(b"RIFF"))
 
         # POST /api/command Rest Well -> requires confirm -> confirm executes shutdown_fn
         st_rw, raw_rw, _ = self._req(

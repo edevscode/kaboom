@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import http.client
 import json
 import re
@@ -203,47 +204,112 @@ _CLOSE_WINDOW_RE = re.compile(
 )
 
 # Tab workflow patterns (checked BEFORE switch_window so "switch to tab 2" always routes to switch_tab!)
+# Includes common Whisper homophones & Tagalog numbers (e.g. "Switch the tab to" -> 2, "Switched to dev vibe" -> 5)
 _TAB_WORD_TO_NUM: dict[str, int] = {
-    "1": 1, "one": 1, "first": 1,
-    "2": 2, "two": 2, "second": 2,
-    "3": 3, "three": 3, "third": 3,
-    "4": 4, "four": 4, "fourth": 4,
-    "5": 5, "five": 5, "fifth": 5,
-    "6": 6, "six": 6, "sixth": 6,
-    "7": 7, "seven": 7, "seventh": 7,
-    "8": 8, "eight": 8, "eighth": 8,
-    "9": 9, "nine": 9, "ninth": 9,
+    "1": 1, "one": 1, "first": 1, "won": 1, "wan": 1, "uno": 1, "isa": 1,
+    "2": 2, "two": 2, "second": 2, "to": 2, "too": 2, "tu": 2, "do": 2, "dos": 2, "dalawa": 2,
+    "3": 3, "three": 3, "third": 3, "tree": 3, "free": 3, "tri": 3, "tres": 3, "tatlo": 3,
+    "4": 4, "four": 4, "fourth": 4, "for": 4, "fore": 4, "por": 4, "apat": 4,
+    "5": 5, "five": 5, "fifth": 5, "fibe": 5, "vibe": 5, "pipe": 5, "lima": 5,
+    "6": 6, "six": 6, "sixth": 6, "siks": 6, "anim": 6,
+    "7": 7, "seven": 7, "seventh": 7, "siben": 7, "pito": 7,
+    "8": 8, "eight": 8, "eighth": 8, "ate": 8, "eyt": 8, "walo": 8,
+    "9": 9, "nine": 9, "ninth": 9, "nayn": 9, "siyam": 9,
 }
+_TAB_NUM_TOKEN_PAT = (
+    r"[1-9]|one|won|wan|uno|isa|two|to|too|tu|do|dos|dalawa|three|tree|free|tri|tres|tatlo|"
+    r"four|for|fore|por|apat|five|fibe|vibe|pipe|lima|six|siks|anim|seven|siben|pito|"
+    r"eight|ate|eyt|walo|nine|nayn|siyam"
+)
 
 _CLOSE_TAB_RE = re.compile(
-    r"\b(?:close|isara|sara)\b\s+(?:the\s+|this\s+|my\s+)?(?:current\s+|active\s+)?tab\b",
+    r"\b(?:close|closed|isara|sara)\b[\s,]+(?:the[\s,]+|this[\s,]+|my[\s,]+)?(?:current[\s,]+|active[\s,]+)?(?:tab|tabs|tap|top)\b",
     re.IGNORECASE,
 )
 _SWITCH_TAB_NUM_RE = re.compile(
-    r"(?:\b(?:switch(?:\s+to)?|go\s+to|open|jump\s+to|lipat(?:\s+sa)?)[\s,]+)?\btab[\s,]+"
-    r"(?:number[\s,]+)?([1-9]|one|two|three|four|five|six|seven|eight|nine)\b"
-    r"|\b(?:switch(?:\s+to)?|go\s+to|open|lipat(?:\s+sa)?)[\s,]+(?:the[\s,]+)?"
-    r"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)[\s,]+tab\b",
+    rf"(?:\b(?:switch(?:ed)?|sweet|swish|swit|go|open|jump|lipat)(?:[\s,]+(?:to|the|sa))?[\s,]+)?"
+    rf"\btabs?[\s,]+(?:number[\s,]+)?({_TAB_NUM_TOKEN_PAT})\b"
+    rf"|\b(?:switch(?:ed)?|sweet|swish|swit|go[\s,]+to|jump[\s,]+to|lipat(?:[\s,]+sa)?)[\s,]+(?:to[\s,]+|the[\s,]+|a[\s,]+)?"
+    rf"(?:dev|dab|tap|top|tam|time)[\s,]+(?:number[\s,]+)?({_TAB_NUM_TOKEN_PAT})\b"
+    rf"|\b(?:switch(?:ed)?|sweet|swish|swit|go|open|lipat)(?:[\s,]+(?:to|sa))?[\s,]+(?:the[\s,]+)?"
+    rf"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)[\s,]+(?:tab|tabs|tap|top)\b",
     re.IGNORECASE,
 )
 _SWITCH_TAB_DIR_RE = re.compile(
-    r"\b(previous|prev|last|back)[\s,]+tab\b"
-    r"|\b(next|switch|change|lipat)[\s,]+(?:to[\s,]+(?:the[\s,]+)?)?(?:(previous|prev|next)[\s,]+)?tab\b",
+    r"\b(previous|prev|last|back)[\s,]+(?:tab|tabs|tap)\b"
+    r"|\b(next|switch(?:ed)?|sweet|swish|swit|change|lipat)[\s,]+(?:to[\s,]+)?(?:the[\s,]+)?(?:(previous|prev|next)[\s,]+)?(?:tab|tabs|tap|time|tam)\b"
+    r"|\bswitcht(?:ab|am|ap)\b",
     re.IGNORECASE,
 )
 
-# Window switching patterns ("switch window", "next window", "previous window", "switch to Armarium", "switch to Chrome")
+# Window switching patterns ("switch window", "Sweet, you window.", "next window", "Switched Antigravity", "switch to Chrome")
 _SWITCH_WINDOW_CYCLE_RE = re.compile(
-    r"^(?:can\s+you\s+|please\s+)?(?:(previous|prev|last)\s+window|"
-    r"(?:(switch|change|lipat)\s+(?:to\s+(?:the\s+)?)?(?:(previous|prev|next|other)\s+)?window)|"
-    r"(next|other)\s+window)[\s,.!?]*$",
+    r"^(?:can\s+you[\s,]+|please[\s,]+)?"
+    r"(?:(?:(previous|prev|last)[\s,]+windows?|"
+    r"(?:(switch(?:ed)?|sweet|swish|swit|change|lipat)[\s,]+(?:to[\s,]+)?(?:the[\s,]+|you[\s,]+|your[\s,]+|a[\s,]+)?(?:(previous|prev|next|other)[\s,]+)?windows?)|"
+    r"(next|other)[\s,]+windows?)[\s,.!?]*)+$",
     re.IGNORECASE,
 )
 _SWITCH_WINDOW_TARGET_RE = re.compile(
-    r"\b(?:switch(?:\s+window)?\s+to|go\s+to|focus(?:\s+on)?|lipat\s+sa)\s+(?:the\s+|my\s+)?"
+    r"\b(?:switch(?:ed)?(?:\s+window)?\s+to|go\s+to|focus(?:\s+on)?|lipat\s+sa)\s+(?:the\s+|my\s+)?"
     r"([a-zA-Z0-9][a-zA-Z0-9_\-\s]{0,44}?)(?:\s+(?:window|app))?[\s,.!?]*$",
     re.IGNORECASE,
 )
+_SWITCH_BARE_APP_RE = re.compile(
+    r"^(?:can\s+you[\s,]+|please[\s,]+)?(?:switch(?:ed)?|sweet|swish|lipat)[\s,]+(?:the[\s,]+|my[\s,]+)?"
+    r"([a-zA-Z0-9][a-zA-Z0-9_\-\s]{1,30}?)(?:\s+(?:window|app))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Curated safe non-destructive commands for short-utterance fuzzy pronunciation recovery
+# (NEVER includes destructive `rest_well` so noisy audio can never trigger shutdown!)
+_FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
+    ("switch window", "switch_window", {"target": "", "direction": "next"}),
+    ("next window", "switch_window", {"target": "", "direction": "next"}),
+    ("previous window", "switch_window", {"target": "", "direction": "previous"}),
+    ("switch tab", "switch_tab", {"direction": "next"}),
+    ("next tab", "switch_tab", {"direction": "next"}),
+    ("previous tab", "switch_tab", {"direction": "previous"}),
+    ("close tab", "close_tab", {}),
+    ("close current tab", "close_tab", {}),
+    ("close window", "close_window", {"app": ""}),
+    ("close current window", "close_window", {"app": ""}),
+    ("open antigravity", "open_app", {"app": "antigravity", "new_window": True}),
+    ("open chrome", "open_app", {"app": "chrome", "new_window": True}),
+    ("switch to chrome", "switch_window", {"target": "chrome", "direction": "next"}),
+    ("switch to antigravity", "switch_window", {"target": "antigravity", "direction": "next"}),
+    ("open chat panel", "open_chat_panel", {"app": "antigravity"}),
+    ("open ai chat panel", "open_chat_panel", {"app": "antigravity"}),
+    ("type this prompt", "await_prompt", {}),
+    ("wake up", "wake_up", {}),
+    ("status", "status", {}),
+    ("live screen", "live_screen", {}),
+)
+
+
+def _match_fuzzy_safe_command(clean_body: str) -> Optional[tuple[str, dict[str, Any]]]:
+    """Recover mispronounced / lightly garbled short commands (1-6 words) safely via SequenceMatcher."""
+    norm = re.sub(r"[^a-z0-9\s]", " ", (clean_body or "").lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm or len(norm) > 42:
+        return None
+    words = norm.split()
+    if len(words) < 2 or len(words) > 6:
+        return None
+    best_score = 0.0
+    best_match: Optional[tuple[str, dict[str, Any]]] = None
+    for phrase, action, params in _FUZZY_SAFE_COMMANDS:
+        # Avoid matching a 5-word sentence against a 2-word command
+        p_words = phrase.split()
+        if abs(len(words) - len(p_words)) > 2:
+            continue
+        ratio = SequenceMatcher(None, norm, phrase).ratio()
+        if ratio > best_score:
+            best_score = ratio
+            best_match = (action, dict(params))
+    if best_score >= 0.76 and best_match is not None:
+        return best_match
+    return None
 
 # Combined prompt WITH inline prompt text
 _AI_PROMPT_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
@@ -930,10 +996,10 @@ class DeeDeeAssistant:
                 awake=not strict_keywords,
             )
 
-        #    4e. Switch tab by number ("switch to tab 2", "go to first tab") or direction ("next tab", "previous tab")
+        #    4e. Switch tab by number ("switch to tab 2", "Switch the tab to", "Switched to dev vibe") or direction
         m_tab_num = _SWITCH_TAB_NUM_RE.search(clean_body)
         if m_tab_num:
-            tok = (m_tab_num.group(1) or m_tab_num.group(2) or "").lower()
+            tok = (m_tab_num.group(1) or m_tab_num.group(2) or m_tab_num.group(3) or "").lower()
             tab_n = _TAB_WORD_TO_NUM.get(tok)
             if tab_n is not None:
                 reply = f"Okay{who}, switching to tab {tab_n} now."
@@ -985,6 +1051,23 @@ class DeeDeeAssistant:
                     spoken_reply=reply,
                     action="switch_window",
                     params={"target": sw_target, "direction": "next"},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+        # Forgive omitted "to" before a known app name (e.g. "Switched Antigravity." / "Switch Chrome")
+        m_sw_bare = _SWITCH_BARE_APP_RE.match(clean_body)
+        if m_sw_bare:
+            bare_cand = m_sw_bare.group(1).strip(" .,:;!?")
+            bare_canon = normalize_app_key(bare_cand)
+            if bare_canon:
+                label = "Antigravity" if bare_canon == "antigravity" else bare_canon.title()
+                reply = f"Okay{who}, switching to {label} now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="switch_window",
+                    params={"target": bare_canon, "direction": "next"},
                     show_live=visual_mod,
                     awake=not strict_keywords,
                 )
@@ -1095,6 +1178,61 @@ class DeeDeeAssistant:
                 spoken_reply=reply,
                 action=act,
                 show_live=plan.visual_monitor,
+                awake=not strict_keywords,
+            )
+
+        # 5b. Fuzzy short-utterance recovery for unclear pronunciation / Filipino-English accent slips
+        fuzzy_hit = _match_fuzzy_safe_command(clean_body)
+        if fuzzy_hit is not None:
+            f_act, f_params = fuzzy_hit
+            if f_act == "await_prompt":
+                with self._lock:
+                    self.memory.prompt_stage = "collecting"
+                    self.memory.prompt_chunks.clear()
+                reply = f"Okay{who}, what's your prompt?"
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="await_prompt",
+                    expecting_long_speech=True,
+                    show_live=visual_mod,
+                    awake=True,
+                    prompt_mode="collecting",
+                    prompt_has_text=False,
+                )
+            if f_act == "open_chat_panel":
+                with self._lock:
+                    f_params["app"] = self._target_ide_app_locked()
+                reply = f"Okay{who}, I will open the AI chat panel now."
+            elif f_act == "switch_window":
+                tgt = str(f_params.get("target") or "")
+                direction = str(f_params.get("direction") or "next")
+                reply = f"Okay{who}, switching to {tgt.title()} now." if tgt else f"Okay{who}, switching to the {direction} window now."
+            elif f_act == "switch_tab":
+                direction = str(f_params.get("direction") or "next")
+                reply = f"Okay{who}, switching to the {direction} tab now."
+            elif f_act == "close_tab":
+                reply = f"Okay{who}, closing the current tab now."
+            elif f_act == "close_window":
+                reply = f"Okay{who}, closing the current window now."
+            elif f_act == "open_app":
+                app_k = str(f_params.get("app") or "antigravity")
+                label = "Antigravity" if app_k == "antigravity" else app_k.title()
+                reply = f"Okay{who}, I will open a new {label} window now."
+            elif f_act == "wake_up":
+                reply = f"Okay{who}, waking up your workspace and restoring your apps now!"
+            elif f_act == "status":
+                reply = f"Checking {self.hostname} status for you now{who}."
+            elif f_act == "live_screen":
+                reply = f"Opening the live screen view for you now{who}."
+            else:
+                reply = f"On it{who}!"
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action=f_act,
+                params=f_params,
+                show_live=visual_mod,
                 awake=not strict_keywords,
             )
 

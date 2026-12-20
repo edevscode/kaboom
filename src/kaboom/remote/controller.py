@@ -37,10 +37,11 @@ from kaboom.remote.screen import (
     CapturedFrame,
     ScreenCaptureError,
     ScreenLockedError,
+    capture_screen_jpeg,
     capture_screen_png,
 )
 from kaboom.remote.telegram import TelegramAPIError, TelegramClient
-from kaboom.remote.tts import synthesize_wav_bytes
+from kaboom.remote.tts import synthesize_wav_bytes, warmup_tts_worker
 from kaboom.remote.voice import (
     GroqWhisperTranscriber,
     LocalWhisperTranscriber,
@@ -250,6 +251,7 @@ class KaboomRemoteController:
 
         self._state_lock = threading.Lock()
         self._busy_action: Optional[str] = None
+        self._warmup_in_progress: bool = False
         self._pending_confirm_nonce: Optional[str] = None
         self._pending_confirm_expires: float = 0.0
         self._pending_confirm_visual: Optional[bool] = None
@@ -347,12 +349,46 @@ class KaboomRemoteController:
 
     def capture_hud_screen_bytes(self) -> bytes:
         """Capture one in-memory PNG frame for the authenticated Web HUD."""
+        data, _ctype = self.capture_hud_screen_frame(fmt="png")
+        return data
+
+    def capture_hud_screen_frame(self, fmt: str = "png") -> tuple[bytes, str]:
+        """Capture one in-memory screenshot (compact JPEG for Live Screen or PNG default)."""
         try:
-            frame = self._capture_screen_fn()
-            return frame.png_bytes
+            if (fmt or "").lower() in ("jpeg", "jpg") and self._capture_screen_fn is capture_screen_png:
+                frame = capture_screen_jpeg()
+            else:
+                frame = self._capture_screen_fn()
+            ctype = getattr(frame, "content_type", "") or (
+                "image/jpeg" if frame.png_bytes.startswith(b"\xff\xd8\xff") else "image/png"
+            )
+            return frame.png_bytes, ctype
         finally:
             if self._background_mode:
                 winapi.trim_working_set()
+
+    def warmup_voice_async(self) -> None:
+        """Non-blocking background pre-warm of local Whisper and Windows TTS workers."""
+        with self._state_lock:
+            if self._warmup_in_progress:
+                return
+            self._warmup_in_progress = True
+
+        def _worker() -> None:
+            try:
+                tx = self._transcriber
+                warm_tx = getattr(tx, "warmup", None)
+                if callable(warm_tx):
+                    warm_tx()
+                if self._tts_fn is synthesize_wav_bytes:
+                    warmup_tts_worker()
+            except Exception:
+                pass
+            finally:
+                with self._state_lock:
+                    self._warmup_in_progress = False
+
+        threading.Thread(target=_worker, name="kaboom-voice-warmup", daemon=True).start()
 
     def synthesize_hud_tts_bytes(self, text: str) -> bytes:
         """Synthesize spoken WAV bytes for DeeDee's audible phone voice."""

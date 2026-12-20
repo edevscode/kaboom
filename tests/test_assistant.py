@@ -1076,6 +1076,60 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             ctrl.execute_pending_hud_action(t_tc["pending_action_id"])
             self.assertEqual(tab_mock.call_args.kwargs["direction"], "next")
 
+            # Pronunciation-tolerant & fuzzy command recognition for real Whisper accent slips
+            d_fuzzy = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
+            self.assertEqual(
+                d_fuzzy.respond("Sweet, you window.", strict_keywords=True).action,
+                "switch_window",
+            )
+            self.assertEqual(
+                d_fuzzy.respond("Switch Time.", strict_keywords=True).action,
+                "switch_tab",
+            )
+            self.assertEqual(
+                d_fuzzy.respond("Switchtam, Switchtam.", strict_keywords=True).action,
+                "switch_tab",
+            )
+            r_tab2 = d_fuzzy.respond("Switch the tab to.", strict_keywords=True)
+            self.assertEqual(r_tab2.action, "switch_tab")
+            self.assertEqual(r_tab2.params.get("tab_number"), 2)
+
+            r_tab5 = d_fuzzy.respond("Switched to dev vibe.", strict_keywords=True)
+            self.assertEqual(r_tab5.action, "switch_tab")
+            self.assertEqual(r_tab5.params.get("tab_number"), 5)
+
+            r_sw_ag = d_fuzzy.respond("Switched Antigravity.", strict_keywords=True)
+            self.assertEqual(r_sw_ag.action, "switch_window")
+            self.assertEqual(r_sw_ag.params.get("target"), "antigravity")
+
+            r_fuzzy_prompt = d_fuzzy.respond("Tight this prompt", strict_keywords=True)
+            self.assertEqual(r_fuzzy_prompt.action, "await_prompt")
+            d_fuzzy.respond("cancel", strict_keywords=True)
+
+            r_fuzzy_chat = d_fuzzy.respond("Open chat funnel", strict_keywords=True)
+            self.assertEqual(r_fuzzy_chat.action, "open_chat_panel")
+
+            # Chrome phonetic fallback in switch_window ("ProM" and "Pro" -> Chrome)
+            self.assertEqual(desk_mod.normalize_app_key("ProM"), "chrome")
+            r_pro = desk_mod.switch_window(
+                target="Pro",
+                enum_windows_fn=lambda: [w_kaboom, w_chrome],
+                foreground_fn=lambda: w_kaboom,
+                proc_name_fn=lambda p: proc_map[p],
+                focus_fn=lambda _h: True,
+            )
+            self.assertTrue(r_pro.ok)
+            self.assertEqual(r_pro.app_canonical, "chrome")
+
+            # Background chatter & destructive near-homophones MUST remain safely ignored
+            self.assertTrue(
+                d_fuzzy.respond(
+                    "International Banking, and was fluent in German and French.",
+                    strict_keywords=True,
+                ).ignored
+            )
+            self.assertTrue(d_fuzzy.respond("Best well.", strict_keywords=True).ignored)
+
             # "close current tab"
             t_ct = ctrl.handle_hud_command(
                 "close current tab", from_voice=True, require_wake_word=True,

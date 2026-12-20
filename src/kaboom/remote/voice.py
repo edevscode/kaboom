@@ -303,6 +303,8 @@ DEFAULT_LOCAL_WHISPER_IDLE_SECONDS = 300.0
 
 _LOCAL_WHISPER_WORKER_SCRIPT = r"""
 import base64
+import ctypes
+from ctypes import wintypes
 import io
 import json
 import os
@@ -311,6 +313,36 @@ import time
 import wave
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+
+def _disable_windows_ecoqos() -> None:
+    # Explicitly clear inherited Windows 11 EcoQoS throttling & boost to NORMAL priority
+    # so on-demand Whisper never stalls for 20-35s when spawned from an Efficiency-Mode parent.
+    if os.name != "nt":
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetPriorityClass.restype = wintypes.BOOL
+        proc = k32.GetCurrentProcess()
+        k32.SetPriorityClass(proc, 0x00000020)  # NORMAL_PRIORITY_CLASS
+        if hasattr(k32, "SetProcessInformation"):
+            class _PPT(ctypes.Structure):
+                _fields_ = [
+                    ("Version", wintypes.DWORD),
+                    ("ControlMask", wintypes.DWORD),
+                    ("StateMask", wintypes.DWORD),
+                ]
+            k32.SetProcessInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            k32.SetProcessInformation.restype = wintypes.BOOL
+            state = _PPT(1, 1, 0)  # Disable PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            k32.SetProcessInformation(proc, 4, ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:
+        pass
+
+
+_disable_windows_ecoqos()
 
 import av
 import numpy as np
@@ -396,9 +428,19 @@ def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarra
         y[valid] /= wsum[valid]
         x = y[:x.size]
 
-        # Recompute active RMS on isolated signal
+        # Recompute active RMS on isolated signal and trim leading/trailing dead silence
         frame_sq = np.mean(np.lib.stride_tricks.sliding_window_view(np.pad(x, (0, pad_len)), n_fft)[::hop] ** 2, axis=1)
         active_rms = float(np.sqrt(np.percentile(frame_sq, 85)) + 1e-8)
+        frame_rms = np.sqrt(frame_sq)
+        noise_floor_rms = float(np.percentile(frame_rms, 25))
+        speech_gate = max(0.0045, noise_floor_rms * 2.2, active_rms * 0.22)
+        active_idx = np.flatnonzero(frame_rms >= speech_gate)
+        if active_idx.size > 0:
+            pad_samples = int(sr * 0.18)
+            start_s = max(0, int(active_idx[0]) * hop - pad_samples)
+            end_s = min(x.size, int(active_idx[-1]) * hop + n_fft + pad_samples)
+            if (end_s - start_s) >= 400 and (end_s - start_s) < int(x.size * 0.92):
+                x = x[start_s:end_s]
 
     # Skip pure dead silence or sustained very-low-SNR ambient noise before invoking Whisper
     skipped_noise = bool(
@@ -723,7 +765,7 @@ class LocalWhisperTranscriber:
         env["KABOOM_WHISPER_MODEL_DIR"] = str(self._model_dir)
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-            subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000
+            subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020
         )
 
         try:
@@ -823,6 +865,17 @@ class LocalWhisperTranscriber:
     def is_worker_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
+
+    def warmup(self) -> bool:
+        """Pre-start the local Whisper worker in background so the first voice turn has 0ms cold start."""
+        with self._lock:
+            try:
+                self._cancel_idle_timer_locked()
+                self._ensure_worker_locked()
+                self._arm_idle_timer_locked()
+                return True
+            except VoiceTranscriptionError:
+                return False
 
     def close(self) -> None:
         """Immediately stop the local Whisper worker and cancel any pending idle timer."""

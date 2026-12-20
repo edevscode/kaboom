@@ -10,6 +10,7 @@ Uses pure Python stdlib `http.server.ThreadingHTTPServer` bound strictly to `127
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +20,7 @@ import secrets
 import threading
 import time
 from typing import Any, Optional, Protocol
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlparse
 
 from kaboom.remote.screen import ScreenCaptureError, ScreenLockedError
 from kaboom.remote.tts import TTSError
@@ -181,18 +182,41 @@ class DeeDeeWebAppServer:
                 status: int,
                 body: bytes,
                 content_type: str,
+                extra_headers: Optional[dict[str, str]] = None,
             ) -> None:
                 self.send_response(status)
-                self.send_header("Content-Type", content_type)
+                if content_type:
+                    self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Connection", "close")
                 self.end_headers()
+                if body:
+                    try:
+                        self.wfile.write(body)
+                    except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                        return
+
+            def _attach_inline_tts(self, payload: dict[str, Any]) -> None:
+                """Pre-synthesize spoken_reply right into JSON to save a full mobile HTTPS roundtrip."""
+                inline_hdr = (self.headers.get("X-DeeDee-Inline-TTS", "") or "").strip().lower()
+                if inline_hdr not in ("1", "true", "yes"):
+                    return
+                if payload.get("ignored"):
+                    return
+                spoken = str(payload.get("spoken_reply") or "").strip()
+                if not spoken:
+                    return
                 try:
-                    self.wfile.write(body)
-                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    wav_bytes = owner_server._backend.synthesize_hud_tts_bytes(spoken)
+                    if wav_bytes:
+                        payload["tts_b64"] = base64.b64encode(wav_bytes).decode("ascii")
+                except Exception:
                     return
 
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -250,8 +274,19 @@ class DeeDeeWebAppServer:
                     if not self._require_auth():
                         return
                     try:
-                        png_bytes = owner_server._backend.capture_hud_screen_bytes()
-                        self._send_bytes(200, png_bytes, "image/png")
+                        qparams = parse_qs(urlparse(self.path).query)
+                        fmt = (qparams.get("fmt") or ["png"])[0].strip().lower()
+                        frame_fn = getattr(owner_server._backend, "capture_hud_screen_frame", None)
+                        if callable(frame_fn):
+                            img_bytes, content_type = frame_fn(fmt=fmt)
+                        else:
+                            img_bytes = owner_server._backend.capture_hud_screen_bytes()
+                            content_type = "image/jpeg" if img_bytes.startswith(b"\xff\xd8\xff") else "image/png"
+                        etag = f'"{hashlib.blake2b(img_bytes, digest_size=10).hexdigest()}"'
+                        if (self.headers.get("If-None-Match", "") or "").strip() == etag:
+                            self._send_bytes(304, b"", "", extra_headers={"ETag": etag})
+                            return
+                        self._send_bytes(200, img_bytes, content_type, extra_headers={"ETag": etag})
                     except ScreenLockedError:
                         self._send_json(423, {"error": "🔒 Screen appears locked or asleep"})
                     except ScreenCaptureError as exc:
@@ -299,6 +334,19 @@ class DeeDeeWebAppServer:
                         self._send_json(500, {"error": "Failed to execute command"})
                     return
 
+                if path == "/api/warmup":
+                    if not self._require_auth():
+                        return
+                    _ = self._read_body(MAX_COMMAND_BODY_BYTES)
+                    warm_fn = getattr(owner_server._backend, "warmup_voice_async", None)
+                    if callable(warm_fn):
+                        try:
+                            warm_fn()
+                        except Exception:
+                            pass
+                    self._send_json(200, {"ok": True})
+                    return
+
                 if path == "/api/voice":
                     if not self._require_auth():
                         return
@@ -326,6 +374,7 @@ class DeeDeeWebAppServer:
                             strict_keywords=strict_kw,
                             multi_chunk_prompt=multi_prompt,
                         )
+                        self._attach_inline_tts(result)
                         self._send_json(200, result)
                     except Exception as exc:
                         owner_server._logger.exception("HUD /api/voice error: %s", exc)
@@ -362,6 +411,7 @@ class DeeDeeWebAppServer:
                         return
                     try:
                         result = owner_server._backend.execute_pending_hud_action(action_id.strip())
+                        self._attach_inline_tts(result)
                         self._send_json(200, result)
                     except Exception as exc:
                         owner_server._logger.exception("HUD /api/execute error: %s", exc)

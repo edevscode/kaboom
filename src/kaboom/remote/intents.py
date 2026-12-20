@@ -58,8 +58,12 @@ class IntentParser(Protocol):
 _DEEDEE_ALIASES: tuple[str, ...] = (
     "deedee",
     "dee dee",
+    "deede",
     "didi",
     "di di",
+    "diddy",
+    "dede",
+    "bebe",
     "dd",
     "d d",
     "d.d.",
@@ -269,9 +273,10 @@ class RuleBasedIntentParser:
     def build_whisper_prompt_hint(self, extra_folder_names: Optional[list[str]] = None) -> str:
         """Hint prompt for Whisper with core workflow keywords plus dynamic PC folder names."""
         base = (
-            f"{self.assistant_name}, open Antigravity, open project folder, open chat panel, "
-            "type this prompt, switch window, next tab, previous tab, close tab, close current window, "
-            "KABOOM, Rest Well, Wake Up, Dry Run, Status, Cancel, Confirm, Live Screen"
+            f"{self.assistant_name}, switch window, switch tab, switch to tab 1, switch to tab 2, "
+            "switch to tab 3, switch to Chrome, switch to Antigravity, next tab, previous tab, "
+            "close tab, close window, open Antigravity, open project folder, open chat panel, "
+            "type this prompt, that's all, Wake Up, Rest Well, Confirm, Cancel, Status"
         )
         if extra_folder_names:
             extras: list[str] = []

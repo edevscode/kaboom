@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from array import array
 import base64
+from collections import OrderedDict
 import math
 import os
 import re
@@ -20,6 +21,8 @@ from typing import Callable, Optional
 
 
 MAX_TTS_CHARS = 360
+_TTS_SAMPLE_RATE = 11025  # Compact 22 KB/s mono WAV (~31% less mobile data than 16 kHz, still crisp on phone speakers)
+_TTS_CACHE_MAX_ENTRIES = 32
 _EMOJI_RE = re.compile(
     "["
     "\U0001F300-\U0001FAFF"
@@ -62,20 +65,20 @@ _PS_TTS_SCRIPT = (
     "  if ($v) { $s.SelectVoice($v.VoiceInfo.Name) } "
     "} catch {}; "
     "$s.Rate = 1; "
-    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(11025, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
     "$ms = New-Object System.IO.MemoryStream; "
     "$s.SetOutputToAudioStream($ms, $fmt); "
     "$s.Speak($t); "
     "$s.Dispose(); "
     "$raw = $ms.ToArray(); $ms.Dispose(); "
-    # Write standard 44-byte RIFF/WAVE header around 16kHz 16-bit mono PCM
+    # Write standard 44-byte RIFF/WAVE header around 11.025kHz 16-bit mono PCM
     "$bw = New-Object System.IO.MemoryStream; "
     "$w = New-Object System.IO.BinaryWriter($bw); "
     "$w.Write([System.Text.Encoding]::ASCII.GetBytes('RIFF')); "
     "$w.Write([int](36 + $raw.Length)); "
     "$w.Write([System.Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); "
     "$w.Write([int]16); $w.Write([Int16]1); $w.Write([Int16]1); "
-    "$w.Write([int]16000); $w.Write([int]32000); $w.Write([Int16]2); $w.Write([Int16]16); "
+    "$w.Write([int]11025); $w.Write([int]22050); $w.Write([Int16]2); $w.Write([Int16]16); "
     "$w.Write([System.Text.Encoding]::ASCII.GetBytes('data')); "
     "$w.Write([int]$raw.Length); $w.Write($raw); $w.Flush(); "
     "[Console]::Out.Write([Convert]::ToBase64String($bw.ToArray())); "
@@ -91,7 +94,7 @@ _PS_WARM_TTS_SCRIPT = (
     "  if ($v) { $s.SelectVoice($v.VoiceInfo.Name) } "
     "} catch {}; "
     "$s.Rate = 1; "
-    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(11025, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
     "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); "
     "while ($true) { "
     "  $line = [Console]::In.ReadLine(); "
@@ -109,7 +112,7 @@ _PS_WARM_TTS_SCRIPT = (
     "    $w.Write([int](36 + $raw.Length)); "
     "    $w.Write([System.Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); "
     "    $w.Write([int]16); $w.Write([Int16]1); $w.Write([Int16]1); "
-    "    $w.Write([int]16000); $w.Write([int]32000); $w.Write([Int16]2); $w.Write([Int16]16); "
+    "    $w.Write([int]11025); $w.Write([int]22050); $w.Write([Int16]2); $w.Write([Int16]16); "
     "    $w.Write([System.Text.Encoding]::ASCII.GetBytes('data')); "
     "    $w.Write([int]$raw.Length); $w.Write($raw); $w.Flush(); "
     "    [Console]::Out.WriteLine([Convert]::ToBase64String($bw.ToArray())); "
@@ -181,7 +184,7 @@ class WarmWindowsTTSWorker:
             return self._proc
         self._terminate_locked()
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-            subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000
+            subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020
         )
         proc = subprocess.Popen(
             [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", _PS_WARM_TTS_SCRIPT],
@@ -223,13 +226,31 @@ class WarmWindowsTTSWorker:
             self._arm_timer_locked()
             return out
 
+    def warmup(self) -> bool:
+        """Pre-start the warm SAPI TTS worker so the first reply has near-zero latency."""
+        with self._lock:
+            try:
+                self._cancel_timer_locked()
+                self._ensure_started_locked()
+                self._arm_timer_locked()
+                return True
+            except Exception:
+                return False
+
     def close(self) -> None:
         with self._lock:
             self._cancel_timer_locked()
             self._terminate_locked()
 
 
-_DEFAULT_WARM_TTS = WarmWindowsTTSWorker(idle_timeout_seconds=90.0)
+_DEFAULT_WARM_TTS = WarmWindowsTTSWorker(idle_timeout_seconds=300.0)
+_TTS_CACHE_LOCK = threading.Lock()
+_TTS_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
+
+
+def warmup_tts_worker() -> bool:
+    """Pre-start the shared warm Windows TTS worker."""
+    return _DEFAULT_WARM_TTS.warmup()
 
 
 def close_tts_worker() -> None:
@@ -324,10 +345,18 @@ def synthesize_wav_bytes(
     timeout: float = 10.0,
     runner: Optional[Callable[[str, float], subprocess.CompletedProcess[str]]] = None,
 ) -> bytes:
-    """Synthesize spoken `text` into normalized 16kHz mono RIFF/WAVE audio bytes in memory."""
+    """Synthesize spoken `text` into normalized compact mono RIFF/WAVE audio bytes in memory."""
     clean = sanitize_speech_text(text)
     if not clean:
         raise TTSError("No speakable text provided.")
+
+    if runner is None:
+        with _TTS_CACHE_LOCK:
+            cached = _TTS_CACHE.get(clean)
+            if cached is not None:
+                _TTS_CACHE.move_to_end(clean)
+                return cached
+
     text_b64 = base64.b64encode(clean.encode("utf-8")).decode("ascii")
 
     b64_out = ""
@@ -357,4 +386,11 @@ def synthesize_wav_bytes(
 
     if len(wav) < 44 or not wav.startswith(b"RIFF"):
         raise TTSError("Windows TTS returned malformed WAV data.")
-    return normalize_wav_loudness(wav)
+    normalized = normalize_wav_loudness(wav)
+    if runner is None:
+        with _TTS_CACHE_LOCK:
+            _TTS_CACHE[clean] = normalized
+            _TTS_CACHE.move_to_end(clean)
+            while len(_TTS_CACHE) > _TTS_CACHE_MAX_ENTRIES:
+                _TTS_CACHE.popitem(last=False)
+    return normalized

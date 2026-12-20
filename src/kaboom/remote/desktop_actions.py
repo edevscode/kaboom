@@ -58,6 +58,13 @@ _APP_ALIASES: dict[str, str] = {
     "anti-gravity": "antigravity",
     "entigravity": "antigravity",
     "enti gravity": "antigravity",
+    "antigrabity": "antigravity",
+    "anti grabity": "antigravity",
+    "antigrav": "antigravity",
+    "antigra": "antigravity",
+    "antigravitee": "antigravity",
+    "empty gravity": "antigravity",
+    "at gravity": "antigravity",
     "auntie gravity": "antigravity",
     "and gravity": "antigravity",
     "ide": "antigravity",
@@ -69,6 +76,13 @@ _APP_ALIASES: dict[str, str] = {
     "windsurf": "windsurf",
     "chrome": "chrome",
     "google chrome": "chrome",
+    "google crome": "chrome",
+    "crome": "chrome",
+    "crom": "chrome",
+    "crowm": "chrome",
+    "krome": "chrome",
+    "krom": "chrome",
+    "prom": "chrome",
     "browser": "chrome",
     "edge": "edge",
     "microsoft edge": "edge",
@@ -975,6 +989,13 @@ def switch_window(
 
             if rank is not None:
                 scored.append((rank, same_as_fg, sim_pen + idx, win, pname))
+
+        if not scored and q_norm in ("pro", "crow", "from", "home"):
+            # Common Whisper phonetic slips for "Chrome" when no window title literally matches
+            for idx, (win, pname) in enumerate(windows):
+                if _canonical_app_for_process_name(pname) == "chrome":
+                    same_as_fg = 1 if win.hwnd == fg_hwnd else 0
+                    scored.append((2, same_as_fg, idx, win, pname))
 
         if not scored:
             return DesktopActionResult(
