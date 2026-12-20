@@ -21,7 +21,7 @@ from typing import Callable, Optional
 
 
 MAX_TTS_CHARS = 360
-_TTS_SAMPLE_RATE = 11025  # Compact 22 KB/s mono WAV (~31% less mobile data than 16 kHz, still crisp on phone speakers)
+_TTS_SAMPLE_RATE = 16000  # Clean 16 kHz mono WAV (crisp vocal fidelity, ~32 KB/s)
 _TTS_CACHE_MAX_ENTRIES = 32
 _EMOJI_RE = re.compile(
     "["
@@ -66,20 +66,20 @@ _PS_TTS_SCRIPT = (
     "} catch {}; "
     "$s.Volume = 100; "
     "$s.Rate = 1; "
-    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(11025, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
     "$ms = New-Object System.IO.MemoryStream; "
     "$s.SetOutputToAudioStream($ms, $fmt); "
     "$s.Speak($t); "
     "$s.Dispose(); "
     "$raw = $ms.ToArray(); $ms.Dispose(); "
-    # Write standard 44-byte RIFF/WAVE header around 11.025kHz 16-bit mono PCM
+    # Write standard 44-byte RIFF/WAVE header around 16kHz 16-bit mono PCM
     "$bw = New-Object System.IO.MemoryStream; "
     "$w = New-Object System.IO.BinaryWriter($bw); "
     "$w.Write([System.Text.Encoding]::ASCII.GetBytes('RIFF')); "
     "$w.Write([int](36 + $raw.Length)); "
     "$w.Write([System.Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); "
     "$w.Write([int]16); $w.Write([Int16]1); $w.Write([Int16]1); "
-    "$w.Write([int]11025); $w.Write([int]22050); $w.Write([Int16]2); $w.Write([Int16]16); "
+    "$w.Write([int]16000); $w.Write([int]32000); $w.Write([Int16]2); $w.Write([Int16]16); "
     "$w.Write([System.Text.Encoding]::ASCII.GetBytes('data')); "
     "$w.Write([int]$raw.Length); $w.Write($raw); $w.Flush(); "
     "[Console]::Out.Write([Convert]::ToBase64String($bw.ToArray())); "
@@ -96,7 +96,7 @@ _PS_WARM_TTS_SCRIPT = (
     "} catch {}; "
     "$s.Volume = 100; "
     "$s.Rate = 1; "
-    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(11025, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+    "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
     "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); "
     "while ($true) { "
     "  $line = [Console]::In.ReadLine(); "
@@ -114,7 +114,7 @@ _PS_WARM_TTS_SCRIPT = (
     "    $w.Write([int](36 + $raw.Length)); "
     "    $w.Write([System.Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); "
     "    $w.Write([int]16); $w.Write([Int16]1); $w.Write([Int16]1); "
-    "    $w.Write([int]11025); $w.Write([int]22050); $w.Write([Int16]2); $w.Write([Int16]16); "
+    "    $w.Write([int]16000); $w.Write([int]32000); $w.Write([Int16]2); $w.Write([Int16]16); "
     "    $w.Write([System.Text.Encoding]::ASCII.GetBytes('data')); "
     "    $w.Write([int]$raw.Length); $w.Write($raw); $w.Flush(); "
     "    [Console]::Out.WriteLine([Convert]::ToBase64String($bw.ToArray())); "
@@ -277,20 +277,16 @@ def _default_run_tts(text_b64: str, timeout: float) -> subprocess.CompletedProce
 
 def normalize_wav_loudness(
     wav_bytes: bytes,
-    target_rms: float = 0.44,
-    max_gain: float = 8.5,
+    target_rms: float = 0.27,
+    max_gain: float = 4.0,
 ) -> bytes:
-    """Master quiet Windows SAPI 16-bit PCM WAV to loud, crisp broadcast vocal level (~-7 dBFS RMS).
+    """Clean, distortion-free loudness normalization for 16 kHz Windows SAPI WAV (~-11 dBFS RMS).
 
-    Pure Python stdlib (`array('h')`):
-    1. 140 Hz high-pass removes sub-bass mud that wastes phone speaker headroom.
-    2. Subtle vocal presence pre-emphasis boosts 2-4 kHz intelligibility for tiny mobile speakers.
-    3. Boosts active speech RMS to ~-7 dBFS (`0.44`) through a smooth `tanh` soft-knee limiter
-       (ceiling 0.99) so DeeDee is clearly audible even at low phone volume without harsh clipping.
+    Pure Python stdlib (`array('h')`): gentle peak-safe gain with wide linear headroom up to 0.85
+    and smooth soft-knee limiting above 0.85 so voice stays natural, crisp, and never distorted.
     """
     if len(wav_bytes) < 46 or not wav_bytes.startswith(b"RIFF") or wav_bytes[8:12] != b"WAVE":
         return wav_bytes
-    # Locate the 'data' chunk safely (standard 44-byte header starts at offset 36)
     data_pos = wav_bytes.find(b"data", 12, min(len(wav_bytes), 128))
     if data_pos < 0 or data_pos + 8 >= len(wav_bytes):
         return wav_bytes
@@ -304,40 +300,36 @@ def normalize_wav_loudness(
     if sys.byteorder != "little":
         samples.byteswap()
 
-    # Stage 1: Lightweight 140 Hz high-pass + gentle vocal presence lift (2-4 kHz)
-    floats: list[float] = [0.0] * len(samples)
-    hp_y = 0.0
-    hp_prev_x = 0.0
-    em_prev = 0.0
-    hp_alpha = 0.92  # ~140 Hz high-pass at 11025 Hz
     sq_sum = 0.0
     active_count = 0
-    for idx, s in enumerate(samples):
-        x = s / 32768.0
-        hp_y = hp_alpha * (hp_y + x - hp_prev_x)
-        hp_prev_x = x
-        # Subtle vocal presence boost (0.28 pre-emphasis enhances consonant clarity on small speakers)
-        shaped = hp_y - 0.28 * em_prev
-        em_prev = hp_y
-        floats[idx] = shaped
-        if shaped > 0.0085 or shaped < -0.0085:
-            sq_sum += shaped * shaped
+    peak_raw = 0
+    for s in samples:
+        a = -s if s < 0 else s
+        if a > peak_raw:
+            peak_raw = a
+        if a > 280:
+            v = s / 32768.0
+            sq_sum += v * v
             active_count += 1
 
-    if active_count < 16:
+    if active_count < 16 or peak_raw < 100:
         return wav_bytes
 
     active_rms = math.sqrt(sq_sum / active_count)
     if active_rms <= 1e-4:
         return wav_bytes
 
-    gain = min(max_gain, max(1.0, target_rms / active_rms))
+    # Cap gain so peaks never slam hard into the soft knee (eliminates fuzzy distortion!)
+    peak_norm = peak_raw / 32768.0
+    peak_safe_gain = 1.05 / max(peak_norm, 1e-4)
+    gain = min(max_gain, peak_safe_gain, max(1.0, target_rms / active_rms))
+    if gain <= 1.03:
+        return wav_bytes
 
-    # Stage 2: Broadcast gain + smooth tanh soft-knee limiter (linear to 0.86, ceiling at 0.99)
-    knee = 0.86
-    headroom = 0.13
-    for idx, fval in enumerate(floats):
-        x = fval * gain
+    knee = 0.85
+    headroom = 0.11
+    for idx, s in enumerate(samples):
+        x = (s / 32768.0) * gain
         ax = abs(x)
         if ax > knee:
             y = knee + headroom * math.tanh((ax - knee) / headroom)

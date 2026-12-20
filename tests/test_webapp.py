@@ -239,9 +239,13 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertIn("ensurePersistentMicStream", html)
         self.assertIn("t.enabled = !muted", html)
         self.assertIn("echoCancellation: false", html)
+        self.assertIn("noiseSuppression: false", html)
+        self.assertIn("autoGainControl: false", html)
+        self.assertNotIn("voiceIsolation", html)
         self.assertIn("decodeAudioData", html)
         self.assertIn("createBufferSource", html)
         self.assertIn("createDynamicsCompressor", html)
+        self.assertNotIn("createWaveShaper", html)
         self.assertIn("X-DeeDee-Defer", html)
         self.assertIn("X-DeeDee-Strict", html)
         self.assertIn("/api/execute", html)
@@ -416,6 +420,40 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         d2 = json.loads(raw2.decode("utf-8"))
         self.assertTrue(d2["ok"])
         self.assertIn("wake up preview", d2["spoken_reply"].lower())
+
+    def test_tts_normalize_wav_loudness_is_loud_and_distortion_free(self) -> None:
+        import io
+        import math
+        import struct
+        import wave
+        from kaboom.remote import tts as tts_mod
+
+        # Synthesize a realistic clean speech-like sine tone (moderate RMS ~0.07, peak ~0.10)
+        buf = io.BytesIO()
+        sr = 16000
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            pcm = bytearray()
+            for i in range(sr // 4):
+                val = int(round(3200 * math.sin(2.0 * math.pi * 440.0 * i / sr)))
+                pcm.extend(struct.pack("<h", val))
+            w.writeframes(bytes(pcm))
+        raw_wav = buf.getvalue()
+
+        boosted = tts_mod.normalize_wav_loudness(raw_wav)
+        with wave.open(io.BytesIO(boosted), "rb") as r:
+            self.assertEqual(r.getframerate(), sr)
+            frames = r.readframes(r.getnframes())
+        samples = struct.unpack("<" + str(len(frames) // 2) + "h", frames)
+        peak = max(abs(s) for s in samples) / 32768.0
+        rms = math.sqrt(sum((s / 32768.0) ** 2 for s in samples) / len(samples))
+        clipped = sum(1 for s in samples if abs(s) >= 32760)
+        # Cleanly louder than original (~0.07 RMS -> ~0.27 RMS), with zero hard clipping
+        self.assertGreater(rms, 0.22)
+        self.assertLessEqual(peak, 0.97)
+        self.assertEqual(clipped, 0)
 
 
 if __name__ == "__main__":

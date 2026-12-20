@@ -422,16 +422,14 @@ async function ensurePersistentMicStream() {{
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
     throw new Error("Microphone unavailable in this WebView");
   }}
-  // echoCancellation: false keeps Android WebView on the LOUD main media speaker
-  // instead of switching to quiet VoIP earpiece mode (we mute mic tracks while DeeDee speaks!).
-  // autoGainControl: false stops the phone mic from boosting distant TV/fan noise during pauses;
-  // server-side DSP voice isolation normalizes your isolated speech cleanly instead.
+  // Disable ALL browser WebRTC APM flags (echoCancellation, noiseSuppression, autoGainControl)
+  // so Android WebView NEVER drops into quiet VoIP MODE_IN_COMMUNICATION (-12 dB speaker throttle!).
+  // Server-side DSP handles voice isolation cleanly while Android stays on full-volume Media speaker!
   const stream = await navigator.mediaDevices.getUserMedia({{
     audio: {{
-      echoCancellation: {{ ideal: false }},
-      noiseSuppression: {{ ideal: true }},
-      autoGainControl: {{ ideal: false }},
-      voiceIsolation: {{ ideal: true }}
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false
     }}
   }});
   persistentStream = stream;
@@ -592,48 +590,29 @@ async function speakAloud(text, onDone, inlineTtsB64) {{
         const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
         if (!isSpeaking) return;
         const src = ctx.createBufferSource();
-        // High-pass 150 Hz + +5.5 dB vocal presence EQ (2.4 kHz) + 2.6x boost + brickwall limiter
-        // so DeeDee stays loud & crisp on Android phone speakers even at low media volume!
-        const hp = ctx.createBiquadFilter();
-        hp.type = "highpass";
-        hp.frequency.setValueAtTime(150, ctx.currentTime);
-        hp.Q.setValueAtTime(0.7, ctx.currentTime);
-
+        // Clean, transparent vocal playback (ZERO WaveShaper overdrive!):
+        // Subtle +2 dB presence clarity + clean 1.35x gain + gentle safety limiter.
         const presence = ctx.createBiquadFilter();
         presence.type = "peaking";
-        presence.frequency.setValueAtTime(2400, ctx.currentTime);
-        presence.Q.setValueAtTime(0.9, ctx.currentTime);
-        presence.gain.setValueAtTime(5.5, ctx.currentTime);
+        presence.frequency.setValueAtTime(2600, ctx.currentTime);
+        presence.Q.setValueAtTime(1.0, ctx.currentTime);
+        presence.gain.setValueAtTime(2.0, ctx.currentTime);
 
         const gain = ctx.createGain();
-        gain.gain.setValueAtTime(2.6, ctx.currentTime);
+        gain.gain.setValueAtTime(1.35, ctx.currentTime);
 
         const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.setValueAtTime(-1.5, ctx.currentTime);
-        limiter.knee.setValueAtTime(3, ctx.currentTime);
-        limiter.ratio.setValueAtTime(18, ctx.currentTime);
-        limiter.attack.setValueAtTime(0.001, ctx.currentTime);
-        limiter.release.setValueAtTime(0.08, ctx.currentTime);
-
-        const makeup = ctx.createGain();
-        makeup.gain.setValueAtTime(1.35, ctx.currentTime);
-
-        const softClip = ctx.createWaveShaper();
-        const curve = new Float32Array(256);
-        for (let i = 0; i < 256; i++) {{
-          const x = (i * 2) / 255 - 1;
-          curve[i] = Math.tanh(x * 1.45) / Math.tanh(1.45);
-        }}
-        softClip.curve = curve;
+        limiter.threshold.setValueAtTime(-2.5, ctx.currentTime);
+        limiter.knee.setValueAtTime(6, ctx.currentTime);
+        limiter.ratio.setValueAtTime(12, ctx.currentTime);
+        limiter.attack.setValueAtTime(0.003, ctx.currentTime);
+        limiter.release.setValueAtTime(0.10, ctx.currentTime);
 
         src.buffer = decoded;
-        src.connect(hp);
-        hp.connect(presence);
+        src.connect(presence);
         presence.connect(gain);
         gain.connect(limiter);
-        limiter.connect(makeup);
-        makeup.connect(softClip);
-        softClip.connect(ctx.destination);
+        limiter.connect(ctx.destination);
         activeAudioSource = src;
         src.onended = finish;
         const safetyMs = Math.min(20000, Math.max(1800, Math.ceil(decoded.duration * 1000) + 1200));
