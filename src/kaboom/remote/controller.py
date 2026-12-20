@@ -24,10 +24,12 @@ from kaboom.remote.desktop_actions import (
     DesktopActionResult,
     close_current_tab,
     close_current_window,
+    control_media,
     list_available_project_folder_names,
     open_ai_chat_panel,
     open_application,
     open_project_folder,
+    open_website,
     send_prompt_to_ai_chat,
     switch_tab,
     switch_window,
@@ -192,6 +194,8 @@ class KaboomRemoteController:
         before_shutdown_hook: Optional[Callable[[], None]] = None,
         assistant: Optional[DeeDeeAssistant] = None,
         open_app_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        open_website_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        control_media_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_project_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_chat_fn: Optional[Callable[..., DesktopActionResult]] = None,
         close_window_fn: Optional[Callable[..., DesktopActionResult]] = None,
@@ -217,6 +221,8 @@ class KaboomRemoteController:
         self._custom_assistant = assistant is not None
         self._capture_screen_fn: Callable[[], CapturedFrame] = capture_screen_fn or capture_screen_png
         self._open_app_fn: Callable[..., DesktopActionResult] = open_app_fn or open_application
+        self._open_website_fn: Callable[..., DesktopActionResult] = open_website_fn or open_website
+        self._control_media_fn: Callable[..., DesktopActionResult] = control_media_fn or control_media
         self._open_project_fn: Callable[..., DesktopActionResult] = open_project_fn or open_project_folder
         self._open_chat_fn: Callable[..., DesktopActionResult] = open_chat_fn or open_ai_chat_panel
         self._close_window_fn: Callable[..., DesktopActionResult] = close_window_fn or close_current_window
@@ -642,6 +648,37 @@ class KaboomRemoteController:
                 project_hint=self._assistant.memory.last_project_name,
             )
 
+        if action == "open_website":
+            query = str(params.get("query") or params.get("url") or "").strip()
+            force_search = bool(params.get("force_search", False))
+            res = self._open_website_fn(query, force_search=force_search)
+            self.logger.info(
+                "HUD desktop action open_website: ok=%s, query=%r, detail=%s, summary=%s",
+                res.ok,
+                query,
+                res.detail,
+                res.summary,
+            )
+            if res.ok:
+                self._assistant.note_action_context(
+                    app=res.app_canonical or "chrome",
+                    chat_panel_open=False,
+                )
+            return res
+
+        if action == "media_control":
+            m_act = str(params.get("action") or params.get("media_action") or "play").strip().lower()
+            target_hint = str(params.get("target") or "").strip()
+            res = self._control_media_fn(action=m_act, target_hint=target_hint)
+            self.logger.info(
+                "HUD desktop action media_control: ok=%s, media_action=%s, detail=%s, summary=%s",
+                res.ok,
+                m_act,
+                res.detail,
+                res.summary,
+            )
+            return res
+
         if action == "close_tab":
             return self._close_tab_fn(
                 fallback_app=self._assistant.memory.last_app or "antigravity",
@@ -697,7 +734,15 @@ class KaboomRemoteController:
             ide_key = res.app_canonical or str(params.get("app") or "antigravity")
             ide_label = "Antigravity" if ide_key == "antigravity" else ide_key.title()
             return f"Done! Opened {proj} in {ide_label}. What's next?"
-        if action in ("open_chat_panel", "close_window", "switch_window", "switch_tab", "close_tab"):
+        if action in (
+            "open_chat_panel",
+            "close_window",
+            "switch_window",
+            "switch_tab",
+            "close_tab",
+            "open_website",
+            "media_control",
+        ):
             return res.summary
         if action == "send_ai_prompt":
             return "Done! Your prompt has been sent."
@@ -787,6 +832,8 @@ class KaboomRemoteController:
 
         if action in (
             "open_app",
+            "open_website",
+            "media_control",
             "open_project",
             "open_chat_panel",
             "close_window",
@@ -993,6 +1040,8 @@ class KaboomRemoteController:
         # Program Assistant Actions (One Task At A Time)
         if action in (
             "open_app",
+            "open_website",
+            "media_control",
             "open_project",
             "open_chat_panel",
             "close_window",
@@ -2206,6 +2255,8 @@ class KaboomRemoteController:
         turn = self._assistant.respond(text, confirm_pending=confirm_pending, busy_action=busy_action)
         if turn.action in (
             "open_app",
+            "open_website",
+            "media_control",
             "open_project",
             "open_chat_panel",
             "close_window",

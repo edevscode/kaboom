@@ -1139,6 +1139,337 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             ctrl.execute_pending_hud_action(t_ct["pending_action_id"])
             ctab_mock.assert_called_once()
 
+    def test_unlimited_website_resolution_and_chrome_launch(self) -> None:
+        # 1. Fast-path known shortcuts (including Spotify -> Chrome Web!)
+        self.assertEqual(
+            desk_mod.resolve_website_url("spotify", dns_check_fn=lambda _h: False),
+            ("https://open.spotify.com", "Spotify", "shortcut"),
+        )
+        self.assertEqual(
+            desk_mod.resolve_website_url("youtube", dns_check_fn=lambda _h: False),
+            ("https://www.youtube.com", "YouTube", "shortcut"),
+        )
+        self.assertEqual(
+            desk_mod.resolve_website_url("onlinejobs.ph", dns_check_fn=lambda _h: False),
+            ("https://www.onlinejobs.ph", "OnlineJobs.ph", "shortcut"),
+        )
+        self.assertEqual(
+            desk_mod.resolve_website_url("online jobs dot ph", dns_check_fn=lambda _h: False),
+            ("https://www.onlinejobs.ph", "OnlineJobs.ph", "shortcut"),
+        )
+
+        # 2. Explicit non-shortcut dotted domains (direct DNS verified)
+        self.assertEqual(
+            desk_mod.resolve_website_url("customsite.ph", dns_check_fn=lambda h: h == "customsite.ph"),
+            ("https://customsite.ph", "customsite.ph", "direct"),
+        )
+        self.assertEqual(
+            desk_mod.resolve_website_url("my brand dot io", dns_check_fn=lambda h: h == "mybrand.io"),
+            ("https://mybrand.io", "mybrand.io", "direct"),
+        )
+
+        # 3. Unlimited multi-TLD DNS probe for any uncatalogued existing site
+        self.assertEqual(
+            desk_mod.resolve_website_url("animepahe", dns_check_fn=lambda h: h == "animepahe.org"),
+            ("https://animepahe.org", "animepahe.org", "dns_resolved"),
+        )
+
+        # 4. Safe Google Search fallback for unresolvable or multi-word queries + force_search
+        url_fb, lbl_fb, mode_fb = desk_mod.resolve_website_url(
+            "lofi girl study beats", dns_check_fn=lambda _h: False
+        )
+        self.assertEqual(mode_fb, "google_search")
+        self.assertEqual(url_fb, "https://www.google.com/search?q=lofi+girl+study+beats")
+        self.assertEqual(lbl_fb, "lofi girl study beats")
+
+        url_fs, _lbl_fs, mode_fs = desk_mod.resolve_website_url(
+            "youtube", dns_check_fn=lambda _h: True, force_search=True
+        )
+        self.assertEqual(mode_fs, "google_search")
+        self.assertIn("google.com/search?q=youtube", url_fs)
+
+        # 5. Dangerous schemes, localhost, and raw IP literals NEVER pass through directly
+        for unsafe in ("javascript:alert(1)", "file:///C:/Windows/System32", "localhost", "127.0.0.1"):
+            u_safe, _l, m_safe = desk_mod.resolve_website_url(unsafe, dns_check_fn=lambda _h: True)
+            self.assertEqual(m_safe, "google_search", f"Unsafe input must fallback to search: {unsafe!r}")
+            self.assertTrue(u_safe.startswith("https://www.google.com/search?q="))
+
+        # 6. open_website launches Chrome WITHOUT --new-window so it opens cleanly as a new tab
+        launched: list[tuple[list[str], str | None]] = []
+        fake_chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        res_spot = desk_mod.open_website(
+            "spotify",
+            browser_resolver=lambda k: fake_chrome if k == "chrome" else None,
+            launch_fn=lambda argv, cwd: launched.append((argv, cwd)),
+            dns_check_fn=lambda _h: False,
+        )
+        self.assertTrue(res_spot.ok)
+        self.assertEqual(res_spot.app_canonical, "chrome")
+        self.assertEqual(res_spot.resolved_path, "https://open.spotify.com")
+        self.assertEqual(launched[0][0], [str(fake_chrome), "https://open.spotify.com"])
+        self.assertNotIn("--new-window", launched[0][0])
+
+        # 7. open_application("spotify") also falls back to Spotify Web in Chrome when desktop app is absent
+        with mock.patch.object(desk_mod, "resolve_app_executable", side_effect=lambda k: fake_chrome if k == "chrome" else None):
+            res_app_spot = desk_mod.open_application(
+                "spotify",
+                launch_fn=lambda argv, cwd: launched.append((argv, cwd)),
+            )
+            self.assertTrue(res_app_spot.ok)
+            self.assertEqual(res_app_spot.resolved_path, "https://open.spotify.com")
+
+    def test_universal_media_play_pause_three_layer_engine(self) -> None:
+        # Accessible button classification (ignores autoplay, playlist, Play Store, etc.)
+        self.assertEqual(desk_mod._classify_media_button_name("Play"), "play")
+        self.assertEqual(desk_mod._classify_media_button_name("Play (k)"), "play")
+        self.assertEqual(desk_mod._classify_media_button_name("Play video"), "play")
+        self.assertEqual(desk_mod._classify_media_button_name("Resume"), "play")
+        self.assertEqual(desk_mod._classify_media_button_name("Pause"), "pause")
+        self.assertEqual(desk_mod._classify_media_button_name("Pause (k)"), "pause")
+        self.assertEqual(desk_mod._classify_media_button_name("Next (SHIFT+n)"), "next")
+        self.assertEqual(desk_mod._classify_media_button_name("Previous track"), "previous")
+        for ignored_btn in (
+            "Autoplay is on",
+            "Add to playlist",
+            "Google Play Store",
+            "Display settings",
+            "Replay",
+            "Play next in queue",
+        ):
+            self.assertIsNone(desk_mod._classify_media_button_name(ignored_btn), f"Must ignore {ignored_btn!r}")
+
+        w_chrome_yt = desk_mod.winapi.WindowInfo(
+            hwnd=501, pid=4001, title="Lofi Beats - YouTube - Google Chrome",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_chrome_tt = desk_mod.winapi.WindowInfo(
+            hwnd=502, pid=4001, title="TikTok - Make Your Day - Google Chrome",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_ag = desk_mod.winapi.WindowInfo(
+            hwnd=503, pid=4002, title="KABOOM - Antigravity",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        pmap = {4001: "chrome.exe", 4002: "antigravity.exe"}
+
+        # Layer 1: UIA Play button found on foreground browser -> invokes directly without SMTC or keys
+        smtc_mock = mock.Mock(return_value=(False, "none", ""))
+        key_mock = mock.Mock(return_value=True)
+        res_l1 = desk_mod.control_media(
+            action="play",
+            foreground_fn=lambda: w_chrome_tt,
+            proc_name_fn=lambda p: pmap[p],
+            uia_media_fn=lambda _h, _a: (True, "uia_play:Play video"),
+            smtc_fn=smtc_mock,
+            key_combo_fn=key_mock,
+        )
+        self.assertTrue(res_l1.ok)
+        self.assertIn("playing", res_l1.summary.lower())
+        smtc_mock.assert_not_called()
+        key_mock.assert_not_called()
+
+        # Layer 1 state-aware: already_playing does NOT toggle to pause
+        res_ap = desk_mod.control_media(
+            action="play",
+            foreground_fn=lambda: w_chrome_tt,
+            proc_name_fn=lambda p: pmap[p],
+            uia_media_fn=lambda _h, _a: (True, "already_playing"),
+            smtc_fn=smtc_mock,
+            key_combo_fn=key_mock,
+        )
+        self.assertTrue(res_ap.ok)
+        self.assertIn("already playing", res_ap.summary.lower())
+
+        # Layer 2: Coding in Antigravity IDE -> skips UIA scan and controls background Spotify via SMTC!
+        uia_mock = mock.Mock(return_value=(False, "not_found"))
+        res_l2 = desk_mod.control_media(
+            action="play",
+            target_hint="spotify",
+            foreground_fn=lambda: w_ag,
+            proc_name_fn=lambda p: pmap[p],
+            uia_media_fn=uia_mock,
+            smtc_fn=lambda act: (True, "playing", "kahel na langit") if act == "play" else (False, "fail", ""),
+            key_combo_fn=key_mock,
+        )
+        self.assertTrue(res_l2.ok)
+        self.assertIn("kahel na langit", res_l2.summary.lower())
+        uia_mock.assert_not_called()
+        key_mock.assert_not_called()
+
+        # Layer 2 state-aware already_paused
+        res_l2_p = desk_mod.control_media(
+            action="pause",
+            foreground_fn=lambda: w_ag,
+            proc_name_fn=lambda p: pmap[p],
+            uia_media_fn=uia_mock,
+            smtc_fn=lambda _act: (True, "already_paused", "kahel na langit"),
+            key_combo_fn=key_mock,
+        )
+        self.assertTrue(res_l2_p.ok)
+        self.assertIn("already paused", res_l2_p.summary.lower())
+
+        # Layer 3a: Foreground YouTube tab with no UIA button & no SMTC session -> sends 'K' shortcut
+        keys_sent: list[list[int]] = []
+        res_l3_yt = desk_mod.control_media(
+            action="play",
+            foreground_fn=lambda: w_chrome_yt,
+            proc_name_fn=lambda p: pmap[p],
+            uia_media_fn=lambda _h, _a: (False, "not_found"),
+            smtc_fn=lambda _a: (False, "none", ""),
+            key_combo_fn=lambda seq: (keys_sent.append(seq) or True),
+        )
+        self.assertTrue(res_l3_yt.ok)
+        self.assertEqual(keys_sent[-1], [ord("K")])
+
+        # Layer 3b: Non-YouTube fallback -> sends hardware VK_MEDIA_PLAY_PAUSE / NEXT / PREV
+        res_l3_vk = desk_mod.control_media(
+            action="next",
+            foreground_fn=lambda: w_chrome_tt,
+            proc_name_fn=lambda p: pmap[p],
+            uia_media_fn=lambda _h, _a: (False, "not_found"),
+            smtc_fn=lambda _a: (False, "none", ""),
+            key_combo_fn=lambda seq: (keys_sent.append(seq) or True),
+        )
+        self.assertTrue(res_l3_vk.ok)
+        self.assertEqual(keys_sent[-1], [desk_mod.VK_MEDIA_NEXT_TRACK])
+
+    def test_assistant_and_controller_website_and_media_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.webmedia.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            web_mock = mock.Mock(
+                side_effect=lambda q, force_search=False: desk_mod.DesktopActionResult(
+                    ok=True,
+                    summary=f"Done! Opened {q} in Chrome.",
+                    app_canonical="chrome",
+                )
+            )
+            media_mock = mock.Mock(
+                side_effect=lambda action="play", target_hint="": desk_mod.DesktopActionResult(
+                    ok=True,
+                    summary=f"Done! {action.title()} media.",
+                    app_canonical="chrome",
+                )
+            )
+            app_mock = mock.Mock(
+                return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! App open.")
+            )
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                open_app_fn=app_mock,
+                open_website_fn=web_mock,
+                control_media_fn=media_mock,
+            )
+
+            # Speak-First -> Execute for unlimited websites (including Spotify -> Chrome!)
+            for phrase, expected_q, expected_fs in [
+                ("open youtube", "youtube", False),
+                ("open spotify", "spotify", False),
+                ("open onlinejobs.ph", "onlinejobs.ph", False),
+                ("open online jobs dot ph", "online jobs dot ph", False),
+                ("open github", "github", False),
+                ("open animepahe", "animepahe", False),
+                ("open website vercel.app", "vercel.app", False),
+                ("go to myblog.dev", "myblog.dev", False),
+                ("google python asyncio", "python asyncio", True),
+            ]:
+                web_mock.reset_mock()
+                t = ctrl.handle_hud_command(
+                    phrase,
+                    from_voice=True,
+                    require_wake_word=True,
+                    defer_execution=True,
+                    strict_keywords=True,
+                )
+                self.assertFalse(t["ignored"], f"Should match website command: {phrase!r}")
+                self.assertEqual(t["action"], "open_website", f"Wrong action for {phrase!r}")
+                self.assertTrue(t["pending_action_id"])
+                web_mock.assert_not_called()
+                app_mock.assert_not_called()
+                done = ctrl.execute_pending_hud_action(t["pending_action_id"])
+                self.assertTrue(done["ok"])
+                web_mock.assert_called_once_with(expected_q, force_search=expected_fs)
+
+            # "go to Armarium" (no dot, not a known site) still switches window cleanly!
+            d = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
+            self.assertEqual(d.respond("go to Armarium", strict_keywords=True).action, "switch_window")
+
+            # Universal media control phrases (play / pause / next / previous)
+            for phrase, expected_act in [
+                ("play", "play"),
+                ("play spotify", "play"),
+                ("play the tiktok vid", "play"),
+                ("can you play youtube", "play"),
+                ("click play", "play"),
+                ("resume music", "play"),
+                ("pause", "pause"),
+                ("pause video", "pause"),
+                ("stop music", "pause"),
+                ("next song", "next"),
+                ("skip video", "next"),
+                ("previous song", "previous"),
+                ("last track", "previous"),
+            ]:
+                media_mock.reset_mock()
+                t = ctrl.handle_hud_command(
+                    phrase,
+                    from_voice=True,
+                    require_wake_word=True,
+                    defer_execution=True,
+                    strict_keywords=True,
+                )
+                self.assertFalse(t["ignored"], f"Should match media command: {phrase!r}")
+                self.assertEqual(t["action"], "media_control", f"Wrong action for {phrase!r}")
+                done = ctrl.execute_pending_hud_action(t["pending_action_id"])
+                self.assertTrue(done["ok"])
+                self.assertEqual(media_mock.call_args.kwargs["action"], expected_act)
+
+            # Fuzzy pronunciation recovery for website & media commands
+            self.assertEqual(d.respond("Open Youtub", strict_keywords=True).action, "open_website")
+            self.assertEqual(d.respond("Paws video", strict_keywords=True).action, "media_control")
+
+            # Standby safety: everyday TV/background speech MUST stay 100% ignored!
+            for bg in [
+                "You can open your door.",
+                "open the door please",
+                "open your eyes",
+                "open up",
+                "open the kitchen",
+                "they play football every Sunday",
+                "let's play a game",
+            ]:
+                r_bg = d.respond(bg, strict_keywords=True, folder_exists_fn=lambda _q: False)
+                self.assertTrue(r_bg.ignored, f"Must ignore background speech in Standby: {bg!r}")
+
+            # "pause listening" still routes to farewell/stop_conversation, NOT media pause!
+            self.assertEqual(d.respond("pause listening", strict_keywords=True).action, "stop_conversation")
+
+            # Whisper prompt hint includes new web/media keywords AND dynamic PC folders
+            from kaboom.remote.intents import RuleBasedIntentParser
+
+            hint = RuleBasedIntentParser("DeeDee").build_whisper_prompt_hint(["TrackQA"])
+            for kw in ("YouTube", "Spotify", "TikTok", "play", "pause", "TrackQA"):
+                self.assertIn(kw, hint)
+
 
 if __name__ == "__main__":
     unittest.main()

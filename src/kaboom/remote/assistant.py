@@ -23,7 +23,11 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from kaboom.remote.config import DEFAULT_LLM_MODEL, redact_token
-from kaboom.remote.desktop_actions import find_project_folder, normalize_app_key
+from kaboom.remote.desktop_actions import (
+    find_project_folder,
+    is_known_website_name,
+    normalize_app_key,
+)
 from kaboom.remote.intents import RuleBasedIntentParser, _detect_visual_modifier, strip_assistant_prefix
 from kaboom.remote.voice import GROQ_API_BASE
 
@@ -32,6 +36,8 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
     {
         "none",
         "open_app",
+        "open_website",
+        "media_control",
         "open_project",
         "open_chat_panel",
         "close_window",
@@ -261,6 +267,73 @@ _SWITCH_BARE_APP_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Universal media play/pause/skip patterns (strictly full-utterance anchored for Standby safety)
+_MEDIA_NOUN_PAT = (
+    r"(?:(?:tiktok|tik\s+tok|youtube|spotify)\s+)?"
+    r"(?:video|vid|music|song|track|audio|media|playback|player|clip|reel|short)|"
+    r"spotify|youtube|tiktok|tik\s+tok|it|that"
+)
+_MEDIA_PLAY_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:(?:click|press|hit|tap)[\s,]+(?:the[\s,]+)?)?"
+    r"(?:i[\-\s]?play|play|resume|unpause|continue\s+playing)"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    rf"(?:[\s,]+(?:the|this|my|a|yung|ang|si|ng))?(?:[\s,]+({_MEDIA_NOUN_PAT}))?"
+    r"(?:[\s,]+(?:button|now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_MEDIA_PAUSE_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:(?:click|press|hit|tap)[\s,]+(?:the[\s,]+)?)?"
+    r"(?:i[\-\s]?pause|pause)"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    rf"(?:[\s,]+(?:the|this|my|a|yung|ang|si|ng))?(?:[\s,]+({_MEDIA_NOUN_PAT}))?"
+    r"(?:[\s,]+(?:button|now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_MEDIA_STOP_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"stop(?:[\s,]+(?:mo|na))?"
+    r"[\s,]+(?:the[\s,]+|this[\s,]+|my[\s,]+|yung[\s,]+)?"
+    r"(video|vid|music|song|track|audio|media|spotify|youtube|tiktok|tik\s+tok)"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_MEDIA_SKIP_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(next|skip|previous|prev|last|back)"
+    r"[\s,]+(?:to[\s,]+)?(?:the[\s,]+|this[\s,]+)?"
+    r"(song|track|music|video|vid)"
+    r"(?:[\s,]+(?:please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Explicit open-website & Google search patterns
+_OPEN_WEBSITE_EXPLICIT_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:open|buksan|visit|browse|load|go\s+to)[\s,]+(?:the[\s,]+)?"
+    r"(?:website|web\s*site|site|url|link|webpage|web\s*page)[\s,:-]+(.+?)"
+    r"(?:[\s,]+(?:on|in|sa)[\s,]+(?:google\s+)?chrome)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_VISIT_BROWSE_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:visit|browse)[\s,]+(.+?)"
+    r"(?:[\s,]+(?:on|in|sa)[\s,]+(?:google\s+)?chrome)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_GOOGLE_SEARCH_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:google|search[\s,]+(?:(?:on|in|sa)[\s,]+google|the[\s,]+web|web|google))[\s,:-]+(.+?)"
+    r"(?:[\s,]+(?:on|in|sa)[\s,]+(?:google\s+)?chrome)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_GO_TO_DOMAIN_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?go\s+to[\s,]+(.+?)"
+    r"(?:[\s,]+(?:on|in|sa)[\s,]+(?:google\s+)?chrome)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
 # Curated safe non-destructive commands for short-utterance fuzzy pronunciation recovery
 # (NEVER includes destructive `rest_well` so noisy audio can never trigger shutdown!)
 _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
@@ -276,6 +349,20 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("close current window", "close_window", {"app": ""}),
     ("open antigravity", "open_app", {"app": "antigravity", "new_window": True}),
     ("open chrome", "open_app", {"app": "chrome", "new_window": True}),
+    ("open youtube", "open_website", {"query": "youtube", "force_search": False}),
+    ("open spotify", "open_website", {"query": "spotify", "force_search": False}),
+    ("open tiktok", "open_website", {"query": "tiktok", "force_search": False}),
+    ("open github", "open_website", {"query": "github", "force_search": False}),
+    ("open facebook", "open_website", {"query": "facebook", "force_search": False}),
+    ("open onlinejobs", "open_website", {"query": "onlinejobs.ph", "force_search": False}),
+    ("play video", "media_control", {"action": "play", "target": "video"}),
+    ("play music", "media_control", {"action": "play", "target": "music"}),
+    ("play spotify", "media_control", {"action": "play", "target": "spotify"}),
+    ("play youtube", "media_control", {"action": "play", "target": "youtube"}),
+    ("pause video", "media_control", {"action": "pause", "target": "video"}),
+    ("pause music", "media_control", {"action": "pause", "target": "music"}),
+    ("next song", "media_control", {"action": "next", "target": "song"}),
+    ("previous song", "media_control", {"action": "previous", "target": "song"}),
     ("switch to chrome", "switch_window", {"target": "chrome", "direction": "next"}),
     ("switch to antigravity", "switch_window", {"target": "antigravity", "direction": "next"}),
     ("open chat panel", "open_chat_panel", {"app": "antigravity"}),
@@ -353,9 +440,12 @@ _PROJECT_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# Direct short project launch ("open trackqa" / "open track QA" when not a known app/screen/chat)
+# Direct short project or unlimited website open ("open youtube", "open onlinejobs.ph", "open trackqa", "open animepahe")
 _DIRECT_OPEN_TARGET_RE = re.compile(
-    r"^(?:open|buksan|load)\s+(?:the\s+|my\s+)?[\"'`]?([a-zA-Z0-9][a-zA-Z0-9_\-\s]{1,32}?)[\"'`]?(?:[\s,.!?]*)$",
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:open|buksan|load|launch)\s+(?:(the|my)\s+)?"
+    r"[\"'`]?([a-zA-Z0-9][a-zA-Z0-9._/\-\s]{0,62}?)[\"'`]?"
+    r"(?:[\s,]+(?:website|site|page))?(?:[\s,]+(?:on|in|sa)[\s,]+(?:google\s+)?chrome)?(?:[\s,.!?]*)$",
     re.IGNORECASE,
 )
 _NON_PROJECT_OPEN_WORDS: frozenset[str] = frozenset(
@@ -381,19 +471,59 @@ _NON_PROJECT_OPEN_WORDS: frozenset[str] = frozenset(
     }
 )
 
-# Application launch patterns (includes phonetic Whisper spellings of Antigravity)
+# Everyday non-website words blocked from bare "open <phrase>" fallback so Standby ignores TV/background speech
+_NON_WEBSITE_OPEN_WORDS: frozenset[str] = frozenset(
+    {
+        "door", "doors", "window", "windows", "eyes", "eye", "mouth", "heart", "mind",
+        "book", "books", "bottle", "bag", "box", "room", "house", "car", "gate", "gates",
+        "fridge", "fire", "air", "space", "road", "water", "source", "letter", "question",
+        "case", "arms", "hand", "hands", "ears", "phone", "laptop", "pc", "computer",
+        "file", "files", "folder", "folders", "settings", "camera", "mic", "microphone",
+        "volume", "sound", "light", "lights", "tv", "fan", "aircon", "kitchen",
+        "up", "out", "down", "in", "on", "off", "back", "again", "here", "there", "now",
+        "please", "pls", "it", "that", "this", "these", "those", "one", "more", "some",
+        "any", "all", "every", "other", "another", "your", "my", "his", "her", "their",
+        "our", "its", "me", "him", "them", "us", "a", "an", "the", "for", "with", "to",
+    }
+)
+
+
+def _is_safe_bare_website_candidate(cand: str, article: str = "") -> bool:
+    """Guard bare 'open <cand>' Google/DNS website fallback against everyday spoken sentences."""
+    if not cand:
+        return False
+    if is_known_website_name(cand):
+        return True
+    if article:
+        return False
+    low = re.sub(r"\s+", " ", cand.strip().lower())
+    if low in _NON_PROJECT_OPEN_WORDS:
+        return False
+    words = low.split()
+    if not (1 <= len(words) <= 4):
+        return False
+    if any(w in _NON_WEBSITE_OPEN_WORDS for w in words):
+        return False
+    if len(words) == 1 and len(words[0]) < 2:
+        return False
+    return True
+
+
+# Application launch patterns (includes phonetic Whisper spellings of Antigravity; Spotify routes to Chrome web!)
 _OPEN_APP_RE = re.compile(
     r"\b(?:open|launch|start|buksan)\b\s+(?:up\s+)?(?:(a|an|another|new|the)\s+)?"
     r"(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|enti[\s\-]?gravity|auntie\s+gravity|and\s+gravity|"
     r"vs\s*code|vscode|visual\s+studio\s+code|cursor|windsurf|"
     r"google\s+chrome|chrome|microsoft\s+edge|edge|firefox|notepad|windows\s+terminal|terminal|"
-    r"file\s+explorer|explorer|spotify|discord)\b(?:\s+window)?",
+    r"file\s+explorer|explorer|discord)\b(?:\s+window)?",
     re.IGNORECASE,
 )
 
 # Strip leading sequence fillers like "now," / "next," / "then," / "okay now"
+# (NEVER strip "next" when part of "next song/track/video/tab/window"!)
 _SEQ_PREFIX_RE = re.compile(
-    r"^(?:okay|ok|alright|now|next|then|after\s+that|tapos|ngayon|sunod)\b[\s,.:;!?-]*",
+    r"^(?:okay|ok|alright|now|next(?!\s+(?:window|windows|tab|tabs|song|track|music|video|vid)\b)|"
+    r"then|after\s+that|tapos|ngayon|sunod)\b[\s,.:;!?-]*",
     re.IGNORECASE,
 )
 
@@ -871,7 +1001,9 @@ class DeeDeeAssistant:
 
         # 3. Safety-first KABOOM intents: cancel / confirm
         plan = self._intent_parser.parse(raw)
-        if plan.primary_action == "cancel":
+        if plan.primary_action == "cancel" and (
+            busy_action == "Rest Well" or confirm_pending or not _MEDIA_STOP_RE.match(clean_body)
+        ):
             # In strict standby, only speak on cancel when an action/confirm is actually active (or addressed directly)
             if strict_keywords and not addressed and busy_action != "Rest Well" and not confirm_pending:
                 return AssistantTurnResult(spoken_reply="", action="none", awake=False, ignored=True)
@@ -983,6 +1115,111 @@ class DeeDeeAssistant:
                 show_live=visual_mod,
                 awake=not strict_keywords,
             )
+
+        #    4c-2. Universal Media Play / Pause / Next / Previous control (Spotify, YouTube, TikTok, any player)
+        m_play = _MEDIA_PLAY_RE.match(clean_body)
+        if m_play:
+            target = (m_play.group(1) or "").strip()
+            target_phrase = f" {target}" if target and target.lower() not in ("it", "that") else ""
+            reply = f"Okay{who}, playing{target_phrase} now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="media_control",
+                params={"action": "play", "target": target},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        m_pause = _MEDIA_PAUSE_RE.match(clean_body) or _MEDIA_STOP_RE.match(clean_body)
+        if m_pause:
+            target = (m_pause.group(1) or "").strip()
+            target_phrase = f" {target}" if target and target.lower() not in ("it", "that") else ""
+            reply = f"Okay{who}, pausing{target_phrase} now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="media_control",
+                params={"action": "pause", "target": target},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        m_skip = _MEDIA_SKIP_RE.match(clean_body)
+        if m_skip:
+            skip_word = (m_skip.group(1) or "").lower()
+            target = (m_skip.group(2) or "").strip()
+            m_act = "previous" if skip_word in ("previous", "prev", "last", "back") else "next"
+            reply = (
+                f"Okay{who}, going back to the previous track now."
+                if m_act == "previous"
+                else f"Okay{who}, skipping to the next track now."
+            )
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="media_control",
+                params={"action": m_act, "target": target},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        #    4c-3. Explicit Website / Google Search / "go to <domain>" commands (unlimited sites in Chrome)
+        m_web_exp = _OPEN_WEBSITE_EXPLICIT_RE.match(clean_body)
+        if m_web_exp:
+            web_q = m_web_exp.group(1).strip(" .,:;!?\"'`")
+            if web_q:
+                reply = f"Okay{who}, I will open {web_q} in Chrome now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="open_website",
+                    params={"query": web_q, "force_search": False},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+        m_visit = _VISIT_BROWSE_RE.match(clean_body)
+        if m_visit:
+            web_q = m_visit.group(1).strip(" .,:;!?\"'`")
+            if web_q and _is_safe_bare_website_candidate(web_q):
+                reply = f"Okay{who}, I will open {web_q} in Chrome now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="open_website",
+                    params={"query": web_q, "force_search": False},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+        m_gsearch = _GOOGLE_SEARCH_RE.match(clean_body)
+        if m_gsearch:
+            search_q = m_gsearch.group(1).strip(" .,:;!?\"'`")
+            if search_q:
+                reply = f"Okay{who}, I will search Google for {search_q} in Chrome now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="open_website",
+                    params={"query": search_q, "force_search": True},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+        m_goto_dom = _GO_TO_DOMAIN_RE.match(clean_body)
+        if m_goto_dom:
+            dom_q = m_goto_dom.group(1).strip(" .,:;!?\"'`")
+            if dom_q and ("." in dom_q or re.search(r"\bdot\b", dom_q, re.IGNORECASE)) and is_known_website_name(dom_q):
+                reply = f"Okay{who}, I will open {dom_q} in Chrome now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="open_website",
+                    params={"query": dom_q, "force_search": False},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
 
         #    4d. Close current tab ("close tab", "close current tab")
         if _CLOSE_TAB_RE.search(clean_body):
@@ -1133,29 +1370,55 @@ class DeeDeeAssistant:
                     awake=not strict_keywords,
                 )
 
-        #    4g. Short direct project open ("open <folder_name>") — in strict_keywords mode,
-        #        ONLY trigger when `<folder_name>` actually matches a real folder on this PC!
+        #    4g. Direct open ("open youtube", "open spotify", "open onlinejobs.ph", "open trackqa", "open animepahe"):
+        #        Priority: (1) known website or explicit dotted domain -> Chrome website,
+        #                  (2) real project folder on PC -> open_project,
+        #                  (3) safe unlimited website / Google search fallback -> open_website!
         m_direct = _DIRECT_OPEN_TARGET_RE.match(clean_body)
         if m_direct and not (plan.matched and plan.primary_action not in (None, "confirm", "menu")):
-            cand = m_direct.group(1).strip(" .,:;!?")
-            if cand and cand.lower() not in _NON_PROJECT_OPEN_WORDS and normalize_app_key(cand) is None:
-                folder_ok = True
-                if strict_keywords:
-                    checker = folder_exists_fn or (lambda q: find_project_folder(q) is not None)
-                    folder_ok = bool(checker(cand))
-                if folder_ok:
-                    with self._lock:
-                        target_app = self.memory.last_app or "antigravity"
-                    ide_label = "Antigravity" if target_app == "antigravity" else target_app.title()
-                    reply = f"Okay{who}, I will open the {cand} project folder inside {ide_label} now."
+            article = (m_direct.group(1) or "").strip().lower()
+            cand = m_direct.group(2).strip(" .,:;!?")
+            if cand and cand.lower() not in _NON_PROJECT_OPEN_WORDS:
+                # 1) Known website shortcut (including Spotify -> Chrome!) or explicit dotted domain
+                if is_known_website_name(cand):
+                    reply = f"Okay{who}, I will open {cand} in Chrome now."
                     self._remember(raw, reply)
                     return AssistantTurnResult(
                         spoken_reply=reply,
-                        action="open_project",
-                        params={"project": cand, "app": target_app, "new_window": False},
+                        action="open_website",
+                        params={"query": cand, "force_search": False},
                         show_live=visual_mod,
                         awake=not strict_keywords,
                     )
+
+                # 2) Existing local project folder on this PC
+                if normalize_app_key(cand) is None:
+                    checker = folder_exists_fn or (lambda q: find_project_folder(q) is not None)
+                    if bool(checker(cand)):
+                        with self._lock:
+                            target_app = self.memory.last_app or "antigravity"
+                        ide_label = "Antigravity" if target_app == "antigravity" else target_app.title()
+                        reply = f"Okay{who}, I will open the {cand} project folder inside {ide_label} now."
+                        self._remember(raw, reply)
+                        return AssistantTurnResult(
+                            spoken_reply=reply,
+                            action="open_project",
+                            params={"project": cand, "app": target_app, "new_window": False},
+                            show_live=visual_mod,
+                            awake=not strict_keywords,
+                        )
+
+                    # 3) Unlimited website DNS / Google Search fallback (guarded against everyday non-web speech)
+                    if _is_safe_bare_website_candidate(cand, article=article):
+                        reply = f"Okay{who}, I will open {cand} in Chrome now."
+                        self._remember(raw, reply)
+                        return AssistantTurnResult(
+                            spoken_reply=reply,
+                            action="open_website",
+                            params={"query": cand, "force_search": False},
+                            show_live=visual_mod,
+                            awake=not strict_keywords,
+                        )
 
         # 5. KABOOM Core + Visual Monitoring commands with natural spoken replies
         if plan.matched and plan.primary_action not in (None, "confirm", "menu"):
@@ -1219,6 +1482,19 @@ class DeeDeeAssistant:
                 app_k = str(f_params.get("app") or "antigravity")
                 label = "Antigravity" if app_k == "antigravity" else app_k.title()
                 reply = f"Okay{who}, I will open a new {label} window now."
+            elif f_act == "open_website":
+                web_q = str(f_params.get("query") or "the website")
+                reply = f"Okay{who}, I will open {web_q} in Chrome now."
+            elif f_act == "media_control":
+                m_act = str(f_params.get("action") or "play")
+                if m_act == "pause":
+                    reply = f"Okay{who}, pausing now."
+                elif m_act == "next":
+                    reply = f"Okay{who}, skipping to the next track now."
+                elif m_act == "previous":
+                    reply = f"Okay{who}, going back to the previous track now."
+                else:
+                    reply = f"Okay{who}, playing now."
             elif f_act == "wake_up":
                 reply = f"Okay{who}, waking up your workspace and restoring your apps now!"
             elif f_act == "status":
@@ -1313,10 +1589,10 @@ class DeeDeeAssistant:
             f"confirm_pending={confirm_pending}, busy_action={busy_action or 'none'}. "
             "Respond ONLY with a valid JSON object matching this exact schema:\n"
             '{"spoken_reply": "short natural 1-2 sentence spoken response without markdown or emojis", '
-            '"action": "none|open_app|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
+            '"action": "none|open_app|open_website|media_control|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
             'dry_run_rest_well|dry_run_wake_up|status|live_screen|screenshot|visual_monitor_on|'
             'visual_monitor_off|stop_conversation", '
-            '"params": {"app": "", "project": "", "prompt": "", "new_window": true}, '
+            '"params": {"app": "", "project": "", "prompt": "", "query": "", "action": "", "new_window": true}, '
             '"show_live": null}\n'
             "Rules: Use action='none' for general conversation/questions. "
             "Only use action='confirm' if confirm_pending is true. "

@@ -16,20 +16,26 @@ executes arbitrary shell commands.
 
 from __future__ import annotations
 
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import ipaddress
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import string
 import subprocess
 import time
 from typing import Callable, Iterator, Optional
+from urllib.parse import quote_plus
 import uuid
+import webbrowser
 
 import psutil
 
@@ -429,6 +435,8 @@ def open_application(
         )
     exe = resolve_app_executable(key)
     if exe is None:
+        if key == "spotify":
+            return open_website("spotify", launch_fn=launch_fn)
         return DesktopActionResult(
             ok=False,
             summary=f"I couldn't find {key} installed on this PC.",
@@ -544,6 +552,10 @@ VK_CONTROL = 0x11
 VK_MENU = 0x12  # Alt
 VK_PRIOR = 0x21  # PageUp
 VK_NEXT = 0x22   # PageDown
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_STOP = 0xB2
+VK_MEDIA_PLAY_PAUSE = 0xB3
 
 _KEY_NAME_TO_VK: dict[str, int] = {
     "ctrl": VK_CONTROL,
@@ -1286,7 +1298,9 @@ _IID_IUIAutomation = _make_guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
 _UIA_CONTROL_TYPE_PROPERTY_ID = 30003
 _UIA_NAME_PROPERTY_ID = 30005
 _UIA_TREESCOPE_DESCENDANTS = 4
+_UIA_INVOKE_PATTERN_ID = 10000
 _UIA_TOGGLE_PATTERN_ID = 10015
+_UIA_CTRL_BUTTON = 50000
 _UIA_CTRL_COMBOBOX = 50003
 _UIA_CTRL_EDIT = 50004
 _UIA_CTRL_TEXT = 50020
@@ -2259,4 +2273,735 @@ def send_prompt_to_ai_chat(
         summary=f"Done! I sent your prompt to {label}'s chat panel.",
         detail=f"focused hwnd={target_hwnd}, chars={len(clean_prompt)}, open_panel={open_panel}",
         app_canonical=key,
+    )
+
+
+# --- Unlimited Website Launcher (Explicit URL / Shortcuts / Multi-TLD DNS / Google Search Fallback) ---
+
+_KNOWN_WEBSITE_URLS: dict[str, tuple[str, str]] = {
+    "youtube": ("https://www.youtube.com", "YouTube"),
+    "yt": ("https://www.youtube.com", "YouTube"),
+    "youtube music": ("https://music.youtube.com", "YouTube Music"),
+    "spotify": ("https://open.spotify.com", "Spotify"),
+    "tiktok": ("https://www.tiktok.com", "TikTok"),
+    "tik tok": ("https://www.tiktok.com", "TikTok"),
+    "github": ("https://github.com", "GitHub"),
+    "git hub": ("https://github.com", "GitHub"),
+    "onlinejobs": ("https://www.onlinejobs.ph", "OnlineJobs.ph"),
+    "online jobs": ("https://www.onlinejobs.ph", "OnlineJobs.ph"),
+    "onlinejobs.ph": ("https://www.onlinejobs.ph", "OnlineJobs.ph"),
+    "olj": ("https://www.onlinejobs.ph", "OnlineJobs.ph"),
+    "facebook": ("https://www.facebook.com", "Facebook"),
+    "fb": ("https://www.facebook.com", "Facebook"),
+    "messenger": ("https://www.messenger.com", "Messenger"),
+    "instagram": ("https://www.instagram.com", "Instagram"),
+    "ig": ("https://www.instagram.com", "Instagram"),
+    "twitter": ("https://x.com", "X"),
+    "x": ("https://x.com", "X"),
+    "gmail": ("https://mail.google.com", "Gmail"),
+    "google": ("https://www.google.com", "Google"),
+    "google drive": ("https://drive.google.com", "Google Drive"),
+    "drive": ("https://drive.google.com", "Google Drive"),
+    "google docs": ("https://docs.google.com", "Google Docs"),
+    "google sheets": ("https://sheets.google.com", "Google Sheets"),
+    "google calendar": ("https://calendar.google.com", "Google Calendar"),
+    "google maps": ("https://maps.google.com", "Google Maps"),
+    "google translate": ("https://translate.google.com", "Google Translate"),
+    "chatgpt": ("https://chatgpt.com", "ChatGPT"),
+    "chat gpt": ("https://chatgpt.com", "ChatGPT"),
+    "claude": ("https://claude.ai", "Claude"),
+    "gemini": ("https://gemini.google.com", "Gemini"),
+    "netflix": ("https://www.netflix.com", "Netflix"),
+    "reddit": ("https://www.reddit.com", "Reddit"),
+    "linkedin": ("https://www.linkedin.com", "LinkedIn"),
+    "linked in": ("https://www.linkedin.com", "LinkedIn"),
+    "shopee": ("https://shopee.ph", "Shopee"),
+    "lazada": ("https://www.lazada.com.ph", "Lazada"),
+    "jobstreet": ("https://ph.jobstreet.com", "JobStreet"),
+    "job street": ("https://ph.jobstreet.com", "JobStreet"),
+    "indeed": ("https://ph.indeed.com", "Indeed"),
+    "upwork": ("https://www.upwork.com", "Upwork"),
+    "fiverr": ("https://www.fiverr.com", "Fiverr"),
+    "canva": ("https://www.canva.com", "Canva"),
+    "figma": ("https://www.figma.com", "Figma"),
+    "notion": ("https://www.notion.so", "Notion"),
+    "twitch": ("https://www.twitch.tv", "Twitch"),
+    "wikipedia": ("https://www.wikipedia.org", "Wikipedia"),
+    "stackoverflow": ("https://stackoverflow.com", "Stack Overflow"),
+    "stack overflow": ("https://stackoverflow.com", "Stack Overflow"),
+    "vercel": ("https://vercel.com", "Vercel"),
+    "supabase": ("https://supabase.com", "Supabase"),
+    "cloudflare": ("https://dash.cloudflare.com", "Cloudflare"),
+    "amazon": ("https://www.amazon.com", "Amazon"),
+    "w3schools": ("https://www.w3schools.com", "W3Schools"),
+    "soundcloud": ("https://soundcloud.com", "SoundCloud"),
+    "whatsapp": ("https://web.whatsapp.com", "WhatsApp Web"),
+    "pinterest": ("https://www.pinterest.com", "Pinterest"),
+    "quora": ("https://www.quora.com", "Quora"),
+    "medium": ("https://medium.com", "Medium"),
+    "udemy": ("https://www.udemy.com", "Udemy"),
+    "coursera": ("https://www.coursera.org", "Coursera"),
+    "bilibili": ("https://www.bilibili.tv", "Bilibili"),
+    "crunchyroll": ("https://www.crunchyroll.com", "Crunchyroll"),
+    "imdb": ("https://www.imdb.com", "IMDb"),
+    "discord web": ("https://discord.com/app", "Discord"),
+    "perplexity": ("https://www.perplexity.ai", "Perplexity"),
+    "deepseek": ("https://chat.deepseek.com", "DeepSeek"),
+    "devdocs": ("https://devdocs.io", "DevDocs"),
+    "pypi": ("https://pypi.org", "PyPI"),
+    "npm": ("https://www.npmjs.com", "npm"),
+    "npmjs": ("https://www.npmjs.com", "npm"),
+    "huggingface": ("https://huggingface.co", "Hugging Face"),
+    "gcash": ("https://www.gcash.com", "GCash"),
+}
+
+_PROBE_TLDS: tuple[str, ...] = (
+    ".com",
+    ".org",
+    ".io",
+    ".ai",
+    ".net",
+    ".app",
+    ".dev",
+    ".tv",
+    ".co",
+    ".gg",
+    ".ph",
+    ".com.ph",
+)
+
+# Well-known wildcard & domain-for-sale parking IPs (dotPH, Afternic/GoDaddy, Namecheap)
+# so blind multi-TLD probing never opens a parked "buy this domain" page instead of the real site/search.
+_KNOWN_PARKING_IPS: frozenset[str] = frozenset(
+    {
+        "162.4.84.242",
+        "15.197.148.33",
+        "3.33.130.190",
+        "15.197.142.173",
+        "3.33.152.147",
+        "192.64.119.183",
+        "166.117.53.61",
+        "99.83.224.181",
+    }
+)
+
+_COMMON_SPOKEN_TLDS: frozenset[str] = frozenset(
+    {
+        "com", "ph", "org", "net", "io", "ai", "app", "dev", "tv", "co", "gg", "me",
+        "edu", "gov", "xyz", "site", "online", "store", "tech", "live", "info", "biz",
+        "to", "cc", "sh", "so", "ly", "us", "uk", "jp", "kr", "si", "pro",
+    }
+)
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.IGNORECASE)
+_DOMAIN_WITH_PATH_RE = re.compile(
+    r"^(?:https?://)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(/[^\s\"'<>]*)?$",
+    re.IGNORECASE,
+)
+_SPOKEN_DOT_RE = re.compile(r"\s+\bdot\b\s+", re.IGNORECASE)
+
+
+def is_known_website_name(raw: str) -> bool:
+    """Return True if `raw` matches a known website shortcut or explicit dotted domain."""
+    cleaned = _normalize_spoken_website_text(raw)
+    if not cleaned:
+        return False
+    if cleaned in _KNOWN_WEBSITE_URLS or cleaned.replace(" ", "") in _KNOWN_WEBSITE_URLS:
+        return True
+    m = _DOMAIN_WITH_PATH_RE.match(cleaned.replace(" ", ""))
+    if m and _is_safe_public_hostname(m.group(1)):
+        tld = m.group(1).rsplit(".", 1)[-1].lower()
+        return len(tld) >= 2 and tld.isalpha()
+    return False
+
+
+def _normalize_spoken_website_text(raw: str) -> str:
+    """Normalize spoken phrases like 'online jobs dot ph' or 'www.github.com' cleanly."""
+    text = (raw or "").strip().strip("\"'`.,!? ")
+    text = re.sub(r"^(?:https?://)?(?:www\.)?", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+(?:website|site|page|web\s*app|on\s+chrome|in\s+chrome|sa\s+chrome)$", "", text, flags=re.IGNORECASE)
+    text = text.strip(" .,:;!?")
+    if not text:
+        return ""
+    if _SPOKEN_DOT_RE.search(text):
+        # Convert "online jobs dot ph" -> "onlinejobs.ph" when right side starts with a TLD/label
+        parts = _SPOKEN_DOT_RE.split(text)
+        if len(parts) >= 2:
+            tail_words = parts[-1].strip().split()
+            if tail_words and tail_words[0].lower() in _COMMON_SPOKEN_TLDS:
+                joined = ".".join(re.sub(r"\s+", "", p.strip()) for p in parts if p.strip())
+                return joined.lower()
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _is_safe_public_hostname(host: str) -> bool:
+    """Verify `host` is a valid public RFC hostname (blocks localhost, IPs, control chars)."""
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean or len(clean) > 253 or "." not in clean:
+        return False
+    if clean in ("localhost", "localhost.localdomain") or clean.endswith(".local"):
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return False
+    except ValueError:
+        pass
+    labels = clean.split(".")
+    if len(labels) < 2:
+        return False
+    tld = labels[-1]
+    if len(tld) < 2 or not tld.isalpha():
+        return False
+    return all(bool(_HOSTNAME_LABEL_RE.match(lbl)) for lbl in labels)
+
+
+def _default_dns_resolves(host: str) -> bool:
+    """Return True if `host` resolves in DNS to a live (non-parked) public address."""
+    if not _is_safe_public_hostname(host):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        ips = {str(info[4][0]) for info in infos if info and info[4]}
+        if not ips or ips.issubset(_KNOWN_PARKING_IPS):
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _probe_existing_domain(
+    slug: str,
+    dns_check_fn: Callable[[str], bool],
+) -> Optional[str]:
+    """Probe common TLDs in parallel for `slug` and return the highest-priority existing domain."""
+    clean_slug = re.sub(r"[^a-z0-9-]", "", (slug or "").lower()).strip("-")
+    if len(clean_slug) < 2 or len(clean_slug) > 48:
+        return None
+    candidates = [f"{clean_slug}{tld}" for tld in _PROBE_TLDS]
+
+    # Sequential fast path when a custom/mocked dns_check_fn is injected (deterministic in tests)
+    if dns_check_fn is not _default_dns_resolves:
+        for host in candidates:
+            if dns_check_fn(host):
+                return host
+        return None
+
+    hits: dict[int, str] = {}
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        fut_to_idx = {pool.submit(dns_check_fn, host): (idx, host) for idx, host in enumerate(candidates)}
+        try:
+            for fut in as_completed(fut_to_idx, timeout=1.4):
+                idx, host = fut_to_idx[fut]
+                try:
+                    if fut.result():
+                        hits[idx] = host
+                        if idx == 0:
+                            break
+                except Exception:
+                    continue
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if not hits:
+        return None
+    return hits[min(hits.keys())]
+
+
+def resolve_website_url(
+    query: str,
+    dns_check_fn: Callable[[str], bool] = _default_dns_resolves,
+    force_search: bool = False,
+) -> tuple[str, str, str]:
+    """Resolve ANY spoken website name or domain into a safe `https://` URL.
+
+    Returns `(url, display_label, mode)` where `mode` is one of:
+    - `"shortcut"` (0ms popular site map, e.g., Spotify -> https://open.spotify.com)
+    - `"direct"` (explicit domain verified via DNS, e.g., onlinejobs.ph)
+    - `"dns_resolved"` (unlimited multi-TLD DNS probe, e.g., w3schools -> w3schools.com)
+    - `"google_search"` (safe Google Search fallback when no exact domain matches)
+    """
+    raw_clean = (query or "").strip().strip("\"'`.,!? ")
+    if not raw_clean:
+        return "https://www.google.com", "Google", "shortcut"
+
+    # Reject dangerous schemes, localhost, and raw IP literals immediately
+    if re.match(r"^(?:javascript|file|data|vbscript|about|chrome):", raw_clean, re.IGNORECASE):
+        safe_q = re.sub(r"^[a-z]+:", "", raw_clean, flags=re.IGNORECASE).strip() or "search"
+        return f"https://www.google.com/search?q={quote_plus(safe_q)}", safe_q, "google_search"
+    host_only = re.sub(r"^https?://", "", raw_clean, flags=re.IGNORECASE).split("/", 1)[0].split(":", 1)[0].strip().lower()
+    if host_only in ("localhost", "localhost.localdomain") or host_only.endswith(".local"):
+        return f"https://www.google.com/search?q={quote_plus(raw_clean)}", raw_clean, "google_search"
+    try:
+        ipaddress.ip_address(host_only)
+        return f"https://www.google.com/search?q={quote_plus(raw_clean)}", raw_clean, "google_search"
+    except ValueError:
+        pass
+
+    if force_search:
+        return f"https://www.google.com/search?q={quote_plus(raw_clean)}", raw_clean, "google_search"
+
+    norm = _normalize_spoken_website_text(raw_clean)
+    if not norm:
+        return f"https://www.google.com/search?q={quote_plus(raw_clean)}", raw_clean, "google_search"
+
+    # 1. Fast-path known popular shortcuts (0 ms)
+    compact = norm.replace(" ", "")
+    if norm in _KNOWN_WEBSITE_URLS:
+        url, label = _KNOWN_WEBSITE_URLS[norm]
+        return url, label, "shortcut"
+    if compact in _KNOWN_WEBSITE_URLS:
+        url, label = _KNOWN_WEBSITE_URLS[compact]
+        return url, label, "shortcut"
+
+    # 2. Explicit domain with optional path (e.g. onlinejobs.ph, github.com/edevscode, vercel.app)
+    m_dom = _DOMAIN_WITH_PATH_RE.match(compact)
+    if m_dom:
+        host = m_dom.group(1).lower()
+        path = m_dom.group(2) or ""
+        if _is_safe_public_hostname(host) and dns_check_fn(host):
+            return f"https://{host}{path}", host, "direct"
+
+    # 3. Unlimited multi-TLD DNS probe for any 1-2 word site name (e.g. "w3schools", "animepahe", "job street")
+    words = norm.split()
+    if 1 <= len(words) <= 2 and all(re.match(r"^[a-z0-9-]+$", w) for w in words):
+        slug = "".join(words)
+        found_host = _probe_existing_domain(slug, dns_check_fn=dns_check_fn)
+        if found_host:
+            return f"https://{found_host}", found_host, "dns_resolved"
+
+    # 4. Safe Google Search fallback for multi-word or unresolvable queries
+    return f"https://www.google.com/search?q={quote_plus(raw_clean)}", raw_clean, "google_search"
+
+
+def open_website(
+    query: str,
+    force_search: bool = False,
+    browser_resolver: Optional[Callable[[str], Optional[Path]]] = None,
+    launch_fn: Callable[[list[str], Optional[str]], None] = _launch_detached_normal,
+    dns_check_fn: Callable[[str], bool] = _default_dns_resolves,
+    webbrowser_open_fn: Callable[[str], bool] = webbrowser.open_new_tab,
+) -> DesktopActionResult:
+    """Open ANY existing website (or Google Search fallback) in a new Google Chrome tab."""
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return DesktopActionResult(ok=False, summary="Which website would you like me to open?")
+
+    url, label, mode = resolve_website_url(
+        clean_q,
+        dns_check_fn=dns_check_fn,
+        force_search=force_search,
+    )
+
+    resolver = browser_resolver or resolve_app_executable
+    browser_exe: Optional[Path] = None
+    browser_key = "chrome"
+    for cand in ("chrome", "edge", "firefox"):
+        exe = resolver(cand)
+        if exe is not None:
+            browser_exe = exe
+            browser_key = cand
+            break
+
+    if browser_exe is not None:
+        try:
+            # No --new-window flag so Chrome opens the URL cleanly as a new tab in the active window
+            launch_fn([str(browser_exe), url], str(browser_exe.parent))
+        except OSError as exc:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Couldn't open {label} in your browser ({exc}).",
+                detail=str(exc),
+                resolved_path=url,
+                app_canonical=browser_key,
+            )
+    else:
+        try:
+            webbrowser_open_fn(url)
+        except Exception as exc:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Couldn't open {label} ({exc}).",
+                detail=str(exc),
+                resolved_path=url,
+                app_canonical="chrome",
+            )
+
+    if mode == "google_search":
+        summary = f"Done! I searched Google for {label} in Chrome."
+    else:
+        summary = f"Done! Opened {label} in Chrome."
+    return DesktopActionResult(
+        ok=True,
+        summary=summary,
+        detail=f"mode={mode} browser={browser_key} url={url}",
+        resolved_path=url,
+        app_canonical=browser_key,
+    )
+
+
+# --- Universal 3-Layer Media Play/Pause Recognition (UIA Buttons -> Windows SMTC -> Media Keys) ---
+
+_MEDIA_PLAY_EXACT: frozenset[str] = frozenset(
+    {"play", "play (k)", "play video", "play audio", "play track", "resume", "resume video", "play/pause"}
+)
+_MEDIA_PAUSE_EXACT: frozenset[str] = frozenset(
+    {"pause", "pause (k)", "pause video", "pause audio", "pause track"}
+)
+_MEDIA_NEXT_EXACT: frozenset[str] = frozenset(
+    {"next", "next track", "next song", "next video", "next (shift+n)", "skip forward"}
+)
+_MEDIA_PREV_EXACT: frozenset[str] = frozenset(
+    {"previous", "previous track", "previous song", "previous video", "previous (shift+p)", "skip back"}
+)
+_MEDIA_IGNORE_TOKENS: tuple[str, ...] = (
+    "autoplay",
+    "playlist",
+    "play store",
+    "display",
+    "replay",
+    "play next",
+    "add to",
+    "queue",
+    "settings",
+    "mute",
+    "caption",
+    "subtitle",
+)
+
+
+def _classify_media_button_name(name: str) -> Optional[str]:
+    """Classify a UIA Button's accessible name into 'play'|'pause'|'next'|'previous' or None."""
+    low = re.sub(r"\s+", " ", (name or "").strip().lower())
+    if not low or len(low) > 48:
+        return None
+    if any(bad in low for bad in _MEDIA_IGNORE_TOKENS):
+        return None
+    if low in _MEDIA_PLAY_EXACT or re.match(r"^(?:play|resume)\b(?:\s*\([^)]*\))?$", low):
+        return "play"
+    if low in _MEDIA_PAUSE_EXACT or re.match(r"^pause\b(?:\s*\([^)]*\))?$", low):
+        return "pause"
+    if low in _MEDIA_NEXT_EXACT or re.match(r"^next\s+(?:track|song|video)\b", low):
+        return "next"
+    if low in _MEDIA_PREV_EXACT or re.match(r"^previous\s+(?:track|song|video)\b", low):
+        return "previous"
+    return None
+
+
+def _invoke_uia_button(elem: ctypes.c_void_p, hwnd: int, rect: tuple[int, int, int, int]) -> bool:
+    """Trigger a visible UIA Button via InvokePattern (zero mouse movement) or safe click fallback."""
+    pat = ctypes.c_void_p()
+    hr = int(
+        _uia_vt(elem, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+            elem, _UIA_INVOKE_PATTERN_ID, ctypes.byref(pat)
+        )
+    )
+    if hr >= 0 and pat.value:
+        try:
+            # IUIAutomationInvokePattern::Invoke = vt[3]
+            hr_inv = int(_uia_vt(pat, 3, ctypes.c_long)(pat))
+            if hr_inv >= 0:
+                return True
+        finally:
+            _uia_release(pat)
+
+    left, top, right, bottom = rect
+    cx = (left + right) // 2
+    cy = (top + bottom) // 2
+    if int(_user32.GetForegroundWindow() or 0) == hwnd and _point_hits_window(cx, cy, hwnd):
+        return _click_screen_point_and_restore(cx, cy)
+    return False
+
+
+def locate_and_invoke_media_button(hwnd: int, desired_action: str = "play") -> tuple[bool, str]:
+    """Layer 1: Scan `hwnd` via Windows UIA for a visible Play/Pause/Next/Previous Button and invoke it."""
+    if not hwnd:
+        return False, "no_hwnd"
+    act = (desired_action or "play").strip().lower()
+    win_rect = wintypes.RECT()
+    has_win_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(win_rect)))
+
+    with _uia_session() as uia:
+        if uia is None:
+            return False, "uia_unavailable"
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return False, "uia_root_failed"
+
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        found_by_kind: dict[str, tuple[ctypes.c_void_p, str, tuple[int, int, int, int]]] = {}
+        try:
+            hr_c = int(
+                _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia,
+                    _UIA_CONTROL_TYPE_PROPERTY_ID,
+                    _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_BUTTON)),
+                    ctypes.byref(cond),
+                )
+            )
+            if hr_c < 0 or not cond.value:
+                return False, "uia_cond_failed"
+            hr_a = int(
+                _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                )
+            )
+            if hr_a < 0 or not arr.value:
+                return False, "uia_findall_failed"
+
+            length = ctypes.c_int(0)
+            _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+            for idx in range(min(300, max(0, int(length.value)))):
+                item = ctypes.c_void_p()
+                _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    arr, idx, ctypes.byref(item)
+                )
+                if not item.value:
+                    continue
+                keep = False
+                try:
+                    offscreen = wintypes.BOOL(0)
+                    _uia_vt(item, 38, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(offscreen))
+                    if offscreen.value:
+                        continue
+                    nm = _uia_read_bstr_prop(item, 23)
+                    kind = _classify_media_button_name(nm)
+                    if not kind or kind in found_by_kind:
+                        continue
+                    rect = wintypes.RECT()
+                    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+                    if hr_r < 0:
+                        continue
+                    w = int(rect.right) - int(rect.left)
+                    h = int(rect.bottom) - int(rect.top)
+                    if w < 12 or h < 12:
+                        continue
+                    if has_win_rect and (
+                        rect.left < win_rect.left - 16
+                        or rect.top < win_rect.top - 16
+                        or rect.right > win_rect.right + 16
+                        or rect.bottom > win_rect.bottom + 16
+                    ):
+                        continue
+                    found_by_kind[kind] = (item, nm, (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)))
+                    keep = True
+                finally:
+                    if not keep:
+                        _uia_release(item)
+
+            # State-aware handling: never accidentally pause when user asked to Play (or vice versa!)
+            if act == "play":
+                if "play" in found_by_kind:
+                    el, nm, rc = found_by_kind["play"]
+                    return (_invoke_uia_button(el, hwnd, rc), f"uia_play:{nm}")
+                if "pause" in found_by_kind:
+                    return True, "already_playing"
+            elif act == "pause":
+                if "pause" in found_by_kind:
+                    el, nm, rc = found_by_kind["pause"]
+                    return (_invoke_uia_button(el, hwnd, rc), f"uia_pause:{nm}")
+                if "play" in found_by_kind:
+                    return True, "already_paused"
+            elif act == "toggle":
+                for k in ("play", "pause"):
+                    if k in found_by_kind:
+                        el, nm, rc = found_by_kind[k]
+                        return (_invoke_uia_button(el, hwnd, rc), f"uia_{k}:{nm}")
+            elif act in ("next", "previous") and act in found_by_kind:
+                el, nm, rc = found_by_kind[act]
+                return (_invoke_uia_button(el, hwnd, rc), f"uia_{act}:{nm}")
+            return False, "not_found"
+        finally:
+            for el, _nm, _rc in found_by_kind.values():
+                _uia_release(el)
+            _uia_release(arr)
+            _uia_release(cond)
+            _uia_release(root)
+
+
+def _default_smtc_control(action: str = "play") -> tuple[bool, str, str]:
+    """Layer 2: State-aware Windows SMTC media control (works on Spotify Web, YouTube, TikTok, VLC even in background)."""
+    act = (action or "play").strip().lower()
+    if act not in ("play", "pause", "toggle", "next", "previous"):
+        act = "toggle"
+
+    ps_script = (
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+        "[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null; "
+        "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
+        "function Await($op, $type) { $asTask.MakeGenericMethod($type).Invoke($null, @($op)).GetAwaiter().GetResult() }; "
+        "$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]); "
+        "$cur = $mgr.GetCurrentSession(); "
+        "if (-not $cur) { $sessions = $mgr.GetSessions(); if ($sessions.Count -gt 0) { $cur = $sessions[0] } }; "
+        "if (-not $cur) { Write-Output 'NONE||'; exit 0 }; "
+        "$status = [string]$cur.GetPlaybackInfo().PlaybackStatus; "
+        "$title = ''; "
+        "try { $props = Await ($cur.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]); $title = ($props.Title -replace '[\\r\\n|]+', ' ').Trim() } catch {}; "
+        f"$act = '{act}'; "
+        "if ($act -eq 'play') { "
+        "  if ($status -eq 'Playing') { Write-Output ('ALREADY_PLAYING|' + $title); exit 0 }; "
+        "  $ok = Await ($cur.TryPlayAsync()) ([bool]); "
+        "  if (-not $ok) { $ok = Await ($cur.TryTogglePlayPauseAsync()) ([bool]) }; "
+        "  $tag = if ($ok) { 'PLAYING|' } else { 'FAIL|' }; Write-Output ($tag + $title); exit 0 "
+        "}; "
+        "if ($act -eq 'pause') { "
+        "  if ($status -eq 'Paused') { Write-Output ('ALREADY_PAUSED|' + $title); exit 0 }; "
+        "  $ok = Await ($cur.TryPauseAsync()) ([bool]); "
+        "  if (-not $ok) { $ok = Await ($cur.TryTogglePlayPauseAsync()) ([bool]) }; "
+        "  $tag = if ($ok) { 'PAUSED|' } else { 'FAIL|' }; Write-Output ($tag + $title); exit 0 "
+        "}; "
+        "if ($act -eq 'next') { $ok = Await ($cur.TrySkipNextAsync()) ([bool]); $tag = if ($ok) { 'NEXT|' } else { 'FAIL|' }; Write-Output ($tag + $title); exit 0 }; "
+        "if ($act -eq 'previous') { $ok = Await ($cur.TrySkipPreviousAsync()) ([bool]); $tag = if ($ok) { 'PREVIOUS|' } else { 'FAIL|' }; Write-Output ($tag + $title); exit 0 }; "
+        "$ok = Await ($cur.TryTogglePlayPauseAsync()) ([bool]); "
+        "$tag = if ($ok) { 'TOGGLED|' } else { 'FAIL|' }; Write-Output ($tag + $title)"
+    )
+
+    ps_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+        subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020
+    )
+    try:
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", b64],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            creationflags=creation_flags,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "smtc_error", ""
+
+    line = (res.stdout or "").strip().splitlines()
+    if not line:
+        return False, "smtc_empty", ""
+    parts = line[-1].split("|", 1)
+    code = parts[0].strip().upper()
+    title = parts[1].strip()[:60] if len(parts) > 1 else ""
+    if code in ("PLAYING", "ALREADY_PLAYING", "PAUSED", "ALREADY_PAUSED", "NEXT", "PREVIOUS", "TOGGLED"):
+        return True, code.lower(), title
+    return False, code.lower() or "no_session", title
+
+
+def control_media(
+    action: str = "play",
+    target_hint: str = "",
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    uia_media_fn: Callable[[int, str], tuple[bool, str]] = locate_and_invoke_media_button,
+    smtc_fn: Callable[[str], tuple[bool, str, str]] = _default_smtc_control,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+) -> DesktopActionResult:
+    """Universal 3-layer Play/Pause/Next/Previous control across Spotify, YouTube, TikTok, and any player.
+
+    1. Layer 1: Foreground UIA Play/Pause button recognition (state-aware, works on embedded players/TikTok).
+    2. Layer 2: Windows SMTC (`GlobalSystemMediaTransportControls`) exact state control (foreground OR background).
+    3. Layer 3: Foreground YouTube `k` shortcut or hardware Win32 `VK_MEDIA_*` fallback.
+    """
+    act = (action or "play").strip().lower()
+    if act not in ("play", "pause", "toggle", "next", "previous"):
+        act = "toggle"
+
+    fg = foreground_fn()
+    fg_title = (fg.title or "") if fg is not None else ""
+    fg_pname = proc_name_fn(fg.pid) if (fg is not None and fg.pid) else ""
+    fg_canon = _canonical_app_for_process_name(fg_pname)
+    hint_low = (target_hint or "").strip().lower()
+
+    # Layer 1: Foreground UIA visual Play/Pause button recognition
+    if fg is not None and fg.hwnd and fg.pid != os.getpid() and fg_title.strip():
+        # Skip foreground UIA scan when user is coding in an IDE (let SMTC handle background music!)
+        if fg_canon not in _IDE_APPS:
+            ok_uia, detail_uia = uia_media_fn(int(fg.hwnd), act)
+            if ok_uia:
+                if detail_uia == "already_playing":
+                    return DesktopActionResult(ok=True, summary="It's already playing!", detail=detail_uia, app_canonical=fg_canon)
+                if detail_uia == "already_paused":
+                    return DesktopActionResult(ok=True, summary="It's already paused.", detail=detail_uia, app_canonical=fg_canon)
+                verb_map = {
+                    "play": "Playing now!",
+                    "pause": "Paused.",
+                    "toggle": "Toggled playback.",
+                    "next": "Skipped to the next track.",
+                    "previous": "Went back to the previous track.",
+                }
+                return DesktopActionResult(
+                    ok=True,
+                    summary=f"Done! {verb_map.get(act, 'Updated playback.')}",
+                    detail=f"layer1_uia {detail_uia} hwnd={fg.hwnd}",
+                    app_canonical=fg_canon,
+                )
+
+    # Layer 2: Windows SMTC exact playback session control (foreground OR background)
+    ok_smtc, smtc_state, title = smtc_fn(act)
+    if ok_smtc:
+        quoted = f" {title}" if title else ""
+        if smtc_state == "already_playing":
+            summary = f"Already playing{quoted}."
+        elif smtc_state == "already_paused":
+            summary = f"Already paused{quoted}."
+        elif smtc_state == "playing":
+            summary = f"Done! Playing{quoted}."
+        elif smtc_state == "paused":
+            summary = f"Done! Paused{quoted}."
+        elif smtc_state == "next":
+            summary = "Done! Skipped to the next track."
+        elif smtc_state == "previous":
+            summary = "Done! Went back to the previous track."
+        else:
+            summary = f"Done! Toggled playback{quoted}."
+        return DesktopActionResult(
+            ok=True,
+            summary=summary,
+            detail=f"layer2_smtc state={smtc_state} title={title!r} hint={hint_low!r}",
+            app_canonical="chrome",
+        )
+
+    # Layer 3: Foreground YouTube 'k' shortcut (when tab hasn't registered SMTC yet) or hardware VK_MEDIA_*
+    if fg_canon in ("chrome", "edge", "firefox") and "youtube" in fg_title.lower() and act in ("play", "pause", "toggle"):
+        if key_combo_fn([ord("K")]):
+            msg = "Paused YouTube." if act == "pause" else "Playing YouTube now!"
+            return DesktopActionResult(
+                ok=True,
+                summary=f"Done! {msg}",
+                detail=f"layer3_youtube_k hwnd={fg.hwnd if fg else 0}",
+                app_canonical=fg_canon,
+            )
+
+    vk_map = {
+        "play": VK_MEDIA_PLAY_PAUSE,
+        "pause": VK_MEDIA_PLAY_PAUSE,
+        "toggle": VK_MEDIA_PLAY_PAUSE,
+        "next": VK_MEDIA_NEXT_TRACK,
+        "previous": VK_MEDIA_PREV_TRACK,
+    }
+    vk = vk_map[act]
+    if not key_combo_fn([vk]):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't send the media control right now (is the PC locked?).",
+            detail="layer3_media_key_failed",
+        )
+    fallback_msg = {
+        "play": "Sent the play command.",
+        "pause": "Sent the pause command.",
+        "toggle": "Toggled play and pause.",
+        "next": "Skipped to the next track.",
+        "previous": "Went back to the previous track.",
+    }
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! {fallback_msg[act]}",
+        detail=f"layer3_vk_media vk={hex(vk)} hint={hint_low!r}",
     )
