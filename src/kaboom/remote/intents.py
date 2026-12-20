@@ -75,7 +75,7 @@ _GREETING_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _POLITE_FILLER_RE = re.compile(
-    r"^(?:please|pls|plz|can\s+you|could\s+you|would\s+you|pwede\s+ba|pwede\s+mo\s+bang|paki|pakisuyo|pre|bro|boss)\b[\s,.:;!?-]*",
+    r"^(?:please|pls|plz|can\s+you|could\s+you|would\s+you|pwede\s+ba|pwede\s+mo\s+bang|paki|pakisuyo|pre|bro|boss(?=[\s,]+\w))\b[\s,.:;!?-]*",
     re.IGNORECASE,
 )
 

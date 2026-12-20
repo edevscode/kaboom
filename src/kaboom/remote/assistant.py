@@ -383,7 +383,7 @@ _MEDIA_PLAY_RE = re.compile(
 _MEDIA_PAUSE_RE = re.compile(
     r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
     r"(?:(?:click|press|hit|tap)[\s,]+(?:the[\s,]+)?)?"
-    r"(?:i[\-\s]?pause|pause)"
+    r"(?:i[\-\s]?pause|paused?|paws|pose|post|pos|paus|boss)"
     r"(?:[\s,]+(?:mo|na|naman))?"
     rf"(?:[\s,]+(?:the|this|my|a|yung|ang|si|ng))?(?:[\s,]+({_MEDIA_NOUN_PAT}))?"
     r"(?:[\s,]+(?:button|now|please|pls|na))?[\s,.!?]*$",

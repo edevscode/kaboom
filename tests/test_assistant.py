@@ -1426,6 +1426,11 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 ("click play", "play"),
                 ("resume music", "play"),
                 ("pause", "pause"),
+                ("post", "pause"),
+                ("boss", "pause"),
+                ("paws", "pause"),
+                ("pose", "pause"),
+                ("paused", "pause"),
                 ("pause video", "pause"),
                 ("stop music", "pause"),
                 ("next song", "next"),
@@ -1460,6 +1465,8 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 "open the kitchen",
                 "they play football every Sunday",
                 "let's play a game",
+                "like a boss",
+                "post a comment online",
             ]:
                 r_bg = d.respond(bg, strict_keywords=True, folder_exists_fn=lambda _q: False)
                 self.assertTrue(r_bg.ignored, f"Must ignore background speech in Standby: {bg!r}")
