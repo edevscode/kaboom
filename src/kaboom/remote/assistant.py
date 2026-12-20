@@ -40,6 +40,7 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "open_app",
         "open_website",
         "media_control",
+        "spotify_control",
         "smart_close",
         "window_state",
         "open_project",
@@ -129,7 +130,7 @@ _FAREWELL_RE = re.compile(
     r"^(?:bye|goodbye|bye\s+bye|see\s+you|stop\s+listening|pause\s+listening|mute\s+mic|"
     r"that'?s\s+all|that\s+is\s+all|i'?m\s+done|all\s+done|we'?re\s+done|no\s+more|"
     r"nothing\s+else|i\s+don'?t\s+need\s+you|don'?t\s+need\s+anything|"
-    r"go\s+to\s+sleep|standby|stand\s+by|dismiss|sleep\s+deedee|"
+    r"go\s+to\s+sleep|standby|stand\s+by(?!\s+me\b)|dismiss|sleep\s+deedee|"
     r"tapos\s+na|okay\s+na|ok\s+na|ayos\s+na|tama\s+na\s+muna|pahinga\s+ka\s+muna|"
     r"wala\s+na|salamat\s+okay\s+na|thanks\s+that'?s\s+all|thank\s+you\s+that'?s\s+all)(?:[\s,!.]+.*)?$",
     re.IGNORECASE,
@@ -309,6 +310,90 @@ _SWITCH_BARE_APP_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Custom Spotify controls: Play ALL Liked Songs + Detailed `<Song> by <Artist>` search & play
+_SPOTIFY_LIKED_SONGS_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:(shuffle)|(?:i[\-\s]?play|play|resume))"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:all|lahat|ng|ang|yung|the|my|ko))*"
+    r"[\s,]+(?:spotify[\s,]+)?liked[\s,]+songs?"
+    r"(?:[\s,]+(?:ko|playlist))?"
+    r"(?:[\s,]+(?:on|in|sa)[\s,]+spotify)?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+_SPOTIFY_PLAY_SONG_BY_ARTIST_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:(?:search[\s,]+(?:and|then|&)[\s,]+)?(?:i[\-\s]?play|play)|spotify[\s,]+play)"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:the[\s,]+song|song|track|yung|ang|ng))?"
+    r"[\s,]+[\"'\u201c]?(.+?)[\"'\u201d]?[\s,]+\bby\b[\s,]+[\"'\u201c]?(.+?)[\"'\u201d]?"
+    r"(?:[\s,]+(?:on|in|sa)[\s,]+spotify)?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+_SPOTIFY_BARE_SONG_BY_ARTIST_RE = re.compile(
+    r"^[\"'\u201c]?([a-zA-Z0-9][a-zA-Z0-9'’!&\-\s]{1,48}?)[\"'\u201d]?[\s,]+\bby\b[\s,]+"
+    r"[\"'\u201c]?([a-zA-Z0-9][a-zA-Z0-9'’!&\-\s]{1,36}?)[\"'\u201d]?"
+    r"(?:[\s,]+(?:on|in|sa)[\s,]+spotify)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+_BARE_SONG_BLOCKED_FIRST_WORDS: frozenset[str] = frozenset(
+    {
+        "i", "you", "we", "they", "he", "she", "it", "this", "that", "these", "those",
+        "there", "here", "the", "a", "an", "my", "your", "his", "her", "our", "their",
+        "is", "are", "was", "were", "be", "been", "being", "go", "going", "went", "gone",
+        "come", "coming", "came", "stand", "standing", "pass", "passed", "passing",
+        "powered", "made", "built", "created", "written", "directed", "produced", "owned",
+        "run", "driven", "caused", "followed", "surrounded", "inspired", "supported",
+        "funded", "approved", "signed", "hosted", "presented", "brought", "sponsored",
+        "designed", "developed", "tested", "used", "taken", "given", "done", "held",
+        "led", "set", "put", "get", "got", "not", "no", "yes", "so", "but", "and", "or",
+        "if", "when", "while", "because", "just", "only", "even", "still", "already",
+        "also", "very", "too", "close", "near", "far", "good", "right", "left", "up",
+        "down", "switch", "open", "close", "maximize", "minimize", "pause", "stop",
+        "cancel", "confirm", "type", "send", "search", "google", "visit", "browse",
+    }
+)
+
+_BARE_ARTIST_BLOCKED_WORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "my", "your", "his", "her", "our", "their", "this", "that", "these",
+        "those", "it", "me", "him", "them", "us", "myself", "yourself", "himself",
+        "herself", "ourselves", "themselves", "now", "then", "tomorrow", "tonight",
+        "today", "yesterday", "morning", "night", "noon", "midnight", "accident",
+        "chance", "mistake", "heart", "hand", "far", "default", "law", "nature",
+        "design", "force", "mail", "phone", "email", "car", "bus", "train", "plane",
+        "foot", "name", "number", "word", "line", "step", "side", "day", "bit", "piece",
+    }
+)
+
+
+def _is_safe_bare_song_by_artist(song: str, artist: str) -> bool:
+    """Allow bare '<Song> by <Artist>' (e.g. 'cornelia street by taylor swift') while blocking TV idioms/clauses."""
+    s_clean = re.sub(r"\s+", " ", (song or "").strip().lower()).strip(" .,:;!?\"'")
+    a_clean = re.sub(r"\s+", " ", (artist or "").strip().lower()).strip(" .,:;!?\"'")
+    if not s_clean or not a_clean or s_clean == a_clean:
+        return False
+    s_words = s_clean.split()
+    a_words = a_clean.split()
+    if not (1 <= len(s_words) <= 5) or not (1 <= len(a_words) <= 4):
+        return False
+    if s_words[0] in _BARE_SONG_BLOCKED_FIRST_WORDS:
+        return False
+    if a_words[0] in _BARE_ARTIST_BLOCKED_WORDS:
+        return False
+    if len(a_words) == 1 and a_words[0] in _BARE_ARTIST_BLOCKED_WORDS:
+        return False
+    # Reject single-letter or ultra-short artist slips
+    if len(a_clean.replace(" ", "")) < 2 or len(s_clean.replace(" ", "")) < 2:
+        return False
+    return True
+
+
 # Universal media play/pause/skip patterns (strictly full-utterance anchored for Standby safety)
 _MEDIA_NOUN_PAT = (
     r"(?:(?:tiktok|tik\s+tok|youtube|spotify)\s+)?"
@@ -415,6 +500,10 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("play music", "media_control", {"action": "play", "target": "music"}),
     ("play spotify", "media_control", {"action": "play", "target": "spotify"}),
     ("play youtube", "media_control", {"action": "play", "target": "youtube"}),
+    ("play liked songs", "spotify_control", {"mode": "liked_songs", "shuffle": False}),
+    ("play my liked songs", "spotify_control", {"mode": "liked_songs", "shuffle": False}),
+    ("play all liked songs", "spotify_control", {"mode": "liked_songs", "shuffle": False}),
+    ("shuffle liked songs", "spotify_control", {"mode": "liked_songs", "shuffle": True}),
     ("pause video", "media_control", {"action": "pause", "target": "video"}),
     ("pause music", "media_control", {"action": "pause", "target": "music"}),
     ("next song", "media_control", {"action": "next", "target": "song"}),
@@ -1189,6 +1278,39 @@ class DeeDeeAssistant:
                 awake=not strict_keywords,
             )
 
+        #    4c-1. Custom Spotify Controls: Play ALL Liked Songs + Detailed `<Song> by <Artist>` Search & Play
+        m_liked = _SPOTIFY_LIKED_SONGS_RE.match(clean_body)
+        if m_liked:
+            do_shuffle = bool(m_liked.group(1))
+            reply = (
+                f"Okay{who}, shuffling your Liked Songs on Spotify now."
+                if do_shuffle
+                else f"Okay{who}, playing your Liked Songs on Spotify now."
+            )
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="spotify_control",
+                params={"mode": "liked_songs", "shuffle": do_shuffle},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        m_sp_song = _SPOTIFY_PLAY_SONG_BY_ARTIST_RE.match(clean_body)
+        if m_sp_song:
+            sp_song = m_sp_song.group(1).strip(" .,:;!?\"'\u201c\u201d")
+            sp_artist = m_sp_song.group(2).strip(" .,:;!?\"'\u201c\u201d")
+            if sp_song and sp_artist and len(sp_song.split()) <= 8 and len(sp_artist.split()) <= 5:
+                reply = f"Okay{who}, searching and playing {sp_song} by {sp_artist} on Spotify now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="spotify_control",
+                    params={"mode": "song", "song": sp_song, "artist": sp_artist},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
         #    4c-2. Universal Media Play / Pause / Next / Previous control (Spotify, YouTube, TikTok, any player)
         m_play = _MEDIA_PLAY_RE.match(clean_body)
         if m_play:
@@ -1585,6 +1707,22 @@ class DeeDeeAssistant:
                         awake=not strict_keywords,
                     )
 
+        #    4h. Bare detailed `<Song> by <Artist>` without saying "play" (e.g. "cornelia street by taylor swift")
+        m_bare_song = _SPOTIFY_BARE_SONG_BY_ARTIST_RE.match(clean_body)
+        if m_bare_song and not (plan.matched and plan.primary_action not in (None, "confirm", "menu")):
+            b_song = m_bare_song.group(1).strip(" .,:;!?\"'\u201c\u201d")
+            b_artist = m_bare_song.group(2).strip(" .,:;!?\"'\u201c\u201d")
+            if _is_safe_bare_song_by_artist(b_song, b_artist):
+                reply = f"Okay{who}, searching and playing {b_song} by {b_artist} on Spotify now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="spotify_control",
+                    params={"mode": "song", "song": b_song, "artist": b_artist},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
         # 5. KABOOM Core + Visual Monitoring commands with natural spoken replies
         if plan.matched and plan.primary_action not in (None, "confirm", "menu"):
             act = plan.primary_action
@@ -1656,6 +1794,11 @@ class DeeDeeAssistant:
             elif f_act == "open_website":
                 web_q = str(f_params.get("query") or "the website")
                 reply = f"Okay{who}, I will open {web_q} in Chrome now."
+            elif f_act == "spotify_control":
+                if f_params.get("shuffle"):
+                    reply = f"Okay{who}, shuffling your Liked Songs on Spotify now."
+                else:
+                    reply = f"Okay{who}, playing your Liked Songs on Spotify now."
             elif f_act == "media_control":
                 m_act = str(f_params.get("action") or "play")
                 if m_act == "pause":
@@ -1760,7 +1903,7 @@ class DeeDeeAssistant:
             f"confirm_pending={confirm_pending}, busy_action={busy_action or 'none'}. "
             "Respond ONLY with a valid JSON object matching this exact schema:\n"
             '{"spoken_reply": "short natural 1-2 sentence spoken response without markdown or emojis", '
-            '"action": "none|open_app|open_website|media_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
+            '"action": "none|open_app|open_website|media_control|spotify_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
             'dry_run_rest_well|dry_run_wake_up|status|live_screen|screenshot|visual_monitor_on|'
             'visual_monitor_off|stop_conversation", '
             '"params": {"app": "", "project": "", "prompt": "", "query": "", "action": "", "new_window": true}, '

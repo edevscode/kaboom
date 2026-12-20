@@ -33,6 +33,8 @@ from kaboom.remote.desktop_actions import (
     open_website,
     send_prompt_to_ai_chat,
     smart_close_active,
+    spotify_play_liked_songs,
+    spotify_play_song_by_artist,
     switch_tab,
     switch_window,
 )
@@ -198,6 +200,8 @@ class KaboomRemoteController:
         open_app_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_website_fn: Optional[Callable[..., DesktopActionResult]] = None,
         control_media_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        spotify_liked_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        spotify_song_fn: Optional[Callable[..., DesktopActionResult]] = None,
         smart_close_fn: Optional[Callable[..., DesktopActionResult]] = None,
         window_state_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_project_fn: Optional[Callable[..., DesktopActionResult]] = None,
@@ -227,6 +231,8 @@ class KaboomRemoteController:
         self._open_app_fn: Callable[..., DesktopActionResult] = open_app_fn or open_application
         self._open_website_fn: Callable[..., DesktopActionResult] = open_website_fn or open_website
         self._control_media_fn: Callable[..., DesktopActionResult] = control_media_fn or control_media
+        self._spotify_liked_fn: Callable[..., DesktopActionResult] = spotify_liked_fn or spotify_play_liked_songs
+        self._spotify_song_fn: Callable[..., DesktopActionResult] = spotify_song_fn or spotify_play_song_by_artist
         self._smart_close_fn: Callable[..., DesktopActionResult] = smart_close_fn or smart_close_active
         self._window_state_fn: Callable[..., DesktopActionResult] = window_state_fn or control_window_state
         self._open_project_fn: Callable[..., DesktopActionResult] = open_project_fn or open_project_folder
@@ -672,6 +678,34 @@ class KaboomRemoteController:
                 )
             return res
 
+        if action == "spotify_control":
+            mode = str(params.get("mode") or "liked_songs").strip().lower()
+            if mode == "song":
+                song = str(params.get("song") or "").strip()
+                artist = str(params.get("artist") or "").strip()
+                res = self._spotify_song_fn(song=song, artist=artist)
+                self.logger.info(
+                    "HUD desktop action spotify_control(song): ok=%s, song=%r, artist=%r, detail=%s, summary=%s",
+                    res.ok,
+                    song,
+                    artist,
+                    res.detail,
+                    res.summary,
+                )
+            else:
+                shuffle = bool(params.get("shuffle", False))
+                res = self._spotify_liked_fn(shuffle=shuffle)
+                self.logger.info(
+                    "HUD desktop action spotify_control(liked_songs): ok=%s, shuffle=%s, detail=%s, summary=%s",
+                    res.ok,
+                    shuffle,
+                    res.detail,
+                    res.summary,
+                )
+            if res.ok:
+                self._assistant.note_action_context(app="chrome", chat_panel_open=False)
+            return res
+
         if action == "media_control":
             m_act = str(params.get("action") or params.get("media_action") or "play").strip().lower()
             target_hint = str(params.get("target") or "").strip()
@@ -778,6 +812,7 @@ class KaboomRemoteController:
             "close_tab",
             "open_website",
             "media_control",
+            "spotify_control",
         ):
             return res.summary
         if action == "send_ai_prompt":
@@ -870,6 +905,7 @@ class KaboomRemoteController:
             "open_app",
             "open_website",
             "media_control",
+            "spotify_control",
             "smart_close",
             "window_state",
             "open_project",
@@ -1080,6 +1116,7 @@ class KaboomRemoteController:
             "open_app",
             "open_website",
             "media_control",
+            "spotify_control",
             "smart_close",
             "window_state",
             "open_project",
@@ -2297,6 +2334,7 @@ class KaboomRemoteController:
             "open_app",
             "open_website",
             "media_control",
+            "spotify_control",
             "smart_close",
             "window_state",
             "open_project",

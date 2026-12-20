@@ -34,7 +34,7 @@ import subprocess
 import threading
 import time
 from typing import Callable, Iterator, Optional
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 import uuid
 import webbrowser
 try:
@@ -3890,4 +3890,564 @@ def switch_browser_tab_by_name(
         summary=f"Done! Switched to {short_tab}.",
         detail=f"browser_tab hwnd={win.hwnd} tab={tab_name!r}",
         app_canonical=canon,
+    )
+
+
+# --- Custom Spotify Web Control (Play Liked Songs + Exact Verified Song-by-Artist Search & Play) ---
+
+_SPOTIFY_LIKED_SONGS_URL = "https://open.spotify.com/collection/tracks"
+_SPOTIFY_PLAY_BY_RE = re.compile(r"^(play|pause)\s+(.+?)\s+by\s+(.+)$", re.IGNORECASE)
+_SPOTIFY_UNWANTED_VERSION_TOKENS: tuple[str, ...] = (
+    "karaoke",
+    "tribute",
+    "cover",
+    "instrumental",
+    "lullaby",
+    "slowed",
+    "sped up",
+    "8d audio",
+    "piano version",
+    "music box",
+    "ringtone",
+    "remix",
+)
+
+
+def _norm_spotify_text(text: str) -> str:
+    """Normalize a song or artist string cleanly for strict comparison (strips punctuation, extra spaces)."""
+    clean = (text or "").strip().lower()
+    clean = clean.replace("&", " and ")
+    clean = re.sub(r"['’`\".,!?;:/\\()\[\]\-–—•]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean
+
+
+def _strip_track_edition_suffix(title: str) -> str:
+    """Strip parenthetical / dash edition suffixes like '(Remastered)' or '- Bonus Track' for base title comparison."""
+    base = re.sub(r"\s*[\(\[].*?[\)\]]\s*", " ", (title or "").strip())
+    base = re.split(r"\s+-\s+", base, maxsplit=1)[0]
+    return _norm_spotify_text(base)
+
+
+def _phonetic_spotify_artist(norm_text: str) -> str:
+    """Light phonetic fold for Whisper artist spellings (e.g. 'lanie'/'laney'/'lanny' -> 'lany', 'marz' -> 'mars')."""
+    compact = (norm_text or "").replace(" ", "")
+    compact = re.sub(r"([a-z])\1+", r"\1", compact)  # collapse double letters (lanny -> lany)
+    compact = compact.replace("ph", "f")
+    compact = re.sub(r"(?:ie|ey|ee|i)$", "y", compact)
+    compact = re.sub(r"z$", "s", compact)
+    return compact
+
+
+def _score_spotify_song_artist_button(
+    button_name: str,
+    requested_song: str,
+    requested_artist: str,
+) -> Optional[tuple[int, str, str, str]]:
+    """Verify a Spotify Web `'Play/Pause <Song> by <Artist>'` UIA button strictly matches BOTH song & artist.
+
+    Returns `(score, verb, matched_song, matched_artist)` (lower score is better) or None if not a verified match.
+    Rejects covers/karaoke/tributes/wrong artists so only the real track by the requested artist plays!
+    """
+    m = _SPOTIFY_PLAY_BY_RE.match((button_name or "").strip())
+    if not m:
+        return None
+    verb = m.group(1).lower()
+    raw_song = m.group(2).strip()
+    raw_artist = m.group(3).strip()
+
+    req_song_norm = _norm_spotify_text(requested_song)
+    req_artist_norm = _norm_spotify_text(requested_artist)
+    if not req_song_norm or not req_artist_norm:
+        return None
+
+    cand_song_norm = _norm_spotify_text(raw_song)
+    cand_song_base = _strip_track_edition_suffix(raw_song)
+    cand_artist_norm = _norm_spotify_text(raw_artist)
+    cand_artist_parts = [_norm_spotify_text(p) for p in re.split(r"\s*,\s*|\s+feat\.?\s+|\s+ft\.?\s+", raw_artist, flags=re.IGNORECASE) if p.strip()]
+    if not cand_artist_parts:
+        cand_artist_parts = [cand_artist_norm]
+
+    req_combined = f"{req_song_norm} {req_artist_norm}"
+    cand_combined = f"{raw_song.lower()} {raw_artist.lower()}"
+
+    # Reject karaoke/tribute/cover/instrumental/slowed/remix UNLESS the user explicitly requested that keyword
+    for bad in _SPOTIFY_UNWANTED_VERSION_TOKENS:
+        if bad in cand_combined and bad not in req_combined:
+            return None
+
+    # --- 1. Strict Artist Verification (MANDATORY!) ---
+    artist_score: Optional[int] = None
+    req_artist_compact = req_artist_norm.replace(" ", "")
+    req_artist_phon = _phonetic_spotify_artist(req_artist_norm)
+    for idx, part in enumerate(cand_artist_parts):
+        part_compact = part.replace(" ", "")
+        if part == req_artist_norm or (len(req_artist_compact) >= 3 and part_compact == req_artist_compact):
+            artist_score = 0 if idx == 0 else 5
+            break
+        if len(req_artist_phon) >= 3 and _phonetic_spotify_artist(part) == req_artist_phon:
+            artist_score = 8 if idx == 0 else 12
+            break
+    if artist_score is None:
+        if len(req_artist_norm) >= 3 and re.search(rf"\b{re.escape(req_artist_norm)}\b", cand_artist_norm):
+            artist_score = 12
+        else:
+            # Forgive slight Whisper artist spelling slips (e.g. "Lanie" -> "LANY", "Bruno Marz" -> "Bruno Mars")
+            best_art_ratio = max(
+                (SequenceMatcher(None, req_artist_compact, p.replace(" ", "")).ratio() for p in cand_artist_parts if p),
+                default=0.0,
+            )
+            if len(req_artist_compact) >= 4 and best_art_ratio >= 0.80:
+                artist_score = 25 + int((1.0 - best_art_ratio) * 100)
+            elif len(req_artist_compact) >= 3 and best_art_ratio >= 0.75 and req_artist_compact[0] == cand_artist_parts[0].replace(" ", "")[:1]:
+                artist_score = 35 + int((1.0 - best_art_ratio) * 100)
+
+    if artist_score is None:
+        return None
+
+    # --- 2. Strict Song Title Verification (MANDATORY!) ---
+    song_score: Optional[int] = None
+    req_song_compact = req_song_norm.replace(" ", "")
+    req_song_words = req_song_norm.split()
+    cand_song_words = cand_song_norm.split()
+    cand_base_words = cand_song_base.split()
+
+    if cand_song_norm == req_song_norm or (len(req_song_compact) >= 2 and cand_song_norm.replace(" ", "") == req_song_compact):
+        song_score = 0
+    elif cand_song_base == req_song_norm or (len(req_song_compact) >= 2 and cand_song_base.replace(" ", "") == req_song_compact):
+        song_score = 6
+    elif len(req_song_words) >= 2 and all(w in cand_base_words for w in req_song_words):
+        extra = abs(len(cand_base_words) - len(req_song_words))
+        if extra <= 3:
+            song_score = 14 + extra * 4
+    elif len(req_song_norm) >= 3 and re.search(rf"\b{re.escape(req_song_norm)}\b", cand_song_base):
+        extra = max(0, len(cand_base_words) - len(req_song_words))
+        if extra <= 3:
+            song_score = 18 + extra * 4
+    else:
+        ratio_full = SequenceMatcher(None, req_song_norm, cand_song_norm).ratio()
+        ratio_base = SequenceMatcher(None, req_song_norm, cand_song_base).ratio()
+        best_ratio = max(ratio_full, ratio_base)
+        if len(req_song_compact) >= 4 and best_ratio >= 0.80:
+            song_score = 28 + int((1.0 - best_ratio) * 100)
+
+    if song_score is None:
+        return None
+
+    # Slight penalty for Live / Acoustic versions unless the user explicitly asked for them
+    edition_pen = 0
+    for ed in ("live", "acoustic", "demo", "commentary", "radio edit"):
+        if ed in raw_song.lower() and ed not in req_song_norm:
+            edition_pen += 15
+
+    # Prefer original track over slightly longer variants when scores tie
+    total_score = song_score * 2 + artist_score * 2 + edition_pen + min(20, max(0, len(cand_song_words) - len(req_song_words)))
+    return (total_score, verb, raw_song, raw_artist)
+
+
+def _list_spotify_uia_buttons(hwnd: int) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Enumerate accessible UIA Buttons inside a browser window hosting Spotify Web."""
+    if not hwnd:
+        return []
+    buttons: list[tuple[str, tuple[int, int, int, int]]] = []
+    with _uia_session() as uia:
+        if uia is None:
+            return []
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return []
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        try:
+            hr_c = int(
+                _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia,
+                    _UIA_CONTROL_TYPE_PROPERTY_ID,
+                    _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_BUTTON)),
+                    ctypes.byref(cond),
+                )
+            )
+            if hr_c < 0 or not cond.value:
+                return []
+            hr_a = int(
+                _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                )
+            )
+            if hr_a < 0 or not arr.value:
+                return []
+            length = ctypes.c_int(0)
+            _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+            for idx in range(min(320, max(0, int(length.value)))):
+                item = ctypes.c_void_p()
+                _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    arr, idx, ctypes.byref(item)
+                )
+                if not item.value:
+                    continue
+                try:
+                    nm = _uia_read_bstr_prop(item, 23)
+                    if not nm:
+                        continue
+                    rect = wintypes.RECT()
+                    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+                    if hr_r < 0:
+                        continue
+                    buttons.append((nm, (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))))
+                finally:
+                    _uia_release(item)
+        finally:
+            _uia_release(arr)
+            _uia_release(cond)
+            _uia_release(root)
+    return buttons
+
+
+def _invoke_spotify_uia_button_by_name(
+    hwnd: int,
+    target_name: str,
+    prefer_main_pane: bool = True,
+) -> bool:
+    """Locate a UIA Button matching `target_name` inside `hwnd` and invoke it via InvokePattern."""
+    if not hwnd or not target_name:
+        return False
+    win_rect = wintypes.RECT()
+    has_win_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(win_rect)))
+    with _uia_session() as uia:
+        if uia is None:
+            return False
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return False
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        matches: list[tuple[int, ctypes.c_void_p, tuple[int, int, int, int]]] = []
+        try:
+            hr_c = int(
+                _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia,
+                    _UIA_CONTROL_TYPE_PROPERTY_ID,
+                    _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_BUTTON)),
+                    ctypes.byref(cond),
+                )
+            )
+            if hr_c < 0 or not cond.value:
+                return False
+            hr_a = int(
+                _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                )
+            )
+            if hr_a < 0 or not arr.value:
+                return False
+            length = ctypes.c_int(0)
+            _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+            for idx in range(min(320, max(0, int(length.value)))):
+                item = ctypes.c_void_p()
+                _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    arr, idx, ctypes.byref(item)
+                )
+                if not item.value:
+                    continue
+                keep = False
+                try:
+                    nm = _uia_read_bstr_prop(item, 23)
+                    if nm != target_name:
+                        continue
+                    rect = wintypes.RECT()
+                    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+                    if hr_r < 0:
+                        continue
+                    rc = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                    w = rc[2] - rc[0]
+                    h = rc[3] - rc[1]
+                    if w <= 0 or h <= 0:
+                        continue
+                    # Rank: prefer visible main-pane button (x > win_left + 260) and larger primary Play button
+                    in_main = 0 if (prefer_main_pane and (not has_win_rect or rc[0] > int(win_rect.left) + 260)) else 1
+                    on_screen = 0 if (not has_win_rect or (rc[1] >= int(win_rect.top) and rc[3] <= int(win_rect.bottom))) else 1
+                    rank = on_screen * 1000 + in_main * 100 - min(80, w)
+                    matches.append((rank, item, rc))
+                    keep = True
+                finally:
+                    if not keep:
+                        _uia_release(item)
+            if not matches:
+                return False
+            matches.sort(key=lambda t: t[0])
+            for _rank, el, rc in matches:
+                if _invoke_uia_button(el, hwnd, rc):
+                    return True
+            return False
+        finally:
+            for _rank, el, _rc in matches:
+                _uia_release(el)
+            _uia_release(arr)
+            _uia_release(cond)
+            _uia_release(root)
+
+
+def _navigate_browser_tab_url(
+    hwnd: int,
+    url: str,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    focus_fn: Callable[[int], bool] = focus_window,
+    clipboard_fn: Callable[[str], bool] = _set_clipboard_unicode_text,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Safely navigate an already-focused browser window's active tab to `url` via Ctrl+L -> paste -> Enter."""
+    if not hwnd or not url.startswith("https://"):
+        return False
+    focus_fn(hwnd)
+    sleep_fn(0.10)
+    fg = foreground_fn()
+    if fg is None or int(fg.hwnd) != int(hwnd):
+        return False
+    if not clipboard_fn(url):
+        return False
+    if not key_combo_fn([VK_CONTROL, ord("L")]):
+        return False
+    sleep_fn(0.10)
+    fg2 = foreground_fn()
+    if fg2 is None or int(fg2.hwnd) != int(hwnd):
+        return False
+    if not key_combo_fn([VK_CONTROL, ord("V")]):
+        return False
+    sleep_fn(0.08)
+    return bool(key_combo_fn([VK_RETURN]))
+
+
+def _find_active_browser_hwnd(
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]],
+    enum_windows_fn: Callable[[], list[winapi.WindowInfo]],
+    proc_name_fn: Callable[[int], str],
+) -> Optional[int]:
+    fg = foreground_fn()
+    if fg is not None and fg.hwnd and proc_name_fn(fg.pid) in _BROWSER_PROCESS_NAMES:
+        return int(fg.hwnd)
+    for w in enum_windows_fn():
+        if w.is_visible and (w.title or "").strip() and proc_name_fn(w.pid) in _BROWSER_PROCESS_NAMES:
+            return int(w.hwnd)
+    return None
+
+
+def spotify_play_liked_songs(
+    shuffle: bool = False,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    enum_windows_fn: Callable[[], list[winapi.WindowInfo]] = winapi.enumerate_windows,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    focus_fn: Callable[[int], bool] = focus_window,
+    switch_tab_fn: Optional[Callable[[str], Optional[DesktopActionResult]]] = None,
+    open_url_fn: Optional[Callable[[str], DesktopActionResult]] = None,
+    list_buttons_fn: Callable[[int], list[tuple[str, tuple[int, int, int, int]]]] = _list_spotify_uia_buttons,
+    invoke_button_fn: Callable[[int, str, bool], bool] = _invoke_spotify_uia_button_by_name,
+    navigate_url_fn: Optional[Callable[[int, str], bool]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DesktopActionResult:
+    """Play all Liked Songs on Spotify Web in Chrome (reuses existing Spotify tab or opens Liked Songs)."""
+    tab_switcher = switch_tab_fn or (
+        lambda q: switch_browser_tab_by_name(
+            q, enum_windows_fn=enum_windows_fn, proc_name_fn=proc_name_fn, focus_fn=focus_fn
+        )
+    )
+    url_opener = open_url_fn or (lambda u: open_website(u))
+    url_nav = navigate_url_fn or (
+        lambda h, u: _navigate_browser_tab_url(h, u, foreground_fn=foreground_fn, focus_fn=focus_fn, sleep_fn=sleep_fn)
+    )
+
+    tab_res = tab_switcher("spotify")
+    chrome_hwnd: Optional[int] = None
+    had_spotify_tab = bool(tab_res is not None and tab_res.ok)
+
+    if had_spotify_tab:
+        sleep_fn(0.18)
+        chrome_hwnd = _find_active_browser_hwnd(foreground_fn, enum_windows_fn, proc_name_fn)
+        if chrome_hwnd:
+            buttons = list_buttons_fn(chrome_hwnd)
+            btn_names = {nm for nm, _rc in buttons}
+            if shuffle and "Enable Shuffle for Liked Songs" in btn_names:
+                invoke_button_fn(chrome_hwnd, "Enable Shuffle for Liked Songs", True)
+                sleep_fn(0.15)
+            if "Play Liked Songs" in btn_names:
+                if invoke_button_fn(chrome_hwnd, "Play Liked Songs", True):
+                    return DesktopActionResult(
+                        ok=True,
+                        summary="Done! Playing your Liked Songs on Spotify.",
+                        detail=f"spotify_liked_instant hwnd={chrome_hwnd} shuffle={shuffle}",
+                        app_canonical="chrome",
+                    )
+            if "Pause Liked Songs" in btn_names:
+                return DesktopActionResult(
+                    ok=True,
+                    summary="Your Liked Songs are already playing on Spotify!",
+                    detail=f"spotify_liked_already_playing hwnd={chrome_hwnd}",
+                    app_canonical="chrome",
+                )
+            # Liked Songs button wasn't visible yet on current Spotify view -> navigate same tab to Liked Songs
+            url_nav(chrome_hwnd, _SPOTIFY_LIKED_SONGS_URL)
+    else:
+        open_res = url_opener(_SPOTIFY_LIKED_SONGS_URL)
+        if not open_res.ok:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Couldn't open Spotify Liked Songs ({open_res.summary}).",
+                detail="spotify_liked_open_failed",
+                app_canonical="chrome",
+            )
+
+    # Poll UIA until Spotify Web finishes rendering 'Play Liked Songs' (returns immediately once ready!)
+    sleep_fn(0.9)
+    for _ in range(18):
+        if not chrome_hwnd:
+            chrome_hwnd = _find_active_browser_hwnd(foreground_fn, enum_windows_fn, proc_name_fn)
+        if chrome_hwnd:
+            buttons = list_buttons_fn(chrome_hwnd)
+            btn_names = {nm for nm, _rc in buttons}
+            if shuffle and "Enable Shuffle for Liked Songs" in btn_names:
+                invoke_button_fn(chrome_hwnd, "Enable Shuffle for Liked Songs", True)
+                sleep_fn(0.15)
+            if "Play Liked Songs" in btn_names:
+                if invoke_button_fn(chrome_hwnd, "Play Liked Songs", True):
+                    return DesktopActionResult(
+                        ok=True,
+                        summary="Done! Playing your Liked Songs on Spotify.",
+                        detail=f"spotify_liked_loaded hwnd={chrome_hwnd} shuffle={shuffle}",
+                        app_canonical="chrome",
+                    )
+            if "Pause Liked Songs" in btn_names:
+                return DesktopActionResult(
+                    ok=True,
+                    summary="Your Liked Songs are already playing on Spotify!",
+                    detail=f"spotify_liked_already_playing hwnd={chrome_hwnd}",
+                    app_canonical="chrome",
+                )
+        sleep_fn(0.4)
+
+    return DesktopActionResult(
+        ok=False,
+        summary="I opened your Liked Songs on Spotify, but couldn't click the Play button automatically. Make sure you're logged into Spotify in Chrome.",
+        detail=f"spotify_liked_button_timeout hwnd={chrome_hwnd or 0}",
+        app_canonical="chrome",
+    )
+
+
+def spotify_play_song_by_artist(
+    song: str,
+    artist: str,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    enum_windows_fn: Callable[[], list[winapi.WindowInfo]] = winapi.enumerate_windows,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    focus_fn: Callable[[int], bool] = focus_window,
+    switch_tab_fn: Optional[Callable[[str], Optional[DesktopActionResult]]] = None,
+    open_url_fn: Optional[Callable[[str], DesktopActionResult]] = None,
+    list_buttons_fn: Callable[[int], list[tuple[str, tuple[int, int, int, int]]]] = _list_spotify_uia_buttons,
+    invoke_button_fn: Callable[[int, str, bool], bool] = _invoke_spotify_uia_button_by_name,
+    navigate_url_fn: Optional[Callable[[int, str], bool]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DesktopActionResult:
+    """Search Spotify Web for an exact `<Song> by <Artist>` track and play ONLY a verified artist+song match."""
+    clean_song = (song or "").strip().strip('"\'.,!?')
+    clean_artist = (artist or "").strip().strip('"\'.,!?')
+    if not clean_song or not clean_artist:
+        return DesktopActionResult(
+            ok=False,
+            summary="Please tell me both the song title and the artist, like Play XXL by LANY.",
+            detail="missing song or artist",
+        )
+
+    tab_switcher = switch_tab_fn or (
+        lambda q: switch_browser_tab_by_name(
+            q, enum_windows_fn=enum_windows_fn, proc_name_fn=proc_name_fn, focus_fn=focus_fn
+        )
+    )
+    url_opener = open_url_fn or (lambda u: open_website(u))
+    url_nav = navigate_url_fn or (
+        lambda h, u: _navigate_browser_tab_url(h, u, foreground_fn=foreground_fn, focus_fn=focus_fn, sleep_fn=sleep_fn)
+    )
+
+    def _find_best_verified_match(buttons: list[tuple[str, tuple[int, int, int, int]]]) -> Optional[tuple[int, str, str, str, str]]:
+        best: Optional[tuple[int, str, str, str, str]] = None
+        for nm, _rc in buttons:
+            scored = _score_spotify_song_artist_button(nm, clean_song, clean_artist)
+            if scored is not None:
+                sc, verb, m_song, m_artist = scored
+                cand = (sc, verb, m_song, m_artist, nm)
+                if best is None or cand[0] < best[0]:
+                    best = cand
+        return best
+
+    encoded_query = quote(f"{clean_song} {clean_artist}", safe="")
+    search_url = f"https://open.spotify.com/search/{encoded_query}/tracks"
+
+    tab_res = tab_switcher("spotify")
+    chrome_hwnd: Optional[int] = None
+    had_spotify_tab = bool(tab_res is not None and tab_res.ok)
+
+    if had_spotify_tab:
+        sleep_fn(0.18)
+        chrome_hwnd = _find_active_browser_hwnd(foreground_fn, enum_windows_fn, proc_name_fn)
+        if chrome_hwnd:
+            # Fast path (0 navigation!): check if exact verified song+artist is ALREADY visible on Spotify!
+            instant_hit = _find_best_verified_match(list_buttons_fn(chrome_hwnd))
+            if instant_hit is not None:
+                _sc, verb, m_song, m_artist, btn_name = instant_hit
+                if verb == "pause":
+                    return DesktopActionResult(
+                        ok=True,
+                        summary=f"{m_song} by {m_artist} is already playing on Spotify!",
+                        detail=f"spotify_song_already_playing hwnd={chrome_hwnd} btn={btn_name!r}",
+                        app_canonical="chrome",
+                    )
+                if invoke_button_fn(chrome_hwnd, btn_name, True):
+                    return DesktopActionResult(
+                        ok=True,
+                        summary=f"Done! Playing {m_song} by {m_artist} on Spotify.",
+                        detail=f"spotify_song_instant hwnd={chrome_hwnd} btn={btn_name!r}",
+                        app_canonical="chrome",
+                    )
+            # Not on current page -> navigate the same Spotify tab straight to Songs search results!
+            url_nav(chrome_hwnd, search_url)
+    else:
+        open_res = url_opener(search_url)
+        if not open_res.ok:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Couldn't open Spotify search ({open_res.summary}).",
+                detail="spotify_search_open_failed",
+                app_canonical="chrome",
+            )
+
+    # Poll Spotify Web Songs search results for a verified 'Play <Song> by <Artist>' button
+    sleep_fn(0.95)
+    for _ in range(18):
+        if not chrome_hwnd:
+            chrome_hwnd = _find_active_browser_hwnd(foreground_fn, enum_windows_fn, proc_name_fn)
+        if chrome_hwnd:
+            hit = _find_best_verified_match(list_buttons_fn(chrome_hwnd))
+            if hit is not None:
+                _sc, verb, m_song, m_artist, btn_name = hit
+                if verb == "pause":
+                    return DesktopActionResult(
+                        ok=True,
+                        summary=f"{m_song} by {m_artist} is already playing on Spotify!",
+                        detail=f"spotify_song_already_playing hwnd={chrome_hwnd} btn={btn_name!r}",
+                        app_canonical="chrome",
+                    )
+                if invoke_button_fn(chrome_hwnd, btn_name, True):
+                    return DesktopActionResult(
+                        ok=True,
+                        summary=f"Done! Playing {m_song} by {m_artist} on Spotify.",
+                        detail=f"spotify_song_searched hwnd={chrome_hwnd} btn={btn_name!r}",
+                        app_canonical="chrome",
+                    )
+        sleep_fn(0.4)
+
+    return DesktopActionResult(
+        ok=False,
+        summary=f"I searched Spotify for {clean_song} by {clean_artist}, but couldn't find an exact match by {clean_artist} on screen.",
+        detail=f"spotify_song_no_verified_match song={clean_song!r} artist={clean_artist!r} hwnd={chrome_hwnd or 0}",
+        app_canonical="chrome",
     )

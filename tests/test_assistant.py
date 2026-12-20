@@ -1794,6 +1794,250 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 r_bg = d.respond(bg, strict_keywords=True, folder_exists_fn=lambda _q: False, installed_app_exists_fn=lambda _q: False)
                 self.assertTrue(r_bg.ignored, f"Must ignore background speech: {bg!r}")
 
+    def test_custom_spotify_liked_songs_and_verified_song_by_artist(self) -> None:
+        # 1. Strict Song + Artist verification (must verify BOTH song AND artist, reject covers/wrong artists!)
+        s_exact = desk_mod._score_spotify_song_artist_button("Play XXL by LANY", "xxl", "lany")
+        self.assertIsNotNone(s_exact)
+        assert s_exact is not None
+        self.assertEqual(s_exact[1:], ("play", "XXL", "LANY"))
+
+        s_studio = desk_mod._score_spotify_song_artist_button("Play Cornelia Street by Taylor Swift", "cornelia street", "taylor swift")
+        s_live = desk_mod._score_spotify_song_artist_button("Play Cornelia Street - Live From Paris by Taylor Swift", "cornelia street", "taylor swift")
+        self.assertIsNotNone(s_studio)
+        self.assertIsNotNone(s_live)
+        assert s_studio is not None and s_live is not None
+        self.assertLess(s_studio[0], s_live[0], "Studio original must outrank Live version")
+
+        s_bonus = desk_mod._score_spotify_song_artist_button("Play Somewhere in Brooklyn - Bonus Track by Bruno Mars", "somewhere in brooklyn", "bruno mars")
+        self.assertIsNotNone(s_bonus)
+
+        s_feat = desk_mod._score_spotify_song_artist_button("Play Mean It by Lauv, LANY", "mean it", "lany")
+        self.assertIsNotNone(s_feat)
+
+        s_pause = desk_mod._score_spotify_song_artist_button("Pause XXL by LANY", "xxl", "lany")
+        self.assertIsNotNone(s_pause)
+        assert s_pause is not None
+        self.assertEqual(s_pause[1], "pause")
+
+        # Whisper artist spelling forgiveness ("Lanie" -> "LANY", "Bruno Marz" -> "Bruno Mars")
+        self.assertIsNotNone(desk_mod._score_spotify_song_artist_button("Play XXL by LANY", "xxl", "lanie"))
+        self.assertIsNotNone(desk_mod._score_spotify_song_artist_button("Play Somewhere in Brooklyn by Bruno Mars", "somewhere in brooklyn", "bruno marz"))
+
+        # Strict rejection of wrong artist, wrong song, karaoke, cover, tribute, slowed
+        for bad_btn, q_song, q_art in [
+            ("Play XXL by Some Other Artist", "xxl", "lany"),
+            ("Play Stuck by LANY", "xxl", "lany"),
+            ("Play Cornelia Street (Karaoke Version) by Taylor Swift", "cornelia street", "taylor swift"),
+            ("Play Cornelia Street (Cover) by Indie Singers", "cornelia street", "taylor swift"),
+            ("Play Somewhere in Brooklyn (Slowed) by Bruno Mars", "somewhere in brooklyn", "bruno mars"),
+            ("Play Liked Songs", "liked songs", "lany"),
+        ]:
+            self.assertIsNone(
+                desk_mod._score_spotify_song_artist_button(bad_btn, q_song, q_art),
+                f"Must reject non-matching/cover button: {bad_btn!r}",
+            )
+
+        w_chrome = desk_mod.winapi.WindowInfo(
+            hwnd=701, pid=6001, title="Spotify - Google Chrome",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        pmap = {6001: "chrome.exe"}
+
+        # 2. spotify_play_liked_songs: instant path + shuffle + already playing + fresh open
+        invoked: list[str] = []
+        nav_urls: list[str] = []
+        opened_urls: list[str] = []
+
+        r_liked = desk_mod.spotify_play_liked_songs(
+            shuffle=True,
+            foreground_fn=lambda: w_chrome,
+            enum_windows_fn=lambda: [w_chrome],
+            proc_name_fn=lambda p: pmap[p],
+            focus_fn=lambda _h: True,
+            switch_tab_fn=lambda _q: desk_mod.DesktopActionResult(ok=True, summary="Switched", app_canonical="chrome"),
+            open_url_fn=lambda u: (opened_urls.append(u) or desk_mod.DesktopActionResult(ok=True, summary="Opened")),
+            list_buttons_fn=lambda _h: [
+                ("Enable Shuffle for Liked Songs", (397, 180, 430, 213)),
+                ("Play Liked Songs", (324, 168, 381, 225)),
+            ],
+            invoke_button_fn=lambda _h, nm, _m: (invoked.append(nm) or True),
+            navigate_url_fn=lambda _h, u: (nav_urls.append(u) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_liked.ok)
+        self.assertEqual(invoked, ["Enable Shuffle for Liked Songs", "Play Liked Songs"])
+        self.assertEqual(nav_urls, [])
+
+        # Already playing Liked Songs -> does NOT toggle pause!
+        invoked.clear()
+        r_liked_ap = desk_mod.spotify_play_liked_songs(
+            foreground_fn=lambda: w_chrome,
+            enum_windows_fn=lambda: [w_chrome],
+            proc_name_fn=lambda p: pmap[p],
+            switch_tab_fn=lambda _q: desk_mod.DesktopActionResult(ok=True, summary="Switched", app_canonical="chrome"),
+            list_buttons_fn=lambda _h: [("Pause Liked Songs", (324, 168, 381, 225))],
+            invoke_button_fn=lambda _h, nm, _m: (invoked.append(nm) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_liked_ap.ok)
+        self.assertIn("already playing", r_liked_ap.summary.lower())
+        self.assertEqual(invoked, [])
+
+        # 3. spotify_play_song_by_artist: instant on-page match vs search navigation vs strict rejection
+        invoked.clear()
+        nav_urls.clear()
+        r_instant = desk_mod.spotify_play_song_by_artist(
+            "xxl",
+            "lany",
+            foreground_fn=lambda: w_chrome,
+            enum_windows_fn=lambda: [w_chrome],
+            proc_name_fn=lambda p: pmap[p],
+            switch_tab_fn=lambda _q: desk_mod.DesktopActionResult(ok=True, summary="Switched", app_canonical="chrome"),
+            list_buttons_fn=lambda _h: [("Play Stuck by LANY", (341, 364, 358, 381)), ("Play XXL by LANY", (341, 420, 358, 437))],
+            invoke_button_fn=lambda _h, nm, _m: (invoked.append(nm) or True),
+            navigate_url_fn=lambda _h, u: (nav_urls.append(u) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_instant.ok)
+        self.assertEqual(invoked, ["Play XXL by LANY"])
+        self.assertEqual(nav_urls, [])
+
+        # Search navigation path: ignores cover/wrong-artist rows and plays ONLY exact Bruno Mars track!
+        invoked.clear()
+        nav_urls.clear()
+        poll_calls = {"n": 0}
+
+        def _fake_search_buttons(_h: int) -> list[tuple[str, tuple[int, int, int, int]]]:
+            poll_calls["n"] += 1
+            if poll_calls["n"] == 1:
+                return [("Play XXL by LANY", (341, 420, 358, 437))]  # Old page before navigating
+            return [
+                ("Play Somewhere in Brooklyn (Karaoke) by Bruno Mars", (341, 200, 358, 217)),
+                ("Play Somewhere in Brooklyn by Cover Band", (341, 250, 358, 267)),
+                ("Play Somewhere in Brooklyn by Bruno Mars", (341, 300, 358, 317)),
+            ]
+
+        r_search = desk_mod.spotify_play_song_by_artist(
+            "somewhere in brooklyn",
+            "bruno mars",
+            foreground_fn=lambda: w_chrome,
+            enum_windows_fn=lambda: [w_chrome],
+            proc_name_fn=lambda p: pmap[p],
+            switch_tab_fn=lambda _q: desk_mod.DesktopActionResult(ok=True, summary="Switched", app_canonical="chrome"),
+            list_buttons_fn=_fake_search_buttons,
+            invoke_button_fn=lambda _h, nm, _m: (invoked.append(nm) or True),
+            navigate_url_fn=lambda _h, u: (nav_urls.append(u) or True),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(r_search.ok)
+        self.assertEqual(
+            nav_urls,
+            ["https://open.spotify.com/search/somewhere%20in%20brooklyn%20bruno%20mars/tracks"],
+        )
+        self.assertEqual(invoked, ["Play Somewhere in Brooklyn by Bruno Mars"])
+
+        # Strict safety: if ONLY wrong artists appear, NEVER click anything!
+        invoked.clear()
+        r_wrong = desk_mod.spotify_play_song_by_artist(
+            "cornelia street",
+            "taylor swift",
+            foreground_fn=lambda: w_chrome,
+            enum_windows_fn=lambda: [w_chrome],
+            proc_name_fn=lambda p: pmap[p],
+            switch_tab_fn=lambda _q: desk_mod.DesktopActionResult(ok=True, summary="Switched", app_canonical="chrome"),
+            list_buttons_fn=lambda _h: [("Play Cornelia Street by Piano Cover", (341, 300, 358, 317))],
+            invoke_button_fn=lambda _h, nm, _m: (invoked.append(nm) or True),
+            navigate_url_fn=lambda _h, _u: True,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(r_wrong.ok)
+        self.assertEqual(invoked, [])
+
+        # 4. End-to-end Assistant + Controller Speak-First routing & Standby safety
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.spotify.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            liked_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Playing your Liked Songs on Spotify."))
+            song_mock = mock.Mock(side_effect=lambda song="", artist="": desk_mod.DesktopActionResult(ok=True, summary=f"Done! Playing {song} by {artist} on Spotify."))
+            media_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Playing."))
+
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                spotify_liked_fn=liked_mock,
+                spotify_song_fn=song_mock,
+                control_media_fn=media_mock,
+            )
+
+            # Liked songs variations
+            for phrase, exp_shuffle in [
+                ("play liked songs", False),
+                ("play my liked songs", False),
+                ("play all my liked songs", False),
+                ("play all liked songs on spotify", False),
+                ("paki play ng liked songs ko", False),
+                ("shuffle my liked songs", True),
+            ]:
+                liked_mock.reset_mock()
+                t = ctrl.handle_hud_command(phrase, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(t["action"], "spotify_control", f"Expected spotify_control for {phrase!r}")
+                ctrl.execute_pending_hud_action(t["pending_action_id"])
+                liked_mock.assert_called_once_with(shuffle=exp_shuffle)
+
+            # Detailed Song by Artist variations (with AND without leading "play")
+            for phrase, exp_song, exp_artist in [
+                ("play xxl by lany", "xxl", "lany"),
+                ("play somewhere in brooklyn by bruno mars", "somewhere in brooklyn", "bruno mars"),
+                ("play cornelia street by taylor swift", "cornelia street", "taylor swift"),
+                ("search and play xxl by lany on spotify", "xxl", "lany"),
+                ("cornelia street by taylor swift", "cornelia street", "taylor swift"),
+                ("somewhere in brooklyn by bruno mars", "somewhere in brooklyn", "bruno mars"),
+                ("xxl by lany", "xxl", "lany"),
+            ]:
+                song_mock.reset_mock()
+                t = ctrl.handle_hud_command(phrase, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(t["action"], "spotify_control", f"Expected spotify_control for {phrase!r}")
+                ctrl.execute_pending_hud_action(t["pending_action_id"])
+                song_mock.assert_called_once_with(song=exp_song, artist=exp_artist)
+
+            # Generic "play" / "play spotify" still routes to universal media_control
+            for generic_play in ("play", "play spotify", "play music"):
+                media_mock.reset_mock()
+                t = ctrl.handle_hud_command(generic_play, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(t["action"], "media_control")
+                ctrl.execute_pending_hud_action(t["pending_action_id"])
+                media_mock.assert_called_once()
+
+            # Strict Standby safety against everyday "X by Y" idioms & TV chatter!
+            d = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
+            for bg in (
+                "step by step",
+                "one by one",
+                "side by side",
+                "stand by me",
+                "powered by google",
+                "written by the author",
+                "made by hand",
+                "we will finish by tomorrow",
+            ):
+                r_bg = d.respond(bg, strict_keywords=True, folder_exists_fn=lambda _q: False, installed_app_exists_fn=lambda _q: False)
+                self.assertTrue(r_bg.ignored, f"Must ignore everyday idiom in Standby: {bg!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
