@@ -389,7 +389,7 @@ function playChime(type) {{
       osc.type = "sine";
       osc.frequency.setValueAtTime(freq, now + idx * 0.11);
       gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
-      gain.gain.exponentialRampToValueAtTime(0.14, now + idx * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.24, now + idx * 0.11 + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.18);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -592,18 +592,48 @@ async function speakAloud(text, onDone, inlineTtsB64) {{
         const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
         if (!isSpeaking) return;
         const src = ctx.createBufferSource();
+        // High-pass 150 Hz + +5.5 dB vocal presence EQ (2.4 kHz) + 2.6x boost + brickwall limiter
+        // so DeeDee stays loud & crisp on Android phone speakers even at low media volume!
+        const hp = ctx.createBiquadFilter();
+        hp.type = "highpass";
+        hp.frequency.setValueAtTime(150, ctx.currentTime);
+        hp.Q.setValueAtTime(0.7, ctx.currentTime);
+
+        const presence = ctx.createBiquadFilter();
+        presence.type = "peaking";
+        presence.frequency.setValueAtTime(2400, ctx.currentTime);
+        presence.Q.setValueAtTime(0.9, ctx.currentTime);
+        presence.gain.setValueAtTime(5.5, ctx.currentTime);
+
         const gain = ctx.createGain();
-        gain.gain.value = 1.65;
-        const compressor = ctx.createDynamicsCompressor();
-        compressor.threshold.setValueAtTime(-6, ctx.currentTime);
-        compressor.knee.setValueAtTime(12, ctx.currentTime);
-        compressor.ratio.setValueAtTime(6, ctx.currentTime);
-        compressor.attack.setValueAtTime(0.003, ctx.currentTime);
-        compressor.release.setValueAtTime(0.15, ctx.currentTime);
+        gain.gain.setValueAtTime(2.6, ctx.currentTime);
+
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.setValueAtTime(-1.5, ctx.currentTime);
+        limiter.knee.setValueAtTime(3, ctx.currentTime);
+        limiter.ratio.setValueAtTime(18, ctx.currentTime);
+        limiter.attack.setValueAtTime(0.001, ctx.currentTime);
+        limiter.release.setValueAtTime(0.08, ctx.currentTime);
+
+        const makeup = ctx.createGain();
+        makeup.gain.setValueAtTime(1.35, ctx.currentTime);
+
+        const softClip = ctx.createWaveShaper();
+        const curve = new Float32Array(256);
+        for (let i = 0; i < 256; i++) {{
+          const x = (i * 2) / 255 - 1;
+          curve[i] = Math.tanh(x * 1.45) / Math.tanh(1.45);
+        }}
+        softClip.curve = curve;
+
         src.buffer = decoded;
-        src.connect(gain);
-        gain.connect(compressor);
-        compressor.connect(ctx.destination);
+        src.connect(hp);
+        hp.connect(presence);
+        presence.connect(gain);
+        gain.connect(limiter);
+        limiter.connect(makeup);
+        makeup.connect(softClip);
+        softClip.connect(ctx.destination);
         activeAudioSource = src;
         src.onended = finish;
         const safetyMs = Math.min(20000, Math.max(1800, Math.ceil(decoded.duration * 1000) + 1200));

@@ -64,6 +64,7 @@ _PS_TTS_SCRIPT = (
     "  $v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -match 'Zira|Aria|Jenny|Eva|Hazel|Susan' } | Select-Object -First 1; "
     "  if ($v) { $s.SelectVoice($v.VoiceInfo.Name) } "
     "} catch {}; "
+    "$s.Volume = 100; "
     "$s.Rate = 1; "
     "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(11025, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
     "$ms = New-Object System.IO.MemoryStream; "
@@ -93,6 +94,7 @@ _PS_WARM_TTS_SCRIPT = (
     "  $v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -match 'Zira|Aria|Jenny|Eva|Hazel|Susan' } | Select-Object -First 1; "
     "  if ($v) { $s.SelectVoice($v.VoiceInfo.Name) } "
     "} catch {}; "
+    "$s.Volume = 100; "
     "$s.Rate = 1; "
     "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(11025, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
     "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); "
@@ -275,14 +277,16 @@ def _default_run_tts(text_b64: str, timeout: float) -> subprocess.CompletedProce
 
 def normalize_wav_loudness(
     wav_bytes: bytes,
-    target_rms: float = 0.24,
-    max_gain: float = 4.2,
+    target_rms: float = 0.44,
+    max_gain: float = 8.5,
 ) -> bytes:
-    """Boost quiet Windows SAPI 16-bit PCM WAV audio cleanly using soft-knee limiting.
+    """Master quiet Windows SAPI 16-bit PCM WAV to loud, crisp broadcast vocal level (~-7 dBFS RMS).
 
-    Pure Python stdlib (`array('h')`): boosts active speech to ~-12 dBFS RMS with smooth
-    soft-knee peak limiting above 0.85 so DeeDee sounds loud & clear on mobile speakers
-    without harsh digital clipping. Returns input unchanged for non-standard WAV layouts.
+    Pure Python stdlib (`array('h')`):
+    1. 140 Hz high-pass removes sub-bass mud that wastes phone speaker headroom.
+    2. Subtle vocal presence pre-emphasis boosts 2-4 kHz intelligibility for tiny mobile speakers.
+    3. Boosts active speech RMS to ~-7 dBFS (`0.44`) through a smooth `tanh` soft-knee limiter
+       (ceiling 0.99) so DeeDee is clearly audible even at low phone volume without harsh clipping.
     """
     if len(wav_bytes) < 46 or not wav_bytes.startswith(b"RIFF") or wav_bytes[8:12] != b"WAVE":
         return wav_bytes
@@ -300,14 +304,26 @@ def normalize_wav_loudness(
     if sys.byteorder != "little":
         samples.byteswap()
 
-    # Compute active-speech RMS (skip near-silence samples so pauses don't distort gain)
+    # Stage 1: Lightweight 140 Hz high-pass + gentle vocal presence lift (2-4 kHz)
+    floats: list[float] = [0.0] * len(samples)
+    hp_y = 0.0
+    hp_prev_x = 0.0
+    em_prev = 0.0
+    hp_alpha = 0.92  # ~140 Hz high-pass at 11025 Hz
     sq_sum = 0.0
     active_count = 0
-    for s in samples:
-        if s > 280 or s < -280:
-            v = s / 32768.0
-            sq_sum += v * v
+    for idx, s in enumerate(samples):
+        x = s / 32768.0
+        hp_y = hp_alpha * (hp_y + x - hp_prev_x)
+        hp_prev_x = x
+        # Subtle vocal presence boost (0.28 pre-emphasis enhances consonant clarity on small speakers)
+        shaped = hp_y - 0.28 * em_prev
+        em_prev = hp_y
+        floats[idx] = shaped
+        if shaped > 0.0085 or shaped < -0.0085:
+            sq_sum += shaped * shaped
             active_count += 1
+
     if active_count < 16:
         return wav_bytes
 
@@ -316,14 +332,12 @@ def normalize_wav_loudness(
         return wav_bytes
 
     gain = min(max_gain, max(1.0, target_rms / active_rms))
-    if gain <= 1.05:
-        return wav_bytes
 
-    # Linear up to 0.82, smooth tanh soft-knee ceiling at 0.97 (zero harsh clipping)
-    knee = 0.82
-    headroom = 0.15
-    for idx, s in enumerate(samples):
-        x = (s / 32768.0) * gain
+    # Stage 2: Broadcast gain + smooth tanh soft-knee limiter (linear to 0.86, ceiling at 0.99)
+    knee = 0.86
+    headroom = 0.13
+    for idx, fval in enumerate(floats):
+        x = fval * gain
         ax = abs(x)
         if ax > knee:
             y = knee + headroom * math.tanh((ax - knee) / headroom)
