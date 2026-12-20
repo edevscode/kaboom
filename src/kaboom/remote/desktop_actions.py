@@ -31,11 +31,16 @@ import shutil
 import socket
 import string
 import subprocess
+import threading
 import time
 from typing import Callable, Iterator, Optional
 from urllib.parse import quote_plus
 import uuid
 import webbrowser
+try:
+    import winreg
+except ImportError:  # pragma: no cover
+    winreg = None  # type: ignore[assignment]
 
 import psutil
 
@@ -98,9 +103,16 @@ _APP_ALIASES: dict[str, str] = {
     "windows terminal": "terminal",
     "explorer": "explorer",
     "file explorer": "explorer",
+    "file manager": "explorer",
+    "my computer": "explorer",
+    "this pc": "explorer",
     "spotify": "spotify",
     "discord": "discord",
 }
+
+_BROWSER_PROCESS_NAMES: frozenset[str] = frozenset(
+    {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"}
+)
 
 _APP_PROCESS_NAMES: dict[str, tuple[str, ...]] = {
     "antigravity": ("antigravity ide.exe", "antigravity.exe"),
@@ -424,49 +436,69 @@ def open_application(
     app_name: str,
     new_window: bool = True,
     launch_fn: Callable[[list[str], Optional[str]], None] = _launch_detached_normal,
+    startfile_fn: Optional[Callable[[str], None]] = None,
+    key_combo_fn: Optional[Callable[[list[int]], bool]] = None,
+    catalog: Optional[list["_InstalledAppEntry"]] = None,
 ) -> DesktopActionResult:
-    """Open an allowlisted desktop application (with `--new-window` for IDEs when requested)."""
-    key = normalize_app_key(app_name)
-    if not key:
+    """Open ANY installed desktop app, Start Menu shortcut, Store app, or Windows panel on this PC."""
+    raw_query = (app_name or "").strip().strip('"\'.,!?')
+    if not raw_query:
         return DesktopActionResult(
             ok=False,
-            summary=f"I don't have '{app_name}' in my safe app list yet.",
-            detail="unrecognized app",
+            summary="Which app would you like me to open?",
+            detail="empty app name",
         )
-    exe = resolve_app_executable(key)
-    if exe is None:
+
+    sf = startfile_fn or _default_startfile
+    kc = key_combo_fn or _send_key_combo
+
+    # 1. Special Windows panels & system tools (Search Panel, Settings, File Manager, Task Manager, etc.)
+    special = _lookup_special_windows_tool(raw_query)
+    if special is not None:
+        return _launch_installed_app_entry(special, launch_fn=launch_fn, startfile_fn=sf, key_combo_fn=kc)
+
+    # 2. Core allowlisted IDEs & browsers (preserves --new-window support)
+    key = normalize_app_key(raw_query)
+    if key:
         if key == "spotify":
-            return open_website("spotify", launch_fn=launch_fn)
-        return DesktopActionResult(
-            ok=False,
-            summary=f"I couldn't find {key} installed on this PC.",
-            detail="executable not found",
-            app_canonical=key,
-        )
+            exe_sp = resolve_app_executable("spotify")
+            if exe_sp is None:
+                return open_website("spotify", launch_fn=launch_fn)
+        exe = resolve_app_executable(key)
+        if exe is not None:
+            cmd = [str(exe)]
+            if key in _IDE_APPS and new_window:
+                cmd.append("--new-window")
+            elif key in ("chrome", "edge", "firefox") and new_window:
+                cmd.append("--new-window")
+            try:
+                launch_fn(cmd, str(exe.parent))
+            except OSError as exc:
+                return DesktopActionResult(
+                    ok=False,
+                    summary=f"Couldn't launch {key} ({exc}).",
+                    detail=str(exc),
+                    app_canonical=key,
+                )
+            label = "Antigravity" if key == "antigravity" else key.title()
+            win_txt = "a new " if new_window else ""
+            return DesktopActionResult(
+                ok=True,
+                summary=f"Opened {win_txt}{label} window.",
+                resolved_path=str(exe),
+                app_canonical=key,
+            )
 
-    cmd = [str(exe)]
-    if key in _IDE_APPS and new_window:
-        cmd.append("--new-window")
-    elif key in ("chrome", "edge", "firefox") and new_window:
-        cmd.append("--new-window")
+    # 3. Universal PC App Discovery (Start Menu .lnk + Registry App Paths + Windows Get-StartApps)
+    entry = find_installed_pc_app(raw_query, catalog=catalog)
+    if entry is not None:
+        return _launch_installed_app_entry(entry, launch_fn=launch_fn, startfile_fn=sf, key_combo_fn=kc)
 
-    try:
-        launch_fn(cmd, str(exe.parent))
-    except OSError as exc:
-        return DesktopActionResult(
-            ok=False,
-            summary=f"Couldn't launch {key} ({exc}).",
-            detail=str(exc),
-            app_canonical=key,
-        )
-
-    label = "Antigravity" if key == "antigravity" else key.title()
-    win_txt = "a new " if new_window else ""
     return DesktopActionResult(
-        ok=True,
-        summary=f"Opened {win_txt}{label} window.",
-        resolved_path=str(exe),
-        app_canonical=key,
+        ok=False,
+        summary=f"I couldn't find '{raw_query}' installed on this PC.",
+        detail="installed app not found",
+        app_canonical=key or "",
     )
 
 
@@ -528,6 +560,8 @@ def open_project_folder(
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+SW_MAXIMIZE = 3
+SW_MINIMIZE = 6
 SW_RESTORE = 9
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
@@ -552,6 +586,7 @@ VK_CONTROL = 0x11
 VK_MENU = 0x12  # Alt
 VK_PRIOR = 0x21  # PageUp
 VK_NEXT = 0x22   # PageDown
+VK_LWIN = 0x5B
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_STOP = 0xB2
@@ -953,20 +988,46 @@ def switch_window(
     foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
     proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
     focus_fn: Callable[[int], bool] = focus_window,
+    browser_tab_fn: Optional[Callable[[str], Optional[DesktopActionResult]]] = None,
 ) -> DesktopActionResult:
-    """Switch foreground focus to a named app/project window or cycle to next/previous window."""
+    """Switch foreground focus to a named browser tab, app/project window, or cycle next/previous."""
     windows = _list_switchable_windows(enum_windows_fn=enum_windows_fn, proc_name_fn=proc_name_fn)
+    fg = foreground_fn()
+    fg_hwnd = fg.hwnd if fg is not None else 0
+    query = (target or "").strip().strip('"\'.,!?')
+    chosen: Optional[tuple[winapi.WindowInfo, str]] = None
+
+    if query:
+        q_norm = _norm_folder_token(query)
+        target_app_key = normalize_app_key(query)
+
+        # If target is NOT an explicit desktop browser/IDE name (e.g. "youtube", "spotify", "github", "chatgpt"),
+        # check open browser tabs across ALL Chrome/Edge/Firefox windows first!
+        explicit_app_match = bool(
+            target_app_key
+            and target_app_key != "spotify"
+            and any(_canonical_app_for_process_name(p) == target_app_key for _w, p in windows)
+        )
+        if not explicit_app_match:
+            tab_fn = browser_tab_fn
+            if tab_fn is None and enum_windows_fn is winapi.enumerate_windows:
+                tab_fn = lambda q: switch_browser_tab_by_name(
+                    q,
+                    enum_windows_fn=enum_windows_fn,
+                    proc_name_fn=proc_name_fn,
+                    focus_fn=focus_fn,
+                )
+            if tab_fn is not None:
+                tab_res = tab_fn(query)
+                if tab_res is not None and tab_res.ok:
+                    return tab_res
+
     if not windows:
         return DesktopActionResult(
             ok=False,
             summary="I couldn't find any open app windows to switch to.",
             detail="no switchable windows",
         )
-
-    fg = foreground_fn()
-    fg_hwnd = fg.hwnd if fg is not None else 0
-    query = (target or "").strip().strip('"\'.,!?')
-    chosen: Optional[tuple[winapi.WindowInfo, str]] = None
 
     if query:
         q_norm = _norm_folder_token(query)
@@ -976,6 +1037,7 @@ def switch_window(
         for idx, (win, pname) in enumerate(windows):
             canon = _canonical_app_for_process_name(pname)
             title_norm = _norm_folder_token(win.title)
+            proc_stem_norm = _norm_folder_token(Path(pname).stem) if pname else ""
             # Prefer a non-foreground window when cycling among multiple windows of the same app
             same_as_fg = 1 if win.hwnd == fg_hwnd else 0
 
@@ -983,9 +1045,9 @@ def switch_window(
             sim_pen = 0
             if target_app_key and canon == target_app_key:
                 rank = 0
-            elif q_norm and title_norm == q_norm:
+            elif q_norm and (title_norm == q_norm or (proc_stem_norm and proc_stem_norm == q_norm)):
                 rank = 0
-            elif q_norm and q_norm in title_norm:
+            elif q_norm and (q_norm in title_norm or (len(q_norm) >= 4 and proc_stem_norm and q_norm in proc_stem_norm)):
                 rank = 1
             elif len(q_norm) >= 4:
                 # Fuzzy match against title segments (e.g. "truck qa" -> "trackqa - Antigravity IDE")
@@ -994,6 +1056,8 @@ def switch_window(
                     for seg in re.split(r"[\s\-—–|:/\\]+", win.title)
                     if seg.strip()
                 ]
+                if proc_stem_norm:
+                    tokens.append(proc_stem_norm)
                 best_ratio = max((SequenceMatcher(None, q_norm, tok).ratio() for tok in tokens if tok), default=0.0)
                 if best_ratio >= 0.72:
                     rank = 2
@@ -1012,7 +1076,7 @@ def switch_window(
         if not scored:
             return DesktopActionResult(
                 ok=False,
-                summary=f"I couldn't find an open window matching '{query}'.",
+                summary=f"I couldn't find an open window or browser tab matching '{query}'.",
                 detail="target window not found",
             )
         scored.sort(key=lambda item: item[:3])
@@ -3004,4 +3068,826 @@ def control_media(
         ok=True,
         summary=f"Done! {fallback_msg[act]}",
         detail=f"layer3_vk_media vk={hex(vk)} hint={hint_low!r}",
+    )
+
+
+# --- Universal PC App / Tool Discovery (Start Menu .lnk + App Paths + Windows Get-StartApps) ---
+
+_UIA_CTRL_TABITEM = 50019
+_UIA_SELECTIONITEM_PATTERN_ID = 10010
+
+
+@dataclass(frozen=True)
+class _InstalledAppEntry:
+    """One launchable application or Windows tool discovered on this PC."""
+
+    name: str
+    launch_kind: str  # "lnk" | "exe" | "app_id" | "uri" | "key_combo"
+    target: str
+    vks: tuple[int, ...] = ()
+
+
+_SPECIAL_WINDOWS_TOOLS: dict[str, _InstalledAppEntry] = {
+    "search panel": _InstalledAppEntry("Windows Search", "key_combo", "win+s", (VK_LWIN, ord("S"))),
+    "windows search": _InstalledAppEntry("Windows Search", "key_combo", "win+s", (VK_LWIN, ord("S"))),
+    "start search": _InstalledAppEntry("Windows Search", "key_combo", "win+s", (VK_LWIN, ord("S"))),
+    "search bar": _InstalledAppEntry("Windows Search", "key_combo", "win+s", (VK_LWIN, ord("S"))),
+    "search": _InstalledAppEntry("Windows Search", "key_combo", "win+s", (VK_LWIN, ord("S"))),
+    "run dialog": _InstalledAppEntry("Run dialog", "key_combo", "win+r", (VK_LWIN, ord("R"))),
+    "settings": _InstalledAppEntry("Settings", "uri", "ms-settings:"),
+    "windows settings": _InstalledAppEntry("Settings", "uri", "ms-settings:"),
+    "pc settings": _InstalledAppEntry("Settings", "uri", "ms-settings:"),
+    "system settings": _InstalledAppEntry("Settings", "uri", "ms-settings:"),
+    "snipping tool": _InstalledAppEntry("Snipping Tool", "uri", "ms-screenclip:"),
+    "screen snip": _InstalledAppEntry("Snipping Tool", "uri", "ms-screenclip:"),
+    "camera": _InstalledAppEntry("Camera", "uri", "microsoft.windows.camera:"),
+    "clock": _InstalledAppEntry("Clock", "uri", "ms-clock:"),
+    "alarm": _InstalledAppEntry("Clock", "uri", "ms-clock:"),
+    "microsoft store": _InstalledAppEntry("Microsoft Store", "uri", "ms-windows-store:"),
+    "windows store": _InstalledAppEntry("Microsoft Store", "uri", "ms-windows-store:"),
+    "store": _InstalledAppEntry("Microsoft Store", "uri", "ms-windows-store:"),
+    "file explorer": _InstalledAppEntry("File Explorer", "exe", "explorer.exe"),
+    "file manager": _InstalledAppEntry("File Explorer", "exe", "explorer.exe"),
+    "explorer": _InstalledAppEntry("File Explorer", "exe", "explorer.exe"),
+    "my computer": _InstalledAppEntry("File Explorer", "exe", "explorer.exe"),
+    "this pc": _InstalledAppEntry("File Explorer", "exe", "explorer.exe"),
+    "task manager": _InstalledAppEntry("Task Manager", "exe", "taskmgr.exe"),
+    "control panel": _InstalledAppEntry("Control Panel", "exe", "control.exe"),
+    "calculator": _InstalledAppEntry("Calculator", "exe", "calc.exe"),
+    "calc": _InstalledAppEntry("Calculator", "exe", "calc.exe"),
+    "paint": _InstalledAppEntry("Paint", "exe", "mspaint.exe"),
+    "ms paint": _InstalledAppEntry("Paint", "exe", "mspaint.exe"),
+    "notepad": _InstalledAppEntry("Notepad", "exe", "notepad.exe"),
+    "command prompt": _InstalledAppEntry("Command Prompt", "exe", "cmd.exe"),
+    "cmd": _InstalledAppEntry("Command Prompt", "exe", "cmd.exe"),
+    "powershell": _InstalledAppEntry("PowerShell", "exe", "powershell.exe"),
+    "power shell": _InstalledAppEntry("PowerShell", "exe", "powershell.exe"),
+    "device manager": _InstalledAppEntry("Device Manager", "uri", "devmgmt.msc"),
+}
+
+_APP_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
+    "workbench": ("mysql workbench", "workbench"),
+    "mysql": ("mysql workbench",),
+    "mysql workbench": ("mysql workbench",),
+    "uipath": ("uipath studio", "uipath"),
+    "ui path": ("uipath studio", "uipath"),
+    "word": ("word", "microsoft word", "winword"),
+    "ms word": ("word", "microsoft word", "winword"),
+    "microsoft word": ("word", "microsoft word", "winword"),
+    "excel": ("excel", "microsoft excel"),
+    "ms excel": ("excel", "microsoft excel"),
+    "microsoft excel": ("excel", "microsoft excel"),
+    "powerpoint": ("powerpoint", "microsoft powerpoint", "powerpnt"),
+    "power point": ("powerpoint", "microsoft powerpoint", "powerpnt"),
+    "ms powerpoint": ("powerpoint", "microsoft powerpoint", "powerpnt"),
+    "ppt": ("powerpoint", "microsoft powerpoint", "powerpnt"),
+    "teams": ("microsoft teams", "teams"),
+    "telegram": ("telegram", "telegram desktop"),
+    "discord": ("discord",),
+    "obs": ("obs studio", "obs"),
+    "postman": ("postman",),
+    "vlc": ("vlc media player", "vlc"),
+    "steam": ("steam",),
+    "capcut": ("capcut",),
+    "docker": ("docker desktop", "docker"),
+    "xampp": ("xampp control panel", "xampp"),
+    "photoshop": ("adobe photoshop", "photoshop"),
+    "premiere": ("adobe premiere", "premiere"),
+    "blender": ("blender",),
+    "vscode": ("visual studio code", "code"),
+    "vs code": ("visual studio code", "code"),
+    "edge": ("microsoft edge", "edge"),
+    "chrome": ("google chrome", "chrome"),
+}
+
+_BLOCKED_APP_TOKENS: tuple[str, ...] = (
+    "uninstall",
+    "unins0",
+    "uninst",
+    "remove ",
+    "repair ",
+    "readme",
+    "license",
+    "release notes",
+    "documentation",
+    "manual",
+    "changelog",
+    "visit website",
+    "setup wizard",
+)
+
+_SECONDARY_APP_PENALTY_TOKENS: tuple[str, ...] = (
+    "diagnostic",
+    "cartographer",
+    "delegate",
+    "updater",
+    "helper",
+    "crash",
+    "reporter",
+    "command line",
+    "shell",
+)
+
+_INSTALLED_APPS_LOCK = threading.Lock()
+_INSTALLED_APPS_FAST_CACHE: tuple[float, list[_InstalledAppEntry]] = (0.0, [])
+_INSTALLED_APPS_FULL_CACHE: tuple[float, list[_InstalledAppEntry]] = (0.0, [])
+_INSTALLED_APPS_TTL_SEC = 120.0
+
+
+def _is_blocked_app_entry(name: str, target: str = "") -> bool:
+    low_n = (name or "").strip().lower()
+    low_t = (target or "").strip().lower()
+    if not low_n:
+        return True
+    if any(tok in low_n for tok in _BLOCKED_APP_TOKENS):
+        return True
+    if "unins" in Path(low_t).name if low_t else False:
+        return True
+    return False
+
+
+def _lookup_special_windows_tool(query: str) -> Optional[_InstalledAppEntry]:
+    low = re.sub(r"\s+", " ", (query or "").strip().lower()).strip(" .,:;!?")
+    return _SPECIAL_WINDOWS_TOOLS.get(low)
+
+
+def is_special_windows_tool(query: str) -> bool:
+    """Return True if `query` matches a built-in Windows panel or system tool (Settings, Search Panel, etc.)."""
+    return _lookup_special_windows_tool(query) is not None
+
+
+def _scan_start_menu_shortcuts() -> list[_InstalledAppEntry]:
+    roots = [
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+    ]
+    entries: list[_InstalledAppEntry] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root or not root.exists():
+            continue
+        iterator = root.rglob("*.lnk") if root.name != "Desktop" else root.glob("*.lnk")
+        try:
+            for lnk in iterator:
+                stem = lnk.stem.strip()
+                if _is_blocked_app_entry(stem, str(lnk)):
+                    continue
+                k = stem.lower()
+                if k not in seen:
+                    seen.add(k)
+                    entries.append(_InstalledAppEntry(name=stem, launch_kind="lnk", target=str(lnk)))
+        except OSError:
+            continue
+    return entries
+
+
+def _scan_registry_app_paths() -> list[_InstalledAppEntry]:
+    if winreg is None:
+        return []
+    entries: list[_InstalledAppEntry] = []
+    seen: set[str] = set()
+    subkey_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, subkey_path) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        exe_name = winreg.EnumKey(root_key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    try:
+                        with winreg.OpenKey(root_key, exe_name) as app_key:
+                            val, _ = winreg.QueryValueEx(app_key, "")
+                        exe_path = str(val or "").strip().strip('"')
+                        if not exe_path:
+                            continue
+                        stem = Path(exe_name).stem.strip()
+                        if _is_blocked_app_entry(stem, exe_path):
+                            continue
+                        if not Path(exe_path).is_file():
+                            continue
+                        k = stem.lower()
+                        if k not in seen:
+                            seen.add(k)
+                            entries.append(_InstalledAppEntry(name=stem, launch_kind="exe", target=exe_path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return entries
+
+
+def _scan_windows_start_apps() -> list[_InstalledAppEntry]:
+    ps_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    script = "Get-StartApps | ForEach-Object { ($_.Name -replace '[\\r\\n|]+',' ').Trim() + '|' + $_.AppID }"
+    b64 = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+        subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020
+    )
+    try:
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", b64],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+            creationflags=creation_flags,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    entries: list[_InstalledAppEntry] = []
+    seen: set[str] = set()
+    for line in (res.stdout or "").splitlines():
+        if "|" not in line:
+            continue
+        name, app_id = line.split("|", 1)
+        name = name.strip()
+        app_id = app_id.strip()
+        if not name or not app_id or _is_blocked_app_entry(name, app_id):
+            continue
+        k = name.lower()
+        if k not in seen:
+            seen.add(k)
+            entries.append(_InstalledAppEntry(name=name, launch_kind="app_id", target=app_id))
+    return entries
+
+
+def list_installed_pc_apps(include_start_apps: bool = True, force_refresh: bool = False) -> list[_InstalledAppEntry]:
+    """Return cached list of installed PC applications (Start Menu .lnk + App Paths + optional Get-StartApps)."""
+    global _INSTALLED_APPS_FAST_CACHE, _INSTALLED_APPS_FULL_CACHE
+    now = time.monotonic()
+    with _INSTALLED_APPS_LOCK:
+        if include_start_apps and not force_refresh and _INSTALLED_APPS_FULL_CACHE[1] and (now - _INSTALLED_APPS_FULL_CACHE[0]) < _INSTALLED_APPS_TTL_SEC:
+            return list(_INSTALLED_APPS_FULL_CACHE[1])
+        if not include_start_apps and not force_refresh and _INSTALLED_APPS_FAST_CACHE[1] and (now - _INSTALLED_APPS_FAST_CACHE[0]) < _INSTALLED_APPS_TTL_SEC:
+            return list(_INSTALLED_APPS_FAST_CACHE[1])
+
+    fast_list = _scan_start_menu_shortcuts() + _scan_registry_app_paths()
+    with _INSTALLED_APPS_LOCK:
+        _INSTALLED_APPS_FAST_CACHE = (now, fast_list)
+    if not include_start_apps:
+        return list(fast_list)
+
+    full_list = list(fast_list)
+    seen = {e.name.lower() for e in full_list}
+    for entry in _scan_windows_start_apps():
+        if entry.name.lower() not in seen:
+            seen.add(entry.name.lower())
+            full_list.append(entry)
+    with _INSTALLED_APPS_LOCK:
+        _INSTALLED_APPS_FULL_CACHE = (time.monotonic(), full_list)
+    return list(full_list)
+
+
+def _score_installed_app_candidate(query: str, entry: _InstalledAppEntry) -> Optional[tuple[int, int]]:
+    """Return `(rank, penalty)` if `entry` matches `query`, else None. Lower is better."""
+    q_low = re.sub(r"\s+", " ", (query or "").strip().lower())
+    n_low = re.sub(r"\s+", " ", (entry.name or "").strip().lower())
+    if not q_low or not n_low or _is_blocked_app_entry(entry.name, entry.target):
+        return None
+
+    queries = [q_low]
+    if q_low in _APP_QUERY_ALIASES:
+        for alt in _APP_QUERY_ALIASES[q_low]:
+            if alt not in queries:
+                queries.append(alt)
+
+    q_compact = _norm_folder_token(q_low)
+    n_compact = _norm_folder_token(n_low)
+    n_words = re.findall(r"[a-z0-9]+", n_low)
+
+    sec_penalty = 0
+    if any(tok in n_low for tok in _SECONDARY_APP_PENALTY_TOKENS) and not any(tok in q_low for tok in _SECONDARY_APP_PENALTY_TOKENS):
+        sec_penalty += 500
+    if "studio" in n_low:
+        sec_penalty -= 40  # Prefer main Studio app (e.g. UiPath Studio / OBS Studio) over helpers
+
+    for q_idx, cand_q in enumerate(queries):
+        cand_compact = _norm_folder_token(cand_q)
+        cand_words = re.findall(r"[a-z0-9]+", cand_q)
+        if not cand_compact:
+            continue
+        if n_low == cand_q or n_compact == cand_compact:
+            return (0, q_idx * 10 + sec_penalty)
+        if len(cand_q) >= 3 and re.search(rf"\b{re.escape(cand_q)}\b", n_low):
+            return (1, q_idx * 10 + len(n_low) + sec_penalty)
+        if len(cand_words) >= 1 and all(any(nw == cw or (len(cw) >= 4 and nw.startswith(cw)) for nw in n_words) for cw in cand_words):
+            return (2, q_idx * 10 + len(n_low) + sec_penalty)
+        if len(cand_compact) >= 4 and cand_compact in n_compact:
+            return (3, q_idx * 10 + len(n_low) + sec_penalty)
+
+    if len(q_compact) >= 5:
+        ratio = SequenceMatcher(None, q_compact, n_compact).ratio()
+        if ratio >= 0.84:
+            return (4, int((1.0 - ratio) * 1000) + sec_penalty)
+        for nw in n_words:
+            if len(nw) >= 5 and SequenceMatcher(None, q_compact, nw).ratio() >= 0.88:
+                return (4, 150 + len(n_low) + sec_penalty)
+    return None
+
+
+def find_installed_pc_app(
+    query: str,
+    catalog: Optional[list[_InstalledAppEntry]] = None,
+) -> Optional[_InstalledAppEntry]:
+    """Find ANY installed Windows app or system tool matching `query` (Start Menu, App Paths, StartApps)."""
+    raw = (query or "").strip().strip('"\'.,!?')
+    if not raw:
+        return None
+    special = _lookup_special_windows_tool(raw)
+    if special is not None:
+        return special
+
+    def _pick_best(entries: list[_InstalledAppEntry]) -> Optional[_InstalledAppEntry]:
+        best_score: Optional[tuple[int, int]] = None
+        best_entry: Optional[_InstalledAppEntry] = None
+        for entry in entries:
+            sc = _score_installed_app_candidate(raw, entry)
+            if sc is not None and (best_score is None or sc < best_score):
+                best_score = sc
+                best_entry = entry
+        return best_entry
+
+    if catalog is not None:
+        return _pick_best(catalog)
+
+    # Fast path (~15ms): Start Menu .lnk + Registry App Paths
+    fast_hit = _pick_best(list_installed_pc_apps(include_start_apps=False))
+    if fast_hit is not None:
+        return fast_hit
+
+    # Full path (cached 120s): includes all UWP / MSIX / Store StartApps
+    return _pick_best(list_installed_pc_apps(include_start_apps=True))
+
+
+def _default_startfile(target: str) -> None:
+    os.startfile(target)  # type: ignore[attr-defined]
+
+
+def _launch_installed_app_entry(
+    entry: _InstalledAppEntry,
+    launch_fn: Callable[[list[str], Optional[str]], None] = _launch_detached_normal,
+    startfile_fn: Callable[[str], None] = _default_startfile,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+) -> DesktopActionResult:
+    try:
+        if entry.launch_kind == "key_combo":
+            ok = key_combo_fn(list(entry.vks))
+            if not ok:
+                return DesktopActionResult(
+                    ok=False,
+                    summary=f"Couldn't open {entry.name} right now (is the PC locked?).",
+                    detail=f"key_combo failed target={entry.target}",
+                )
+        elif entry.launch_kind in ("uri", "lnk"):
+            startfile_fn(entry.target)
+        elif entry.launch_kind == "app_id":
+            launch_fn(["explorer.exe", f"shell:AppsFolder\\{entry.target}"], None)
+        else:
+            p = Path(entry.target)
+            cwd = str(p.parent) if p.is_absolute() and p.parent.exists() else None
+            launch_fn([entry.target], cwd)
+    except OSError as exc:
+        return DesktopActionResult(
+            ok=False,
+            summary=f"Couldn't open {entry.name} ({exc}).",
+            detail=str(exc),
+            resolved_path=entry.target,
+        )
+
+    canon = normalize_app_key(entry.name) or re.sub(r"[^a-z0-9]+", "_", entry.name.lower()).strip("_")
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Opened {entry.name}.",
+        detail=f"kind={entry.launch_kind} target={entry.target}",
+        resolved_path=entry.target,
+        app_canonical=canon,
+    )
+
+
+# --- Universal Smart Close ("close") & Maximize / Minimize / Restore Window ---
+
+def smart_close_active(
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    post_close_fn: Callable[[int], bool] = _default_post_close,
+) -> DesktopActionResult:
+    """Universal 'close' command: closes active browser tab (or window if last tab) or active desktop app."""
+    fg = foreground_fn()
+    if fg is None or not fg.hwnd or fg.pid == os.getpid() or not (fg.title or "").strip():
+        return DesktopActionResult(
+            ok=False,
+            summary="There is no active window open to close right now.",
+            detail="no foreground window",
+        )
+
+    pname = proc_name_fn(fg.pid)
+    cls = fg.class_name or ""
+    if cls in winapi.SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES or (
+        pname in _PROTECTED_CLOSE_PROCESSES and not (pname == "explorer.exe" and cls == "CabinetWClass")
+    ):
+        return DesktopActionResult(
+            ok=False,
+            summary="I won't close the Windows desktop or taskbar.",
+            detail=f"protected shell hwnd={fg.hwnd}",
+        )
+
+    canon = _canonical_app_for_process_name(pname)
+    label = _human_foreground_label(canon, pname, fg.title)
+
+    # For browsers (Chrome, Edge, Firefox, Brave, Opera): Ctrl+W closes the active tab
+    # AND automatically closes the browser window when it's the last tab!
+    if pname in _BROWSER_PROCESS_NAMES:
+        if not key_combo_fn([VK_CONTROL, ord("W")]):
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Couldn't close the active {label} tab (is the PC locked?).",
+                detail="sendinput ctrl+w failed",
+                app_canonical=canon,
+            )
+        return DesktopActionResult(
+            ok=True,
+            summary=f"Done! Closed the active {label} tab.",
+            detail=f"smart_close_tab hwnd={fg.hwnd} proc={pname}",
+            app_canonical=canon,
+        )
+
+    # For all desktop apps (Antigravity, Word, Excel, Notepad, File Explorer, Settings, Telegram, etc.):
+    # send graceful WM_CLOSE so unsaved-work prompts still protect open files.
+    if not post_close_fn(fg.hwnd):
+        return DesktopActionResult(
+            ok=False,
+            summary=f"Couldn't send a close request to {label}.",
+            detail=f"wm_close failed hwnd={fg.hwnd}",
+            app_canonical=canon,
+        )
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Closed {label}.",
+        detail=f"smart_close_window hwnd={fg.hwnd} proc={pname}",
+        app_canonical=canon,
+    )
+
+
+def _default_show_window(hwnd: int, cmd: int) -> bool:
+    return bool(_user32.ShowWindow(hwnd, int(cmd)))
+
+
+def control_window_state(
+    state: str = "maximize",
+    target: str = "",
+    enum_windows_fn: Callable[[], list[winapi.WindowInfo]] = winapi.enumerate_windows,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    show_window_fn: Callable[[int, int], bool] = _default_show_window,
+    focus_fn: Callable[[int], bool] = focus_window,
+) -> DesktopActionResult:
+    """Maximize, minimize, or restore the active foreground window (or a named open app window)."""
+    mode = (state or "maximize").strip().lower()
+    if mode not in ("maximize", "minimize", "restore"):
+        mode = "maximize"
+
+    sw_cmd = {
+        "maximize": SW_MAXIMIZE,
+        "minimize": SW_MINIMIZE,
+        "restore": SW_RESTORE,
+    }[mode]
+
+    target_win: Optional[winapi.WindowInfo] = None
+    target_pname = ""
+    clean_target = (target or "").strip().strip('"\'.,!?')
+
+    if clean_target:
+        windows = _list_switchable_windows(enum_windows_fn=enum_windows_fn, proc_name_fn=proc_name_fn)
+        q_norm = _norm_folder_token(clean_target)
+        app_key = normalize_app_key(clean_target)
+        for win, pname in windows:
+            canon = _canonical_app_for_process_name(pname)
+            stem_norm = _norm_folder_token(Path(pname).stem) if pname else ""
+            if (
+                (app_key and canon == app_key)
+                or (q_norm and q_norm in _norm_folder_token(win.title))
+                or (len(q_norm) >= 3 and stem_norm and q_norm in stem_norm)
+            ):
+                target_win = win
+                target_pname = pname
+                break
+        if target_win is None:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"I couldn't find an open '{clean_target}' window to {mode}.",
+                detail="window_state target not found",
+            )
+    else:
+        fg = foreground_fn()
+        if fg is None or not fg.hwnd or fg.pid == os.getpid() or not (fg.title or "").strip():
+            return DesktopActionResult(
+                ok=False,
+                summary=f"There is no active window focused to {mode}.",
+                detail="no foreground window",
+            )
+        pname = proc_name_fn(fg.pid)
+        cls = fg.class_name or ""
+        if cls in winapi.SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES or (
+            pname in _PROTECTED_CLOSE_PROCESSES and not (pname == "explorer.exe" and cls == "CabinetWClass")
+        ):
+            return DesktopActionResult(
+                ok=False,
+                summary=f"I won't {mode} the Windows desktop or taskbar.",
+                detail=f"protected shell hwnd={fg.hwnd}",
+            )
+        target_win = fg
+        target_pname = pname
+
+    canon = _canonical_app_for_process_name(target_pname)
+    label = _human_foreground_label(canon, target_pname, target_win.title)
+
+    show_window_fn(target_win.hwnd, sw_cmd)
+    if mode in ("maximize", "restore") and clean_target:
+        focus_fn(target_win.hwnd)
+
+    past = {"maximize": "Maximized", "minimize": "Minimized", "restore": "Restored"}[mode]
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! {past} {label}.",
+        detail=f"window_state={mode} hwnd={target_win.hwnd} proc={target_pname}",
+        app_canonical=canon,
+    )
+
+
+# --- Smart Browser Tab Switching by Name (UIA Top Tab Strip + SelectionItemPattern) ---
+
+_BROWSER_TAB_SITE_CLUES: dict[str, tuple[str, ...]] = {
+    "spotify": ("spotify", " • ", "audio playing"),
+    "github": ("github", "your repositories", "pull requests"),
+    "onlinejobs": ("onlinejobs", "olj"),
+    "onlinejobs.ph": ("onlinejobs", "olj"),
+    "online jobs": ("onlinejobs", "olj"),
+    "olj": ("onlinejobs", "olj"),
+    "youtube": ("youtube",),
+    "yt": ("youtube",),
+    "tiktok": ("tiktok",),
+    "tik tok": ("tiktok",),
+    "facebook": ("facebook",),
+    "fb": ("facebook",),
+    "gmail": ("gmail", "inbox"),
+    "chatgpt": ("chatgpt",),
+    "chat gpt": ("chatgpt",),
+    "jobstreet": ("jobstreet",),
+    "shopee": ("shopee",),
+    "lazada": ("lazada",),
+}
+
+
+def _score_browser_tab_match(target: str, tab_name: str) -> Optional[int]:
+    """Score how well a browser tab title matches `target` (lower is better; None = no match)."""
+    q_low = re.sub(r"\s+", " ", (target or "").strip().lower()).strip(" .,:;!?")
+    t_low = re.sub(r"\s+", " ", (tab_name or "").strip().lower())
+    if not q_low or not t_low:
+        return None
+    q_norm = _norm_folder_token(q_low)
+    t_norm = _norm_folder_token(t_low)
+
+    if t_low == q_low or (q_norm and t_norm == q_norm):
+        return 0
+    if len(q_low) >= 2 and re.search(rf"\b{re.escape(q_low)}\b", t_low):
+        return 10
+    if len(q_norm) >= 3 and q_norm in t_norm:
+        return 20
+
+    # Dynamic-title site clues (e.g. Spotify shows "Song • Artist - Audio playing"; GitHub shows "Your Repositories")
+    clues = _BROWSER_TAB_SITE_CLUES.get(q_low) or _BROWSER_TAB_SITE_CLUES.get(q_norm)
+    if clues:
+        for idx, clue in enumerate(clues):
+            if clue in t_low:
+                return 30 + idx * 10
+
+    if len(q_norm) >= 4:
+        tokens = [_norm_folder_token(seg) for seg in re.split(r"[\s\-—–|:/\\.•]+", tab_name) if seg.strip()]
+        best = max((SequenceMatcher(None, q_norm, tok).ratio() for tok in tokens if tok), default=0.0)
+        if best >= 0.78:
+            return 60 + int((1.0 - best) * 100)
+    return None
+
+
+def _select_uia_tab_item(elem: ctypes.c_void_p, hwnd: int, rect: tuple[int, int, int, int]) -> bool:
+    """Activate a Chrome/Edge UIA TabItem via SelectionItemPattern::Select (vt[3]) or Invoke/click fallback."""
+    pat = ctypes.c_void_p()
+    hr = int(
+        _uia_vt(elem, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+            elem, _UIA_SELECTIONITEM_PATTERN_ID, ctypes.byref(pat)
+        )
+    )
+    if hr >= 0 and pat.value:
+        try:
+            # IUIAutomationSelectionItemPattern::Select = vt[3]
+            hr_sel = int(_uia_vt(pat, 3, ctypes.c_long)(pat))
+            if hr_sel >= 0:
+                return True
+        finally:
+            _uia_release(pat)
+
+    return _invoke_uia_button(elem, hwnd, rect)
+
+
+def _list_browser_top_strip_tabs_uia(hwnd: int) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Enumerate visible top-strip browser TabItems inside `hwnd` via UIA (excludes page content role=tab)."""
+    if not hwnd:
+        return []
+    win_rect = wintypes.RECT()
+    has_win_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(win_rect)))
+    tabs: list[tuple[str, tuple[int, int, int, int]]] = []
+    with _uia_session() as uia:
+        if uia is None:
+            return []
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return []
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        try:
+            hr_c = int(
+                _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia,
+                    _UIA_CONTROL_TYPE_PROPERTY_ID,
+                    _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_TABITEM)),
+                    ctypes.byref(cond),
+                )
+            )
+            if hr_c < 0 or not cond.value:
+                return []
+            hr_a = int(
+                _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                )
+            )
+            if hr_a < 0 or not arr.value:
+                return []
+            length = ctypes.c_int(0)
+            _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+            for idx in range(min(120, max(0, int(length.value)))):
+                item = ctypes.c_void_p()
+                _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    arr, idx, ctypes.byref(item)
+                )
+                if not item.value:
+                    continue
+                try:
+                    nm = _uia_read_bstr_prop(item, 23)
+                    if not nm:
+                        continue
+                    rect = wintypes.RECT()
+                    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+                    if hr_r < 0:
+                        continue
+                    if (int(rect.right) - int(rect.left)) < 10:
+                        continue
+                    # Strict top tab-strip filter: exclude in-page web <div role="tab"> chips!
+                    if has_win_rect and int(rect.top) > int(win_rect.top) + 95:
+                        continue
+                    tabs.append((nm, (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))))
+                finally:
+                    _uia_release(item)
+        finally:
+            _uia_release(arr)
+            _uia_release(cond)
+            _uia_release(root)
+    return tabs
+
+
+def _select_browser_tab_by_index_uia(hwnd: int, target_tab_name: str) -> bool:
+    """Locate and activate the top-strip TabItem matching `target_tab_name` inside `hwnd`."""
+    if not hwnd or not target_tab_name:
+        return False
+    win_rect = wintypes.RECT()
+    has_win_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(win_rect)))
+    with _uia_session() as uia:
+        if uia is None:
+            return False
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return False
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        try:
+            hr_c = int(
+                _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia,
+                    _UIA_CONTROL_TYPE_PROPERTY_ID,
+                    _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_TABITEM)),
+                    ctypes.byref(cond),
+                )
+            )
+            if hr_c < 0 or not cond.value:
+                return False
+            hr_a = int(
+                _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                )
+            )
+            if hr_a < 0 or not arr.value:
+                return False
+            length = ctypes.c_int(0)
+            _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+            for idx in range(min(120, max(0, int(length.value)))):
+                item = ctypes.c_void_p()
+                _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    arr, idx, ctypes.byref(item)
+                )
+                if not item.value:
+                    continue
+                try:
+                    nm = _uia_read_bstr_prop(item, 23)
+                    if nm != target_tab_name:
+                        continue
+                    rect = wintypes.RECT()
+                    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+                    if hr_r < 0:
+                        continue
+                    if has_win_rect and int(rect.top) > int(win_rect.top) + 95:
+                        continue
+                    return _select_uia_tab_item(
+                        item, hwnd, (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                    )
+                finally:
+                    _uia_release(item)
+        finally:
+            _uia_release(arr)
+            _uia_release(cond)
+            _uia_release(root)
+    return False
+
+
+def switch_browser_tab_by_name(
+    target: str,
+    enum_windows_fn: Callable[[], list[winapi.WindowInfo]] = winapi.enumerate_windows,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    focus_fn: Callable[[int], bool] = focus_window,
+    list_tabs_fn: Callable[[int], list[tuple[str, tuple[int, int, int, int]]]] = _list_browser_top_strip_tabs_uia,
+    select_tab_fn: Callable[[int, str], bool] = _select_browser_tab_by_index_uia,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Optional[DesktopActionResult]:
+    """Find and switch directly to any open browser tab matching `target` (no tab counting needed!)."""
+    query = (target or "").strip().strip('"\'.,!?')
+    if not query:
+        return None
+
+    my_pid = os.getpid()
+    browser_wins: list[tuple[winapi.WindowInfo, str]] = []
+    for w in enum_windows_fn():
+        if w.pid == my_pid or not w.is_visible or not (w.title or "").strip():
+            continue
+        pname = proc_name_fn(w.pid)
+        if pname in _BROWSER_PROCESS_NAMES:
+            browser_wins.append((w, pname))
+
+    if not browser_wins:
+        return None
+
+    best_score: Optional[tuple[int, int]] = None
+    best_pick: Optional[tuple[winapi.WindowInfo, str, str]] = None
+    order = 0
+    for win, pname in browser_wins:
+        for tab_name, _rect in list_tabs_fn(win.hwnd):
+            sc = _score_browser_tab_match(query, tab_name)
+            if sc is not None:
+                cand_key = (sc, order)
+                if best_score is None or cand_key < best_score:
+                    best_score = cand_key
+                    best_pick = (win, pname, tab_name)
+            order += 1
+
+    if best_pick is None:
+        return None
+
+    win, pname, tab_name = best_pick
+    focus_fn(win.hwnd)
+    sleep_fn(0.08)
+    ok_sel = select_tab_fn(win.hwnd, tab_name)
+    canon = _canonical_app_for_process_name(pname) or "chrome"
+    short_tab = tab_name[:42].rstrip() + ("..." if len(tab_name) > 42 else "")
+    if not ok_sel:
+        return DesktopActionResult(
+            ok=False,
+            summary=f"I found the {short_tab} tab, but couldn't switch to it.",
+            detail=f"browser_tab_select_failed hwnd={win.hwnd} tab={tab_name!r}",
+            app_canonical=canon,
+        )
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Switched to {short_tab}.",
+        detail=f"browser_tab hwnd={win.hwnd} tab={tab_name!r}",
+        app_canonical=canon,
     )

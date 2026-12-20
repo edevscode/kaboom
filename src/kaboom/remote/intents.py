@@ -273,14 +273,15 @@ class RuleBasedIntentParser:
     def build_whisper_prompt_hint(self, extra_folder_names: Optional[list[str]] = None) -> str:
         """Hint prompt for Whisper with core workflow keywords plus dynamic PC folder names."""
         base = (
-            f"{self.assistant_name}, open website, YouTube, Spotify, TikTok, onlinejobs.ph, GitHub, "
-            "play, pause, next song, switch window, switch tab, switch to tab 1, switch to tab 2, "
-            "close tab, close window, open Antigravity, open project folder, open chat panel, "
-            "type this prompt, that's all, Wake Up, Rest Well, Confirm, Cancel, Status"
+            f"{self.assistant_name}, close, maximize, minimize, open settings, open search panel, "
+            "open Word, open Excel, open Workbench, open UiPath, open Telegram, open Discord, "
+            "open File Manager, open YouTube, open Spotify, open onlinejobs.ph, play, pause, next song, "
+            "switch to YouTube, switch to Spotify, switch to Antigravity, switch window, switch tab, "
+            "open project folder, open chat panel, type this prompt, that's all, Wake Up, Rest Well, Confirm, Cancel, Status"
         )
         if extra_folder_names:
             extras: list[str] = []
-            budget = 420 - len(base)
+            budget = 520 - len(base)
             for name in extra_folder_names:
                 clean = (name or "").strip()
                 if not clean:

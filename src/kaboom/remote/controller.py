@@ -25,12 +25,14 @@ from kaboom.remote.desktop_actions import (
     close_current_tab,
     close_current_window,
     control_media,
+    control_window_state,
     list_available_project_folder_names,
     open_ai_chat_panel,
     open_application,
     open_project_folder,
     open_website,
     send_prompt_to_ai_chat,
+    smart_close_active,
     switch_tab,
     switch_window,
 )
@@ -196,6 +198,8 @@ class KaboomRemoteController:
         open_app_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_website_fn: Optional[Callable[..., DesktopActionResult]] = None,
         control_media_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        smart_close_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        window_state_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_project_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_chat_fn: Optional[Callable[..., DesktopActionResult]] = None,
         close_window_fn: Optional[Callable[..., DesktopActionResult]] = None,
@@ -223,6 +227,8 @@ class KaboomRemoteController:
         self._open_app_fn: Callable[..., DesktopActionResult] = open_app_fn or open_application
         self._open_website_fn: Callable[..., DesktopActionResult] = open_website_fn or open_website
         self._control_media_fn: Callable[..., DesktopActionResult] = control_media_fn or control_media
+        self._smart_close_fn: Callable[..., DesktopActionResult] = smart_close_fn or smart_close_active
+        self._window_state_fn: Callable[..., DesktopActionResult] = window_state_fn or control_window_state
         self._open_project_fn: Callable[..., DesktopActionResult] = open_project_fn or open_project_folder
         self._open_chat_fn: Callable[..., DesktopActionResult] = open_chat_fn or open_ai_chat_panel
         self._close_window_fn: Callable[..., DesktopActionResult] = close_window_fn or close_current_window
@@ -679,6 +685,32 @@ class KaboomRemoteController:
             )
             return res
 
+        if action == "smart_close":
+            res = self._smart_close_fn()
+            self.logger.info(
+                "HUD desktop action smart_close: ok=%s, detail=%s, summary=%s",
+                res.ok,
+                res.detail,
+                res.summary,
+            )
+            if res.ok:
+                self._assistant.note_action_context(chat_panel_open=False)
+            return res
+
+        if action == "window_state":
+            st = str(params.get("state") or "maximize").strip().lower()
+            tgt = str(params.get("target") or "").strip()
+            res = self._window_state_fn(state=st, target=tgt)
+            self.logger.info(
+                "HUD desktop action window_state: ok=%s, state=%s, target=%r, detail=%s, summary=%s",
+                res.ok,
+                st,
+                tgt,
+                res.detail,
+                res.summary,
+            )
+            return res
+
         if action == "close_tab":
             return self._close_tab_fn(
                 fallback_app=self._assistant.memory.last_app or "antigravity",
@@ -726,6 +758,8 @@ class KaboomRemoteController:
         if not res.ok:
             return res.summary
         if action == "open_app":
+            if res.summary and res.summary.lower().startswith("done!"):
+                return res.summary
             app_key = res.app_canonical or str(params.get("app") or "antigravity")
             label = "Antigravity" if app_key == "antigravity" else app_key.title()
             return f"Done! {label} is open. What's next?"
@@ -737,6 +771,8 @@ class KaboomRemoteController:
         if action in (
             "open_chat_panel",
             "close_window",
+            "smart_close",
+            "window_state",
             "switch_window",
             "switch_tab",
             "close_tab",
@@ -834,6 +870,8 @@ class KaboomRemoteController:
             "open_app",
             "open_website",
             "media_control",
+            "smart_close",
+            "window_state",
             "open_project",
             "open_chat_panel",
             "close_window",
@@ -1042,6 +1080,8 @@ class KaboomRemoteController:
             "open_app",
             "open_website",
             "media_control",
+            "smart_close",
+            "window_state",
             "open_project",
             "open_chat_panel",
             "close_window",
@@ -2257,6 +2297,8 @@ class KaboomRemoteController:
             "open_app",
             "open_website",
             "media_control",
+            "smart_close",
+            "window_state",
             "open_project",
             "open_chat_panel",
             "close_window",

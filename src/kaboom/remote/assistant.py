@@ -24,8 +24,10 @@ from urllib.parse import urlparse
 
 from kaboom.remote.config import DEFAULT_LLM_MODEL, redact_token
 from kaboom.remote.desktop_actions import (
+    find_installed_pc_app,
     find_project_folder,
     is_known_website_name,
+    is_special_windows_tool,
     normalize_app_key,
 )
 from kaboom.remote.intents import RuleBasedIntentParser, _detect_visual_modifier, strip_assistant_prefix
@@ -38,6 +40,8 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "open_app",
         "open_website",
         "media_control",
+        "smart_close",
+        "window_state",
         "open_project",
         "open_chat_panel",
         "close_window",
@@ -200,6 +204,44 @@ _PROMPT_TRAILING_DONE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Universal single-word close ("close", "close it", "close this", "isara", "paki close")
+_SMART_CLOSE_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:close|closed|isara|sara)(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:it|this|that|yan|to))?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Window maximize / minimize / restore patterns (strictly full-utterance anchored for Standby safety)
+_WINDOW_STATE_GENERIC_NOUNS: frozenset[str] = frozenset(
+    {"window", "this", "it", "that", "screen", "app", "current", "active", "current window", "active window"}
+)
+_WINDOW_MAXIMIZE_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:maximize|maximise|full\s*screen|palakihin)"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:the|this|my|current|active|yung))?"
+    r"(?:[\s,]+([a-zA-Z0-9][a-zA-Z0-9\s\-]{0,28}?))?"
+    r"(?:[\s,]+(?:window|app))?(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_WINDOW_MINIMIZE_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:minimize|minimise|hide\s+(?:the\s+|this\s+|current\s+)?window|paliitin)"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:the|this|my|current|active|yung))?"
+    r"(?:[\s,]+([a-zA-Z0-9][a-zA-Z0-9\s\-]{0,28}?))?"
+    r"(?:[\s,]+(?:window|app))?(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_WINDOW_RESTORE_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:restore\s+(?:the\s+|this\s+|current\s+)?window|unmaximize|unmaximise|normal\s+size)"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
 # Close current window patterns ("close current window", "close this window", "close antigravity window")
 _CLOSE_WINDOW_RE = re.compile(
     r"\b(?:close|isara|sara|exit)\b\s+(?:the\s+|this\s+|my\s+)?(?:(current|active|focused|this)\s+)?"
@@ -258,7 +300,7 @@ _SWITCH_WINDOW_CYCLE_RE = re.compile(
 )
 _SWITCH_WINDOW_TARGET_RE = re.compile(
     r"\b(?:switch(?:ed)?(?:\s+window)?\s+to|go\s+to|focus(?:\s+on)?|lipat\s+sa)\s+(?:the\s+|my\s+)?"
-    r"([a-zA-Z0-9][a-zA-Z0-9_\-\s]{0,44}?)(?:\s+(?:window|app))?[\s,.!?]*$",
+    r"([a-zA-Z0-9][a-zA-Z0-9._\-\s]{0,44}?)(?:\s+(?:window|app|tab))?[\s,.!?]*$",
     re.IGNORECASE,
 )
 _SWITCH_BARE_APP_RE = re.compile(
@@ -347,8 +389,22 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("close current tab", "close_tab", {}),
     ("close window", "close_window", {"app": ""}),
     ("close current window", "close_window", {"app": ""}),
+    ("maximize window", "window_state", {"state": "maximize", "target": ""}),
+    ("minimize window", "window_state", {"state": "minimize", "target": ""}),
     ("open antigravity", "open_app", {"app": "antigravity", "new_window": True}),
     ("open chrome", "open_app", {"app": "chrome", "new_window": True}),
+    ("open edge", "open_app", {"app": "edge", "new_window": True}),
+    ("open settings", "open_app", {"app": "settings", "new_window": False}),
+    ("open search panel", "open_app", {"app": "search panel", "new_window": False}),
+    ("open file manager", "open_app", {"app": "file manager", "new_window": False}),
+    ("open file explorer", "open_app", {"app": "file explorer", "new_window": False}),
+    ("open notepad", "open_app", {"app": "notepad", "new_window": False}),
+    ("open word", "open_app", {"app": "word", "new_window": False}),
+    ("open excel", "open_app", {"app": "excel", "new_window": False}),
+    ("open workbench", "open_app", {"app": "workbench", "new_window": False}),
+    ("open uipath", "open_app", {"app": "uipath", "new_window": False}),
+    ("open telegram", "open_app", {"app": "telegram", "new_window": False}),
+    ("open discord", "open_app", {"app": "discord", "new_window": False}),
     ("open youtube", "open_website", {"query": "youtube", "force_search": False}),
     ("open spotify", "open_website", {"query": "spotify", "force_search": False}),
     ("open tiktok", "open_website", {"query": "tiktok", "force_search": False}),
@@ -365,6 +421,9 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("previous song", "media_control", {"action": "previous", "target": "song"}),
     ("switch to chrome", "switch_window", {"target": "chrome", "direction": "next"}),
     ("switch to antigravity", "switch_window", {"target": "antigravity", "direction": "next"}),
+    ("switch to youtube", "switch_window", {"target": "youtube", "direction": "next"}),
+    ("switch to spotify", "switch_window", {"target": "spotify", "direction": "next"}),
+    ("switch to github", "switch_window", {"target": "github", "direction": "next"}),
     ("open chat panel", "open_chat_panel", {"app": "antigravity"}),
     ("open ai chat panel", "open_chat_panel", {"app": "antigravity"}),
     ("type this prompt", "await_prompt", {}),
@@ -390,6 +449,13 @@ def _match_fuzzy_safe_command(clean_body: str) -> Optional[tuple[str, dict[str, 
         p_words = phrase.split()
         if abs(len(words) - len(p_words)) > 2:
             continue
+        # Prevent shared verb prefix ("open ", "switch to ", "play ", "pause ") from inflating short filler words like "open up"
+        if words[0] == p_words[0] and words[0] in ("open", "play", "pause", "close") and len(words) >= 2 and len(p_words) >= 2:
+            if words[1] in _NON_WEBSITE_OPEN_WORDS:
+                continue
+            tail_ratio = SequenceMatcher(None, " ".join(words[1:]), " ".join(p_words[1:])).ratio()
+            if tail_ratio < 0.72:
+                continue
         ratio = SequenceMatcher(None, norm, phrase).ratio()
         if ratio > best_score:
             best_score = ratio
@@ -509,13 +575,19 @@ def _is_safe_bare_website_candidate(cand: str, article: str = "") -> bool:
     return True
 
 
-# Application launch patterns (includes phonetic Whisper spellings of Antigravity; Spotify routes to Chrome web!)
+# Application launch patterns (includes phonetic Whisper spellings of Antigravity + common PC tools; Spotify routes to Chrome!)
 _OPEN_APP_RE = re.compile(
     r"\b(?:open|launch|start|buksan)\b\s+(?:up\s+)?(?:(a|an|another|new|the)\s+)?"
     r"(antigravity(?:\s+ide)?|anti[\s\-]?gravity|entigravity|enti[\s\-]?gravity|auntie\s+gravity|and\s+gravity|"
     r"vs\s*code|vscode|visual\s+studio\s+code|cursor|windsurf|"
     r"google\s+chrome|chrome|microsoft\s+edge|edge|firefox|notepad|windows\s+terminal|terminal|"
-    r"file\s+explorer|explorer|discord)\b(?:\s+window)?",
+    r"file\s+explorer|file\s+manager|explorer|discord|telegram|"
+    r"microsoft\s+word|ms\s+word|word|microsoft\s+excel|ms\s+excel|excel|"
+    r"microsoft\s+powerpoint|ms\s+powerpoint|powerpoint|power\s+point|"
+    r"mysql\s+workbench|workbench|uipath(?:\s+studio|\s+assistant)?|ui\s+path|"
+    r"search\s+panel|windows\s+search|windows\s+settings|settings|"
+    r"task\s+manager|control\s+panel|calculator|calc|paint|snipping\s+tool|"
+    r"command\s+prompt|cmd|powershell|power\s+shell|microsoft\s+teams|teams)\b(?:\s+window)?",
     re.IGNORECASE,
 )
 
@@ -744,6 +816,7 @@ class DeeDeeAssistant:
         strict_keywords: bool = False,
         multi_chunk_prompt: bool = False,
         folder_exists_fn: Optional[Callable[[str], bool]] = None,
+        installed_app_exists_fn: Optional[Callable[[str], bool]] = None,
     ) -> AssistantTurnResult:
         """Interpret a user utterance and return both a spoken reply and an allowlisted action.
 
@@ -1221,6 +1294,60 @@ class DeeDeeAssistant:
                     awake=not strict_keywords,
                 )
 
+        #    4c-4. Universal Smart Close ("close", "close it", "close this", "isara")
+        if _SMART_CLOSE_RE.match(clean_body):
+            reply = f"Okay{who}, closing it now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="smart_close",
+                params={},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        #    4c-5. Window Maximize / Minimize / Restore ("maximize", "minimize", "maximize chrome", "restore window")
+        app_checker = installed_app_exists_fn or (lambda q: find_installed_pc_app(q) is not None)
+        for state_name, pat in (
+            ("maximize", _WINDOW_MAXIMIZE_RE),
+            ("minimize", _WINDOW_MINIMIZE_RE),
+        ):
+            m_ws = pat.match(clean_body)
+            if m_ws:
+                raw_tgt = (m_ws.group(1) or "").strip(" .,:;!?")
+                tgt_low = raw_tgt.lower()
+                valid_tgt = ""
+                allowed = False
+                if not raw_tgt or tgt_low in _WINDOW_STATE_GENERIC_NOUNS:
+                    allowed = True
+                    valid_tgt = ""
+                elif normalize_app_key(raw_tgt) is not None or app_checker(raw_tgt):
+                    allowed = True
+                    valid_tgt = raw_tgt
+                if allowed:
+                    verb_ing = "maximizing" if state_name == "maximize" else "minimizing"
+                    label_tgt = valid_tgt if valid_tgt else "the window"
+                    reply = f"Okay{who}, {verb_ing} {label_tgt} now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="window_state",
+                        params={"state": state_name, "target": valid_tgt},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+
+        if _WINDOW_RESTORE_RE.match(clean_body):
+            reply = f"Okay{who}, restoring the window now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="window_state",
+                params={"state": "restore", "target": ""},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
         #    4d. Close current tab ("close tab", "close current tab")
         if _CLOSE_TAB_RE.search(clean_body):
             reply = f"Okay{who}, closing the current tab now."
@@ -1350,13 +1477,13 @@ class DeeDeeAssistant:
                     awake=not strict_keywords,
                 )
 
-        #    4f. Open Application ("open Antigravity", "open another Antigravity window", etc.)
+        #    4f. Open Application ("open Antigravity", "open Word", "open Workbench", "open Settings", "open Search Panel", etc.)
         m_app = _OPEN_APP_RE.search(clean_body)
         if m_app:
             modifier_word = (m_app.group(1) or "").lower()
-            raw_app = m_app.group(2)
+            raw_app = m_app.group(2).strip(" .,:;!?")
             canon = normalize_app_key(raw_app)
-            if canon:
+            if canon in ("antigravity", "vscode", "cursor", "windsurf", "chrome", "edge", "firefox"):
                 new_win = modifier_word in ("another", "new", "a", "an", "the", "")
                 label = "Antigravity" if canon == "antigravity" else canon.title()
                 win_phrase = "another " if modifier_word == "another" else "a new "
@@ -1369,17 +1496,42 @@ class DeeDeeAssistant:
                     show_live=visual_mod,
                     awake=not strict_keywords,
                 )
+            label = raw_app.title() if raw_app.islower() else raw_app
+            reply = f"Okay{who}, I will open {label} now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="open_app",
+                params={"app": raw_app, "new_window": False},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
 
-        #    4g. Direct open ("open youtube", "open spotify", "open onlinejobs.ph", "open trackqa", "open animepahe"):
-        #        Priority: (1) known website or explicit dotted domain -> Chrome website,
-        #                  (2) real project folder on PC -> open_project,
-        #                  (3) safe unlimited website / Google search fallback -> open_website!
+        #    4g. Direct open ("open youtube", "open spotify", "open onlinejobs.ph", "open <any PC app>", "open trackqa", "open animepahe"):
+        #        Priority: (1) special Windows tools/panels -> open_app,
+        #                  (2) known website shortcut (including Spotify!) or explicit dotted domain -> Chrome website,
+        #                  (3) ANY installed app on PC (Start Menu / App Paths / StartApps) -> open_app,
+        #                  (4) real project folder on PC -> open_project,
+        #                  (5) safe unlimited website DNS / Google search fallback -> open_website!
         m_direct = _DIRECT_OPEN_TARGET_RE.match(clean_body)
         if m_direct and not (plan.matched and plan.primary_action not in (None, "confirm", "menu")):
             article = (m_direct.group(1) or "").strip().lower()
             cand = m_direct.group(2).strip(" .,:;!?")
             if cand and cand.lower() not in _NON_PROJECT_OPEN_WORDS:
-                # 1) Known website shortcut (including Spotify -> Chrome!) or explicit dotted domain
+                # 1) Special Windows panel / system tool (Settings, Search Panel, File Manager, etc.)
+                if is_special_windows_tool(cand):
+                    label = cand.title() if cand.islower() else cand
+                    reply = f"Okay{who}, I will open {label} now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="open_app",
+                        params={"app": cand, "new_window": False},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+
+                # 2) Known website shortcut (including Spotify -> Chrome!) or explicit dotted domain
                 if is_known_website_name(cand):
                     reply = f"Okay{who}, I will open {cand} in Chrome now."
                     self._remember(raw, reply)
@@ -1391,8 +1543,8 @@ class DeeDeeAssistant:
                         awake=not strict_keywords,
                     )
 
-                # 2) Existing local project folder on this PC
-                if normalize_app_key(cand) is None:
+                # 3) Existing local project folder on this PC (e.g. "open trackqa", "open kaboom")
+                if normalize_app_key(cand) is None and cand.lower() not in _NON_WEBSITE_OPEN_WORDS:
                     checker = folder_exists_fn or (lambda q: find_project_folder(q) is not None)
                     if bool(checker(cand)):
                         with self._lock:
@@ -1408,17 +1560,30 @@ class DeeDeeAssistant:
                             awake=not strict_keywords,
                         )
 
-                    # 3) Unlimited website DNS / Google Search fallback (guarded against everyday non-web speech)
-                    if _is_safe_bare_website_candidate(cand, article=article):
-                        reply = f"Okay{who}, I will open {cand} in Chrome now."
-                        self._remember(raw, reply)
-                        return AssistantTurnResult(
-                            spoken_reply=reply,
-                            action="open_website",
-                            params={"query": cand, "force_search": False},
-                            show_live=visual_mod,
-                            awake=not strict_keywords,
-                        )
+                # 4) Universal installed PC app discovery (Start Menu .lnk + App Paths + Windows StartApps)
+                if not article and cand.lower() not in _NON_WEBSITE_OPEN_WORDS and bool(app_checker(cand)):
+                    label = cand.title() if cand.islower() else cand
+                    reply = f"Okay{who}, I will open {label} now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="open_app",
+                        params={"app": cand, "new_window": False},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+
+                # 5) Unlimited website DNS / Google Search fallback (guarded against everyday non-web speech)
+                if normalize_app_key(cand) is None and _is_safe_bare_website_candidate(cand, article=article):
+                    reply = f"Okay{who}, I will open {cand} in Chrome now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="open_website",
+                        params={"query": cand, "force_search": False},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
 
         # 5. KABOOM Core + Visual Monitoring commands with natural spoken replies
         if plan.matched and plan.primary_action not in (None, "confirm", "menu"):
@@ -1478,10 +1643,16 @@ class DeeDeeAssistant:
                 reply = f"Okay{who}, closing the current tab now."
             elif f_act == "close_window":
                 reply = f"Okay{who}, closing the current window now."
+            elif f_act == "smart_close":
+                reply = f"Okay{who}, closing it now."
+            elif f_act == "window_state":
+                st = str(f_params.get("state") or "maximize")
+                verb_ing = "minimizing" if st == "minimize" else ("restoring" if st == "restore" else "maximizing")
+                reply = f"Okay{who}, {verb_ing} the window now."
             elif f_act == "open_app":
                 app_k = str(f_params.get("app") or "antigravity")
                 label = "Antigravity" if app_k == "antigravity" else app_k.title()
-                reply = f"Okay{who}, I will open a new {label} window now."
+                reply = f"Okay{who}, I will open {label} now."
             elif f_act == "open_website":
                 web_q = str(f_params.get("query") or "the website")
                 reply = f"Okay{who}, I will open {web_q} in Chrome now."
@@ -1589,7 +1760,7 @@ class DeeDeeAssistant:
             f"confirm_pending={confirm_pending}, busy_action={busy_action or 'none'}. "
             "Respond ONLY with a valid JSON object matching this exact schema:\n"
             '{"spoken_reply": "short natural 1-2 sentence spoken response without markdown or emojis", '
-            '"action": "none|open_app|open_website|media_control|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
+            '"action": "none|open_app|open_website|media_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
             'dry_run_rest_well|dry_run_wake_up|status|live_screen|screenshot|visual_monitor_on|'
             'visual_monitor_off|stop_conversation", '
             '"params": {"app": "", "project": "", "prompt": "", "query": "", "action": "", "new_window": true}, '

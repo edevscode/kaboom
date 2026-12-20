@@ -1467,8 +1467,332 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             from kaboom.remote.intents import RuleBasedIntentParser
 
             hint = RuleBasedIntentParser("DeeDee").build_whisper_prompt_hint(["TrackQA"])
-            for kw in ("YouTube", "Spotify", "TikTok", "play", "pause", "TrackQA"):
+            for kw in ("YouTube", "Spotify", "close", "maximize", "minimize", "play", "pause", "TrackQA"):
                 self.assertIn(kw, hint)
+
+    def test_universal_close_window_state_tab_name_and_any_pc_app(self) -> None:
+        # 1. Universal smart_close_active: browser -> Ctrl+W, desktop app -> WM_CLOSE, shell -> protected!
+        w_chrome = desk_mod.winapi.WindowInfo(
+            hwnd=601, pid=5001, title="YouTube - Google Chrome",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_word = desk_mod.winapi.WindowInfo(
+            hwnd=602, pid=5002, title="Document1 - Word",
+            class_name="OpusApp", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_ag = desk_mod.winapi.WindowInfo(
+            hwnd=603, pid=5003, title="KABOOM - Antigravity",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_shell = desk_mod.winapi.WindowInfo(
+            hwnd=604, pid=5004, title="Program Manager",
+            class_name="Progman", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        pmap = {5001: "chrome.exe", 5002: "winword.exe", 5003: "antigravity.exe", 5004: "explorer.exe"}
+
+        keys_sent: list[list[int]] = []
+        closed_hwnds: list[int] = []
+        r_close_tab = desk_mod.smart_close_active(
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda p: pmap[p],
+            key_combo_fn=lambda seq: (keys_sent.append(seq) or True),
+            post_close_fn=lambda h: (closed_hwnds.append(h) or True),
+        )
+        self.assertTrue(r_close_tab.ok)
+        self.assertEqual(keys_sent[-1], [desk_mod.VK_CONTROL, ord("W")])
+        self.assertEqual(closed_hwnds, [])
+
+        r_close_app = desk_mod.smart_close_active(
+            foreground_fn=lambda: w_word,
+            proc_name_fn=lambda p: pmap[p],
+            key_combo_fn=lambda seq: (keys_sent.append(seq) or True),
+            post_close_fn=lambda h: (closed_hwnds.append(h) or True),
+        )
+        self.assertTrue(r_close_app.ok)
+        self.assertEqual(closed_hwnds, [602])
+
+        r_close_shell = desk_mod.smart_close_active(
+            foreground_fn=lambda: w_shell,
+            proc_name_fn=lambda p: pmap[p],
+            key_combo_fn=lambda seq: (keys_sent.append(seq) or True),
+            post_close_fn=lambda h: (closed_hwnds.append(h) or True),
+        )
+        self.assertFalse(r_close_shell.ok)
+        self.assertEqual(closed_hwnds, [602])
+
+        # 2. Window maximize / minimize / restore (active & named target + shell guard)
+        sw_calls: list[tuple[int, int]] = []
+        r_max = desk_mod.control_window_state(
+            state="maximize",
+            foreground_fn=lambda: w_word,
+            proc_name_fn=lambda p: pmap[p],
+            show_window_fn=lambda h, cmd: (sw_calls.append((h, cmd)) or True),
+            focus_fn=lambda _h: True,
+        )
+        self.assertTrue(r_max.ok)
+        self.assertEqual(sw_calls[-1], (602, desk_mod.SW_MAXIMIZE))
+
+        r_min_named = desk_mod.control_window_state(
+            state="minimize",
+            target="chrome",
+            enum_windows_fn=lambda: [w_ag, w_chrome, w_word],
+            foreground_fn=lambda: w_ag,
+            proc_name_fn=lambda p: pmap[p],
+            show_window_fn=lambda h, cmd: (sw_calls.append((h, cmd)) or True),
+            focus_fn=lambda _h: True,
+        )
+        self.assertTrue(r_min_named.ok)
+        self.assertEqual(sw_calls[-1], (601, desk_mod.SW_MINIMIZE))
+
+        r_rest = desk_mod.control_window_state(
+            state="restore",
+            foreground_fn=lambda: w_ag,
+            proc_name_fn=lambda p: pmap[p],
+            show_window_fn=lambda h, cmd: (sw_calls.append((h, cmd)) or True),
+            focus_fn=lambda _h: True,
+        )
+        self.assertTrue(r_rest.ok)
+        self.assertEqual(sw_calls[-1], (603, desk_mod.SW_RESTORE))
+
+        r_min_shell = desk_mod.control_window_state(
+            state="minimize",
+            foreground_fn=lambda: w_shell,
+            proc_name_fn=lambda p: pmap[p],
+            show_window_fn=lambda h, cmd: (sw_calls.append((h, cmd)) or True),
+        )
+        self.assertFalse(r_min_shell.ok)
+
+        # 3. Smart browser tab switching by name (no tab counting! handles Spotify dynamic title & GitHub!)
+        fake_tabs = [
+            ("Facebook", (20, 0, 120, 40)),
+            ("14 • Silent Sanctuary - Audio playing", (120, 0, 220, 40)),
+            ("Your Repositories", (220, 0, 320, 40)),
+            ("Online ai assistant at OnlineJobs.ph", (320, 0, 420, 40)),
+            ("ChatGPT", (420, 0, 520, 40)),
+            ("YouTube", (520, 0, 620, 40)),
+        ]
+        focused_wins: list[int] = []
+        selected_tabs: list[tuple[int, str]] = []
+
+        for target_q, expected_tab in [
+            ("youtube", "YouTube"),
+            ("spotify", "14 • Silent Sanctuary - Audio playing"),
+            ("github", "Your Repositories"),
+            ("onlinejobs", "Online ai assistant at OnlineJobs.ph"),
+            ("chatgpt", "ChatGPT"),
+        ]:
+            selected_tabs.clear()
+            res_tab = desk_mod.switch_browser_tab_by_name(
+                target_q,
+                enum_windows_fn=lambda: [w_ag, w_chrome],
+                proc_name_fn=lambda p: pmap[p],
+                focus_fn=lambda h: (focused_wins.append(h) or True),
+                list_tabs_fn=lambda _h: fake_tabs,
+                select_tab_fn=lambda h, nm: (selected_tabs.append((h, nm)) or True),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertIsNotNone(res_tab)
+            assert res_tab is not None
+            self.assertTrue(res_tab.ok)
+            self.assertEqual(selected_tabs, [(601, expected_tab)])
+
+        # switch_window integrates browser tab switching while still switching directly to Antigravity!
+        focused_wins.clear()
+        tab_cb = mock.Mock(
+            return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Switched to YouTube.", app_canonical="chrome")
+        )
+        r_sw_ag = desk_mod.switch_window(
+            target="antigravity",
+            enum_windows_fn=lambda: [w_chrome, w_ag],
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda p: pmap[p],
+            focus_fn=lambda h: (focused_wins.append(h) or True),
+            browser_tab_fn=tab_cb,
+        )
+        self.assertTrue(r_sw_ag.ok)
+        self.assertEqual(focused_wins[-1], 603)
+        tab_cb.assert_not_called()
+
+        r_sw_yt = desk_mod.switch_window(
+            target="youtube",
+            enum_windows_fn=lambda: [w_ag, w_chrome],
+            foreground_fn=lambda: w_ag,
+            proc_name_fn=lambda p: pmap[p],
+            focus_fn=lambda h: (focused_wins.append(h) or True),
+            browser_tab_fn=tab_cb,
+        )
+        self.assertTrue(r_sw_yt.ok)
+        tab_cb.assert_called_once_with("youtube")
+
+        # 4. Universal PC App / Panel Discovery & Launcher (never launches Uninstallers!)
+        fake_catalog = [
+            desk_mod._InstalledAppEntry("Uninstall Telegram", "lnk", r"C:\unins000.exe"),
+            desk_mod._InstalledAppEntry("Telegram", "app_id", "Telegram.TelegramDesktop"),
+            desk_mod._InstalledAppEntry("MySQL Workbench 8.0 CE", "lnk", r"C:\MySQL Workbench.lnk"),
+            desk_mod._InstalledAppEntry("UiPath Diagnostic Tool", "lnk", r"C:\UiPathDiag.lnk"),
+            desk_mod._InstalledAppEntry("UiPath Studio", "lnk", r"C:\UiPathStudio.lnk"),
+            desk_mod._InstalledAppEntry("Word", "app_id", "Microsoft.Office.WINWORD.EXE.15"),
+            desk_mod._InstalledAppEntry("Excel", "exe", r"C:\Program Files\Office\EXCEL.EXE"),
+            desk_mod._InstalledAppEntry("Blender", "lnk", r"C:\Blender.lnk"),
+        ]
+        self.assertEqual(desk_mod.find_installed_pc_app("telegram", catalog=fake_catalog).name, "Telegram")  # type: ignore[union-attr]
+        self.assertEqual(desk_mod.find_installed_pc_app("workbench", catalog=fake_catalog).name, "MySQL Workbench 8.0 CE")  # type: ignore[union-attr]
+        self.assertEqual(desk_mod.find_installed_pc_app("uipath", catalog=fake_catalog).name, "UiPath Studio")  # type: ignore[union-attr]
+        self.assertEqual(desk_mod.find_installed_pc_app("word", catalog=fake_catalog).name, "Word")  # type: ignore[union-attr]
+        self.assertEqual(desk_mod.find_installed_pc_app("excel", catalog=fake_catalog).name, "Excel")  # type: ignore[union-attr]
+        self.assertEqual(desk_mod.find_installed_pc_app("blender", catalog=fake_catalog).name, "Blender")  # type: ignore[union-attr]
+
+        launched_cmds: list[list[str]] = []
+        started_files: list[str] = []
+        combo_calls: list[list[int]] = []
+
+        r_search = desk_mod.open_application(
+            "search panel",
+            launch_fn=lambda argv, _cwd: launched_cmds.append(argv),
+            startfile_fn=lambda p: started_files.append(p),
+            key_combo_fn=lambda seq: (combo_calls.append(seq) or True),
+            catalog=fake_catalog,
+        )
+        self.assertTrue(r_search.ok)
+        self.assertEqual(combo_calls[-1], [desk_mod.VK_LWIN, ord("S")])
+
+        r_settings = desk_mod.open_application(
+            "settings",
+            launch_fn=lambda argv, _cwd: launched_cmds.append(argv),
+            startfile_fn=lambda p: started_files.append(p),
+            key_combo_fn=lambda seq: (combo_calls.append(seq) or True),
+            catalog=fake_catalog,
+        )
+        self.assertTrue(r_settings.ok)
+        self.assertEqual(started_files[-1], "ms-settings:")
+
+        r_tg = desk_mod.open_application(
+            "telegram",
+            launch_fn=lambda argv, _cwd: launched_cmds.append(argv),
+            startfile_fn=lambda p: started_files.append(p),
+            key_combo_fn=lambda seq: (combo_calls.append(seq) or True),
+            catalog=fake_catalog,
+        )
+        self.assertTrue(r_tg.ok)
+        self.assertEqual(launched_cmds[-1], ["explorer.exe", r"shell:AppsFolder\Telegram.TelegramDesktop"])
+
+        r_wb = desk_mod.open_application(
+            "workbench",
+            launch_fn=lambda argv, _cwd: launched_cmds.append(argv),
+            startfile_fn=lambda p: started_files.append(p),
+            key_combo_fn=lambda seq: (combo_calls.append(seq) or True),
+            catalog=fake_catalog,
+        )
+        self.assertTrue(r_wb.ok)
+        self.assertEqual(started_files[-1], r"C:\MySQL Workbench.lnk")
+
+        # 5. End-to-end Assistant + Controller Speak-First routing & Standby safety
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.univ.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            sc_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Closed it."))
+            ws_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Maximized."))
+            app_mock = mock.Mock(side_effect=lambda app, new_window=True: desk_mod.DesktopActionResult(ok=True, summary=f"Done! Opened {app}."))
+            web_mock = mock.Mock(side_effect=lambda q, force_search=False: desk_mod.DesktopActionResult(ok=True, summary=f"Done! Opened {q}."))
+            sw_mock = mock.Mock(side_effect=lambda target="", direction="next": desk_mod.DesktopActionResult(ok=True, summary=f"Done! Switched to {target}."))
+
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                open_app_fn=app_mock,
+                open_website_fn=web_mock,
+                smart_close_fn=sc_mock,
+                window_state_fn=ws_mock,
+                switch_window_fn=sw_mock,
+            )
+
+            # Single-word universal "close"
+            for phrase in ("close", "close it", "close this", "please close", "isara mo"):
+                sc_mock.reset_mock()
+                t = ctrl.handle_hud_command(phrase, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(t["action"], "smart_close", f"Expected smart_close for {phrase!r}")
+                ctrl.execute_pending_hud_action(t["pending_action_id"])
+                sc_mock.assert_called_once()
+
+            # Maximize / Minimize / Restore
+            for phrase, exp_state, exp_tgt in [
+                ("maximize", "maximize", ""),
+                ("maximize window", "maximize", ""),
+                ("full screen", "maximize", ""),
+                ("minimize", "minimize", ""),
+                ("minimize chrome", "minimize", "chrome"),
+                ("restore window", "restore", ""),
+            ]:
+                ws_mock.reset_mock()
+                t = ctrl.handle_hud_command(phrase, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(t["action"], "window_state", f"Expected window_state for {phrase!r}")
+                ctrl.execute_pending_hud_action(t["pending_action_id"])
+                ws_mock.assert_called_once_with(state=exp_state, target=exp_tgt)
+
+            # Switch by name (browser tab OR desktop app)
+            for phrase, exp_tgt in [
+                ("switch to youtube", "youtube"),
+                ("switch to youtube tab", "youtube"),
+                ("switch to spotify", "spotify"),
+                ("switch to antigravity", "antigravity"),
+            ]:
+                sw_mock.reset_mock()
+                t = ctrl.handle_hud_command(phrase, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(t["action"], "switch_window", f"Expected switch_window for {phrase!r}")
+                ctrl.execute_pending_hud_action(t["pending_action_id"])
+                self.assertEqual(sw_mock.call_args.kwargs["target"], exp_tgt)
+
+            # Universal open ANY PC app / panel (while Spotify stays Chrome web!)
+            for phrase in (
+                "open notepad", "open word", "open excel", "open file manager", "open file explorer",
+                "open edge", "open chrome", "open workbench", "open uipath", "open telegram",
+                "open discord", "open search panel", "open settings",
+            ):
+                app_mock.reset_mock()
+                t = ctrl.handle_hud_command(phrase, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(t["action"], "open_app", f"Expected open_app for {phrase!r}")
+                ctrl.execute_pending_hud_action(t["pending_action_id"])
+                app_mock.assert_called_once()
+
+            # Dynamic uncatalogued PC app via installed_app_exists_fn (e.g. "open blender")
+            d = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
+            r_bl = d.respond("open blender", strict_keywords=True, installed_app_exists_fn=lambda q: q.lower() == "blender")
+            self.assertEqual(r_bl.action, "open_app")
+            self.assertEqual(r_bl.params["app"], "blender")
+
+            # Spotify still opens in Chrome web!
+            self.assertEqual(d.respond("open spotify", strict_keywords=True).action, "open_website")
+
+            # Strict Standby safety against everyday TV/background sentences
+            for bg in (
+                "stay close to me",
+                "close enough",
+                "close the door",
+                "minimize the risk",
+                "maximize your potential",
+                "You can open your door.",
+                "open the door please",
+            ):
+                r_bg = d.respond(bg, strict_keywords=True, folder_exists_fn=lambda _q: False, installed_app_exists_fn=lambda _q: False)
+                self.assertTrue(r_bg.ignored, f"Must ignore background speech: {bg!r}")
 
 
 if __name__ == "__main__":
