@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from kaboom.remote.config import DEFAULT_LLM_MODEL, redact_token
 from kaboom.remote.desktop_actions import (
+    ForegroundContext,
     find_installed_pc_app,
     find_project_folder,
     is_known_website_name,
@@ -39,6 +40,8 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "none",
         "open_app",
         "open_website",
+        "browser_new_tab",
+        "browser_incognito",
         "media_control",
         "spotify_control",
         "smart_close",
@@ -334,65 +337,21 @@ _SPOTIFY_PLAY_SONG_BY_ARTIST_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SPOTIFY_BARE_SONG_BY_ARTIST_RE = re.compile(
-    r"^[\"'\u201c]?([a-zA-Z0-9][a-zA-Z0-9'’!&\-\s]{1,48}?)[\"'\u201d]?[\s,]+\bby\b[\s,]+"
-    r"[\"'\u201c]?([a-zA-Z0-9][a-zA-Z0-9'’!&\-\s]{1,36}?)[\"'\u201d]?"
-    r"(?:[\s,]+(?:on|in|sa)[\s,]+spotify)?[\s,.!?]*$",
+# Browser-only inner branch commands ("new tab", "open new tab", "open incognito")
+_BROWSER_NEW_TAB_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:(?:open|add|create|buksan)[\s,]+(?:a[\s,]+|another[\s,]+)?)?"
+    r"(?:new[\s,]+tab|bagong[\s,]+tab)"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
     re.IGNORECASE,
 )
-
-_BARE_SONG_BLOCKED_FIRST_WORDS: frozenset[str] = frozenset(
-    {
-        "i", "you", "we", "they", "he", "she", "it", "this", "that", "these", "those",
-        "there", "here", "the", "a", "an", "my", "your", "his", "her", "our", "their",
-        "is", "are", "was", "were", "be", "been", "being", "go", "going", "went", "gone",
-        "come", "coming", "came", "stand", "standing", "pass", "passed", "passing",
-        "powered", "made", "built", "created", "written", "directed", "produced", "owned",
-        "run", "driven", "caused", "followed", "surrounded", "inspired", "supported",
-        "funded", "approved", "signed", "hosted", "presented", "brought", "sponsored",
-        "designed", "developed", "tested", "used", "taken", "given", "done", "held",
-        "led", "set", "put", "get", "got", "not", "no", "yes", "so", "but", "and", "or",
-        "if", "when", "while", "because", "just", "only", "even", "still", "already",
-        "also", "very", "too", "close", "near", "far", "good", "right", "left", "up",
-        "down", "switch", "open", "close", "maximize", "minimize", "pause", "stop",
-        "cancel", "confirm", "type", "send", "search", "google", "visit", "browse",
-    }
+_BROWSER_INCOGNITO_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:(?:open|launch|start|buksan)[\s,]+(?:a[\s,]+|new[\s,]+)?)?"
+    r"(?:incognito|in[\s\-]?cognito|private)[\s,]*(?:window|tab|mode|browser)?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
 )
-
-_BARE_ARTIST_BLOCKED_WORDS: frozenset[str] = frozenset(
-    {
-        "a", "an", "my", "your", "his", "her", "our", "their", "this", "that", "these",
-        "those", "it", "me", "him", "them", "us", "myself", "yourself", "himself",
-        "herself", "ourselves", "themselves", "now", "then", "tomorrow", "tonight",
-        "today", "yesterday", "morning", "night", "noon", "midnight", "accident",
-        "chance", "mistake", "heart", "hand", "far", "default", "law", "nature",
-        "design", "force", "mail", "phone", "email", "car", "bus", "train", "plane",
-        "foot", "name", "number", "word", "line", "step", "side", "day", "bit", "piece",
-    }
-)
-
-
-def _is_safe_bare_song_by_artist(song: str, artist: str) -> bool:
-    """Allow bare '<Song> by <Artist>' (e.g. 'cornelia street by taylor swift') while blocking TV idioms/clauses."""
-    s_clean = re.sub(r"\s+", " ", (song or "").strip().lower()).strip(" .,:;!?\"'")
-    a_clean = re.sub(r"\s+", " ", (artist or "").strip().lower()).strip(" .,:;!?\"'")
-    if not s_clean or not a_clean or s_clean == a_clean:
-        return False
-    s_words = s_clean.split()
-    a_words = a_clean.split()
-    if not (1 <= len(s_words) <= 5) or not (1 <= len(a_words) <= 4):
-        return False
-    if s_words[0] in _BARE_SONG_BLOCKED_FIRST_WORDS:
-        return False
-    if a_words[0] in _BARE_ARTIST_BLOCKED_WORDS:
-        return False
-    if len(a_words) == 1 and a_words[0] in _BARE_ARTIST_BLOCKED_WORDS:
-        return False
-    # Reject single-letter or ultra-short artist slips
-    if len(a_clean.replace(" ", "")) < 2 or len(s_clean.replace(" ", "")) < 2:
-        return False
-    return True
-
 
 # Universal media play/pause/skip patterns (strictly full-utterance anchored for Standby safety)
 _MEDIA_NOUN_PAT = (
@@ -480,6 +439,9 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("previous tab", "switch_tab", {"direction": "previous"}),
     ("close tab", "close_tab", {}),
     ("close current tab", "close_tab", {}),
+    ("new tab", "browser_new_tab", {}),
+    ("open new tab", "browser_new_tab", {}),
+    ("open incognito", "browser_incognito", {}),
     ("close window", "close_window", {"app": ""}),
     ("close current window", "close_window", {"app": ""}),
     ("maximize window", "window_state", {"state": "maximize", "target": ""}),
@@ -904,6 +866,72 @@ class DeeDeeAssistant:
             prompt_has_text=True,
         )
 
+    def _apply_hierarchy_guard(
+        self,
+        res: AssistantTurnResult,
+        foreground_ctx: Optional[ForegroundContext],
+        strict_keywords: bool,
+    ) -> AssistantTurnResult:
+        """Enforce generic-to-inner branch hierarchy strictly based on the live foreground window."""
+        if foreground_ctx is None or res.ignored or res.action == "none":
+            return res
+
+        who = self._owner_suffix()
+        act = res.action
+        branch = foreground_ctx.branch
+        sub = foreground_ctx.sub_branch
+
+        # Branch 1: IDE inner actions ONLY allowed when focused inside an IDE (Antigravity / VS Code / etc.)
+        if act in ("open_project", "open_chat_panel", "await_prompt", "send_ai_prompt"):
+            if branch != "ide":
+                if act == "await_prompt":
+                    with self._lock:
+                        self.memory.prompt_stage = "idle"
+                        self.memory.prompt_chunks.clear()
+                if act == "open_project":
+                    msg = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first before opening a project folder."
+                else:
+                    msg = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first."
+                return AssistantTurnResult(
+                    spoken_reply=msg,
+                    action="none",
+                    awake=not strict_keywords,
+                    prompt_mode="idle",
+                    prompt_has_text=False,
+                )
+
+        # Branch 2A: Browser inner actions ONLY allowed when focused inside a Browser (Chrome / Edge / Firefox)
+        if act in ("browser_new_tab", "browser_incognito"):
+            if branch != "browser":
+                if act == "browser_incognito":
+                    msg = f"Rejected{who}, Incognito belongs to Chrome, not your current window. Open or switch to Chrome first."
+                else:
+                    msg = f"Rejected{who}, you are not inside Chrome. Open or switch to Chrome first before opening a new tab."
+                return AssistantTurnResult(
+                    spoken_reply=msg,
+                    action="none",
+                    awake=not strict_keywords,
+                )
+
+        # Branch 2B: Website / Google Search ONLY allowed inside a Browser on a fresh New Tab!
+        if act == "open_website":
+            if branch != "browser":
+                msg = f"Rejected{who}, you are not inside Chrome. Open or switch to Chrome first, then open a new tab."
+                return AssistantTurnResult(
+                    spoken_reply=msg,
+                    action="none",
+                    awake=not strict_keywords,
+                )
+            if sub != "new_tab":
+                msg = f"Rejected{who}, you are not on a new tab. Say new tab first before opening a website."
+                return AssistantTurnResult(
+                    spoken_reply=msg,
+                    action="none",
+                    awake=not strict_keywords,
+                )
+
+        return res
+
     def respond(
         self,
         user_text: str,
@@ -914,6 +942,33 @@ class DeeDeeAssistant:
         multi_chunk_prompt: bool = False,
         folder_exists_fn: Optional[Callable[[str], bool]] = None,
         installed_app_exists_fn: Optional[Callable[[str], bool]] = None,
+        foreground_ctx: Optional[ForegroundContext] = None,
+    ) -> AssistantTurnResult:
+        """Interpret a user utterance and enforce generic-to-inner hierarchy branch rules."""
+        res = self._respond_core(
+            user_text=user_text,
+            confirm_pending=confirm_pending,
+            busy_action=busy_action,
+            require_wake_word=require_wake_word,
+            strict_keywords=strict_keywords,
+            multi_chunk_prompt=multi_chunk_prompt,
+            folder_exists_fn=folder_exists_fn,
+            installed_app_exists_fn=installed_app_exists_fn,
+            foreground_ctx=foreground_ctx,
+        )
+        return self._apply_hierarchy_guard(res, foreground_ctx=foreground_ctx, strict_keywords=strict_keywords)
+
+    def _respond_core(
+        self,
+        user_text: str,
+        confirm_pending: bool = False,
+        busy_action: Optional[str] = None,
+        require_wake_word: bool = False,
+        strict_keywords: bool = False,
+        multi_chunk_prompt: bool = False,
+        folder_exists_fn: Optional[Callable[[str], bool]] = None,
+        installed_app_exists_fn: Optional[Callable[[str], bool]] = None,
+        foreground_ctx: Optional[ForegroundContext] = None,
     ) -> AssistantTurnResult:
         """Interpret a user utterance and return both a spoken reply and an allowlisted action.
 
@@ -1385,6 +1440,29 @@ class DeeDeeAssistant:
                 awake=not strict_keywords,
             )
 
+        #    4c-2a. Browser inner commands ("new tab", "open new tab", "open incognito")
+        if _BROWSER_NEW_TAB_RE.match(clean_body):
+            reply = f"Okay{who}, opening a new tab now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="browser_new_tab",
+                params={},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        if _BROWSER_INCOGNITO_RE.match(clean_body):
+            reply = f"Okay{who}, opening an Incognito window now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="browser_incognito",
+                params={},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
         #    4c-2b. Explicit PC-App-ONLY identifier ("open app UiPath", "open app VS Code", "open app Word")
         #           NEVER falls back to browser or Google Search!
         m_app_exp = _OPEN_APP_EXPLICIT_RE.match(clean_body)
@@ -1751,21 +1829,23 @@ class DeeDeeAssistant:
                         awake=not strict_keywords,
                     )
 
-        #    4h. Bare detailed `<Song> by <Artist>` without saying "play" (e.g. "cornelia street by taylor swift")
-        m_bare_song = _SPOTIFY_BARE_SONG_BY_ARTIST_RE.match(clean_body)
-        if m_bare_song and not (plan.matched and plan.primary_action not in (None, "confirm", "menu")):
-            b_song = m_bare_song.group(1).strip(" .,:;!?\"'\u201c\u201d")
-            b_artist = m_bare_song.group(2).strip(" .,:;!?\"'\u201c\u201d")
-            if _is_safe_bare_song_by_artist(b_song, b_artist):
-                reply = f"Okay{who}, searching and playing {b_song} by {b_artist} on Spotify now."
-                self._remember(raw, reply)
-                return AssistantTurnResult(
-                    spoken_reply=reply,
-                    action="spotify_control",
-                    params={"mode": "song", "song": b_song, "artist": b_artist},
-                    show_live=visual_mod,
-                    awake=not strict_keywords,
-                )
+                # 5) Inside Browser -> New Tab branch ONLY: allow unlimited bare website open ("open animepahe")!
+                if (
+                    foreground_ctx is not None
+                    and foreground_ctx.branch == "browser"
+                    and foreground_ctx.sub_branch == "new_tab"
+                    and normalize_app_key(cand) is None
+                    and _is_safe_bare_website_candidate(cand, article=article)
+                ):
+                    reply = f"Okay{who}, I will open {cand} in your new tab now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="open_website",
+                        params={"query": cand, "force_search": False},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
 
         # 5. KABOOM Core + Visual Monitoring commands with natural spoken replies
         if plan.matched and plan.primary_action not in (None, "confirm", "menu"):
@@ -1823,6 +1903,10 @@ class DeeDeeAssistant:
                 reply = f"Okay{who}, switching to the {direction} tab now."
             elif f_act == "close_tab":
                 reply = f"Okay{who}, closing the current tab now."
+            elif f_act == "browser_new_tab":
+                reply = f"Okay{who}, opening a new tab now."
+            elif f_act == "browser_incognito":
+                reply = f"Okay{who}, opening an Incognito window now."
             elif f_act == "close_window":
                 reply = f"Okay{who}, closing the current window now."
             elif f_act == "smart_close":
@@ -1947,7 +2031,7 @@ class DeeDeeAssistant:
             f"confirm_pending={confirm_pending}, busy_action={busy_action or 'none'}. "
             "Respond ONLY with a valid JSON object matching this exact schema:\n"
             '{"spoken_reply": "short natural 1-2 sentence spoken response without markdown or emojis", '
-            '"action": "none|open_app|open_website|media_control|spotify_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
+            '"action": "none|open_app|open_website|browser_new_tab|browser_incognito|media_control|spotify_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
             'dry_run_rest_well|dry_run_wake_up|status|live_screen|screenshot|visual_monitor_on|'
             'visual_monitor_off|stop_conversation", '
             '"params": {"app": "", "project": "", "prompt": "", "query": "", "action": "", "new_window": true}, '

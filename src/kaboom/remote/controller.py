@@ -22,10 +22,14 @@ from kaboom.remote.assistant import DeeDeeAssistant
 from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_config, redact_token
 from kaboom.remote.desktop_actions import (
     DesktopActionResult,
+    ForegroundContext,
+    browser_incognito,
+    browser_new_tab,
     close_current_tab,
     close_current_window,
     control_media,
     control_window_state,
+    get_foreground_hierarchy_context,
     list_available_project_folder_names,
     open_ai_chat_panel,
     open_application,
@@ -199,6 +203,8 @@ class KaboomRemoteController:
         assistant: Optional[DeeDeeAssistant] = None,
         open_app_fn: Optional[Callable[..., DesktopActionResult]] = None,
         open_website_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        browser_new_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        browser_incognito_fn: Optional[Callable[..., DesktopActionResult]] = None,
         control_media_fn: Optional[Callable[..., DesktopActionResult]] = None,
         spotify_liked_fn: Optional[Callable[..., DesktopActionResult]] = None,
         spotify_song_fn: Optional[Callable[..., DesktopActionResult]] = None,
@@ -211,6 +217,8 @@ class KaboomRemoteController:
         switch_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
         close_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
         send_ai_prompt_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        foreground_ctx_fn: Optional[Callable[[], ForegroundContext]] = None,
+        enforce_hierarchy: Optional[bool] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
     ) -> None:
         self.config = config
@@ -230,6 +238,8 @@ class KaboomRemoteController:
         self._capture_screen_fn: Callable[[], CapturedFrame] = capture_screen_fn or capture_screen_png
         self._open_app_fn: Callable[..., DesktopActionResult] = open_app_fn or open_application
         self._open_website_fn: Callable[..., DesktopActionResult] = open_website_fn or open_website
+        self._browser_new_tab_fn: Callable[..., DesktopActionResult] = browser_new_tab_fn or browser_new_tab
+        self._browser_incognito_fn: Callable[..., DesktopActionResult] = browser_incognito_fn or browser_incognito
         self._control_media_fn: Callable[..., DesktopActionResult] = control_media_fn or control_media
         self._spotify_liked_fn: Callable[..., DesktopActionResult] = spotify_liked_fn or spotify_play_liked_songs
         self._spotify_song_fn: Callable[..., DesktopActionResult] = spotify_song_fn or spotify_play_song_by_artist
@@ -242,6 +252,16 @@ class KaboomRemoteController:
         self._switch_tab_fn: Callable[..., DesktopActionResult] = switch_tab_fn or switch_tab
         self._close_tab_fn: Callable[..., DesktopActionResult] = close_tab_fn or close_current_tab
         self._send_ai_prompt_fn: Callable[..., DesktopActionResult] = send_ai_prompt_fn or send_prompt_to_ai_chat
+        self._foreground_ctx_fn: Callable[[], ForegroundContext] = foreground_ctx_fn or get_foreground_hierarchy_context
+        if enforce_hierarchy is not None:
+            self._enforce_hierarchy = bool(enforce_hierarchy)
+        elif foreground_ctx_fn is not None:
+            self._enforce_hierarchy = True
+        else:
+            # Always enforce strict live hierarchy in production (no injected action mocks)
+            self._enforce_hierarchy = (
+                open_website_fn is None and open_project_fn is None and open_chat_fn is None and send_ai_prompt_fn is None
+            )
         self._tts_fn: Callable[[str], bytes] = tts_fn or synthesize_wav_bytes
         self._live_interval_seconds = max(0.05, float(live_interval_seconds))
         self._live_max_frames = max(1, int(live_max_frames))
@@ -595,7 +615,10 @@ class KaboomRemoteController:
             proj = str(params.get("project") or "").strip()
             app_name = str(params.get("app") or self._assistant.memory.last_app or "antigravity")
             new_win = bool(params.get("new_window", False))
-            res = self._open_project_fn(proj, app_name=app_name, new_window=new_win)
+            if self._enforce_hierarchy and self._open_project_fn is open_project_folder:
+                res = self._open_project_fn(proj, app_name=app_name, new_window=new_win, require_ide_foreground=True)
+            else:
+                res = self._open_project_fn(proj, app_name=app_name, new_window=new_win)
             if res.ok:
                 folder_name = Path(res.resolved_path).name if res.resolved_path else proj
                 self._assistant.note_action_context(
@@ -663,7 +686,10 @@ class KaboomRemoteController:
         if action == "open_website":
             query = str(params.get("query") or params.get("url") or "").strip()
             force_search = bool(params.get("force_search", False))
-            res = self._open_website_fn(query, force_search=force_search)
+            if self._enforce_hierarchy and self._open_website_fn is open_website:
+                res = self._open_website_fn(query, force_search=force_search, require_new_tab=True)
+            else:
+                res = self._open_website_fn(query, force_search=force_search)
             self.logger.info(
                 "HUD desktop action open_website: ok=%s, query=%r, detail=%s, summary=%s",
                 res.ok,
@@ -676,6 +702,26 @@ class KaboomRemoteController:
                     app=res.app_canonical or "chrome",
                     chat_panel_open=False,
                 )
+            return res
+
+        if action == "browser_new_tab":
+            res = self._browser_new_tab_fn()
+            self.logger.info(
+                "HUD desktop action browser_new_tab: ok=%s, detail=%s, summary=%s",
+                res.ok,
+                res.detail,
+                res.summary,
+            )
+            return res
+
+        if action == "browser_incognito":
+            res = self._browser_incognito_fn()
+            self.logger.info(
+                "HUD desktop action browser_incognito: ok=%s, detail=%s, summary=%s",
+                res.ok,
+                res.detail,
+                res.summary,
+            )
             return res
 
         if action == "spotify_control":
@@ -811,6 +857,8 @@ class KaboomRemoteController:
             "switch_tab",
             "close_tab",
             "open_website",
+            "browser_new_tab",
+            "browser_incognito",
             "media_control",
             "spotify_control",
         ):
@@ -904,6 +952,8 @@ class KaboomRemoteController:
         if action in (
             "open_app",
             "open_website",
+            "browser_new_tab",
+            "browser_incognito",
             "media_control",
             "spotify_control",
             "smart_close",
@@ -1051,6 +1101,7 @@ class KaboomRemoteController:
             confirm_pending = bool(self._pending_confirm_nonce and now <= self._pending_confirm_expires)
             busy_action = self._busy_action
 
+        fg_ctx = self._foreground_ctx_fn() if self._enforce_hierarchy else None
         turn = self._assistant.respond(
             user_text=text,
             confirm_pending=confirm_pending,
@@ -1058,6 +1109,7 @@ class KaboomRemoteController:
             require_wake_word=require_wake_word,
             strict_keywords=strict_keywords,
             multi_chunk_prompt=multi_chunk_prompt,
+            foreground_ctx=fg_ctx,
         )
         action = turn.action
         spoken = turn.spoken_reply
@@ -1115,6 +1167,8 @@ class KaboomRemoteController:
         if action in (
             "open_app",
             "open_website",
+            "browser_new_tab",
+            "browser_incognito",
             "media_control",
             "spotify_control",
             "smart_close",
@@ -2329,10 +2383,13 @@ class KaboomRemoteController:
         with self._state_lock:
             confirm_pending = bool(self._pending_confirm_nonce and now <= self._pending_confirm_expires)
             busy_action = self._busy_action
-        turn = self._assistant.respond(text, confirm_pending=confirm_pending, busy_action=busy_action)
+        fg_ctx = self._foreground_ctx_fn() if self._enforce_hierarchy else None
+        turn = self._assistant.respond(text, confirm_pending=confirm_pending, busy_action=busy_action, foreground_ctx=fg_ctx)
         if turn.action in (
             "open_app",
             "open_website",
+            "browser_new_tab",
+            "browser_incognito",
             "media_control",
             "spotify_control",
             "smart_close",

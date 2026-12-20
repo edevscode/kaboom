@@ -506,14 +506,101 @@ def open_application(
     )
 
 
+@dataclass(frozen=True)
+class ForegroundContext:
+    """Live foreground hierarchy branch of the Windows desktop (generic -> inner)."""
+
+    branch: str            # "desktop" | "app" | "ide" | "browser"
+    sub_branch: str = ""   # For browser: "new_tab" | "page"
+    app_canonical: str = ""
+    hwnd: int = 0
+    title: str = ""
+    proc_name: str = ""
+
+
+_NEW_TAB_TITLE_RE = re.compile(
+    r"^(?:new\s+tab|new\s+incognito\s+tab|new\s+inprivate(?:\s+tab)?|start\s+page|about:blank|untitled|"
+    r"google\s+chrome|microsoft\s+edge|mozilla\s+firefox|brave)(?:\s*[-–—|].*)?$",
+    re.IGNORECASE,
+)
+
+
+def is_browser_new_tab_title(title: str) -> bool:
+    """Return True if a browser top-level window title represents a fresh empty New Tab."""
+    clean = (title or "").strip()
+    if not clean:
+        return False
+    return bool(_NEW_TAB_TITLE_RE.match(clean))
+
+
+def get_foreground_hierarchy_context(
+    foreground_fn: Optional[Callable[[], Optional[winapi.WindowInfo]]] = None,
+    proc_name_fn: Optional[Callable[[int], str]] = None,
+) -> ForegroundContext:
+    """Inspect the live Windows foreground window and return its hierarchy branch."""
+    fg_getter = foreground_fn or _get_foreground_window_info
+    pn_getter = proc_name_fn or _default_proc_name_for_pid
+    fg = fg_getter()
+    if fg is None or not fg.hwnd or fg.pid == os.getpid() or not (fg.title or "").strip():
+        return ForegroundContext(branch="desktop")
+
+    cls = fg.class_name or ""
+    pname = pn_getter(fg.pid)
+    if cls in winapi.SHELL_AND_UWP_CLOAK_EXCLUDED_CLASSES or (
+        pname in _PROTECTED_CLOSE_PROCESSES and not (pname == "explorer.exe" and cls == "CabinetWClass")
+    ):
+        return ForegroundContext(branch="desktop", hwnd=int(fg.hwnd), title=fg.title, proc_name=pname)
+
+    canon = _canonical_app_for_process_name(pname)
+    if canon in _IDE_APPS:
+        return ForegroundContext(
+            branch="ide",
+            app_canonical=canon,
+            hwnd=int(fg.hwnd),
+            title=fg.title,
+            proc_name=pname,
+        )
+    if pname in _BROWSER_PROCESS_NAMES or canon in ("chrome", "edge", "firefox"):
+        sub = "new_tab" if is_browser_new_tab_title(fg.title) else "page"
+        return ForegroundContext(
+            branch="browser",
+            sub_branch=sub,
+            app_canonical=canon or "chrome",
+            hwnd=int(fg.hwnd),
+            title=fg.title,
+            proc_name=pname,
+        )
+    return ForegroundContext(
+        branch="app",
+        app_canonical=canon,
+        hwnd=int(fg.hwnd),
+        title=fg.title,
+        proc_name=pname,
+    )
+
+
 def open_project_folder(
     project_query: str,
     app_name: str = "antigravity",
     new_window: bool = False,
     search_dirs: Optional[list[Path]] = None,
     launch_fn: Callable[[list[str], Optional[str]], None] = _launch_detached_normal,
+    require_ide_foreground: bool = False,
+    foreground_fn: Optional[Callable[[], Optional[winapi.WindowInfo]]] = None,
+    proc_name_fn: Optional[Callable[[int], str]] = None,
 ) -> DesktopActionResult:
     """Locate a project folder by name and open it in Antigravity IDE (or another IDE/Explorer)."""
+    if require_ide_foreground:
+        ctx = get_foreground_hierarchy_context(foreground_fn=foreground_fn, proc_name_fn=proc_name_fn)
+        if ctx.branch != "ide":
+            return DesktopActionResult(
+                ok=False,
+                summary="Rejected because you are not inside Antigravity. Open or switch to Antigravity first before opening a project folder.",
+                detail=f"hierarchy_not_ide branch={ctx.branch}",
+            )
+        if ctx.app_canonical in _IDE_APPS:
+            app_name = ctx.app_canonical
+
     folder = find_project_folder(project_query, search_dirs=search_dirs)
     if folder is None:
         return DesktopActionResult(
@@ -2651,8 +2738,16 @@ def open_website(
     launch_fn: Callable[[list[str], Optional[str]], None] = _launch_detached_normal,
     dns_check_fn: Callable[[str], bool] = _default_dns_resolves,
     webbrowser_open_fn: Callable[[str], bool] = webbrowser.open_new_tab,
+    require_new_tab: bool = False,
+    foreground_fn: Optional[Callable[[], Optional[winapi.WindowInfo]]] = None,
+    proc_name_fn: Optional[Callable[[int], str]] = None,
+    navigate_url_fn: Optional[Callable[[int, str], bool]] = None,
 ) -> DesktopActionResult:
-    """Open ANY existing website (or Google Search fallback) in a new Google Chrome tab."""
+    """Open ANY existing website (or Google Search fallback) in Google Chrome.
+
+    When `require_new_tab=True` (hierarchy mode): requires the active foreground window to be a
+    browser currently sitting on a fresh New Tab, and navigates THAT exact tab directly via Ctrl+L.
+    """
     clean_q = (query or "").strip()
     if not clean_q:
         return DesktopActionResult(ok=False, summary="Which website would you like me to open?")
@@ -2662,6 +2757,49 @@ def open_website(
         dns_check_fn=dns_check_fn,
         force_search=force_search,
     )
+
+    if require_new_tab:
+        ctx = get_foreground_hierarchy_context(foreground_fn=foreground_fn, proc_name_fn=proc_name_fn)
+        if ctx.branch != "browser":
+            return DesktopActionResult(
+                ok=False,
+                summary="Rejected because you are not inside Chrome. Open or switch to Chrome first, then open a new tab.",
+                detail=f"hierarchy_not_browser branch={ctx.branch}",
+            )
+        if ctx.sub_branch != "new_tab":
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Rejected because you are not on a new tab. Say new tab first before opening {label}.",
+                detail=f"hierarchy_not_new_tab title={ctx.title!r}",
+                app_canonical=ctx.app_canonical,
+            )
+        nav = navigate_url_fn or (
+            lambda h, u: _navigate_browser_tab_url(
+                h,
+                u,
+                foreground_fn=foreground_fn or _get_foreground_window_info,
+            )
+        )
+        if not nav(ctx.hwnd, url):
+            return DesktopActionResult(
+                ok=False,
+                summary=f"Couldn't open {label} in your active new tab (is focus still on Chrome?).",
+                detail=f"hierarchy_nav_failed hwnd={ctx.hwnd}",
+                resolved_path=url,
+                app_canonical=ctx.app_canonical,
+            )
+        summary = (
+            f"Done! I searched Google for {label} in your new tab."
+            if mode == "google_search"
+            else f"Done! Opened {label} in your new tab."
+        )
+        return DesktopActionResult(
+            ok=True,
+            summary=summary,
+            detail=f"hierarchy_new_tab mode={mode} hwnd={ctx.hwnd} url={url}",
+            resolved_path=url,
+            app_canonical=ctx.app_canonical or "chrome",
+        )
 
     resolver = browser_resolver or resolve_app_executable
     browser_exe: Optional[Path] = None
@@ -4712,4 +4850,64 @@ def spotify_play_song_by_artist(
         summary=f"I searched Spotify for {search_song} by {search_artist}, but couldn't find an exact match by {search_artist} on screen.",
         detail=f"spotify_song_no_verified_match song={search_song!r} artist={search_artist!r} hwnd={chrome_hwnd or 0}",
         app_canonical="chrome",
+    )
+
+
+# --- Browser-Only Inner Branch Commands ("new tab", "open incognito") ---
+
+def browser_new_tab(
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+) -> DesktopActionResult:
+    """Open a fresh New Tab (Ctrl+T) ONLY when a browser window is currently focused."""
+    ctx = get_foreground_hierarchy_context(foreground_fn=foreground_fn, proc_name_fn=proc_name_fn)
+    if ctx.branch != "browser":
+        return DesktopActionResult(
+            ok=False,
+            summary="Rejected because you are not inside a browser. Open or switch to Chrome first before opening a new tab.",
+            detail=f"hierarchy_not_browser branch={ctx.branch}",
+        )
+    if not key_combo_fn([VK_CONTROL, ord("T")]):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't open a new tab right now (is the PC locked?).",
+            detail="sendinput ctrl+t failed",
+            app_canonical=ctx.app_canonical,
+        )
+    return DesktopActionResult(
+        ok=True,
+        summary="Done! Opened a new tab.",
+        detail=f"browser_new_tab hwnd={ctx.hwnd}",
+        app_canonical=ctx.app_canonical,
+    )
+
+
+def browser_incognito(
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+) -> DesktopActionResult:
+    """Open an Incognito / Private browser window ONLY when a browser window is currently focused."""
+    ctx = get_foreground_hierarchy_context(foreground_fn=foreground_fn, proc_name_fn=proc_name_fn)
+    if ctx.branch != "browser":
+        return DesktopActionResult(
+            ok=False,
+            summary="Rejected because Incognito belongs to your browser. Open or switch to Chrome first.",
+            detail=f"hierarchy_not_browser branch={ctx.branch}",
+        )
+    combo = [VK_CONTROL, VK_SHIFT, ord("P")] if ctx.app_canonical == "firefox" else [VK_CONTROL, VK_SHIFT, ord("N")]
+    if not key_combo_fn(combo):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't open an Incognito window right now (is the PC locked?).",
+            detail="sendinput incognito failed",
+            app_canonical=ctx.app_canonical,
+        )
+    label = "Private window" if ctx.app_canonical == "firefox" else "Incognito window"
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Opened a new {label}.",
+        detail=f"browser_incognito hwnd={ctx.hwnd}",
+        app_canonical=ctx.app_canonical,
     )

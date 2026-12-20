@@ -2024,22 +2024,31 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 ctrl.execute_pending_hud_action(t["pending_action_id"])
                 liked_mock.assert_called_once_with(shuffle=exp_shuffle)
 
-            # Detailed Song by Artist variations (with AND without leading "play")
+            # Detailed Song by Artist variations (MUST include song keyword ID "play"!)
             for phrase, exp_song, exp_artist in [
                 ("play xxl by lany", "xxl", "lany"),
                 ("play somewhere in brooklyn by bruno mars", "somewhere in brooklyn", "bruno mars"),
                 ("play cornelia street by taylor swift", "cornelia street", "taylor swift"),
                 ("Playback Burner by NIKI", "backburner", "NIKI"),
                 ("search and play xxl by lany on spotify", "xxl", "lany"),
-                ("cornelia street by taylor swift", "cornelia street", "taylor swift"),
-                ("somewhere in brooklyn by bruno mars", "somewhere in brooklyn", "bruno mars"),
-                ("xxl by lany", "xxl", "lany"),
             ]:
                 song_mock.reset_mock()
                 t = ctrl.handle_hud_command(phrase, from_voice=True, require_wake_word=True, defer_execution=True, strict_keywords=True)
                 self.assertEqual(t["action"], "spotify_control", f"Expected spotify_control for {phrase!r}")
                 ctrl.execute_pending_hud_action(t["pending_action_id"])
                 song_mock.assert_called_once_with(song=exp_song, artist=exp_artist)
+
+            # Without the mandatory "play" song keyword ID, bare "<song> by <artist>" MUST be rejected/ignored!
+            d_song_id = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Tester")
+            for bare_no_play in (
+                "cornelia street by taylor swift",
+                "somewhere in brooklyn by bruno mars",
+                "xxl by lany",
+            ):
+                self.assertTrue(
+                    d_song_id.respond(bare_no_play, strict_keywords=True).ignored,
+                    f"Must reject song without 'play' keyword ID: {bare_no_play!r}",
+                )
 
             # Generic "play" / "play spotify" still routes to universal media_control
             for generic_play in ("play", "play spotify", "play music"):
@@ -2097,6 +2106,173 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                     installed_app_exists_fn=lambda _q: False,
                 )
                 self.assertTrue(r_nb.ignored, f"Must NEVER blindly open browser for: {no_browser!r}")
+
+    def test_hierarchy_branch_rules_generic_to_inner(self) -> None:
+        # 1. Foreground hierarchy context classification across Desktop, App, IDE, Browser Page, Browser New Tab
+        self.assertTrue(desk_mod.is_browser_new_tab_title("New Tab - Google Chrome"))
+        self.assertTrue(desk_mod.is_browser_new_tab_title("New Incognito Tab - Google Chrome"))
+        self.assertTrue(desk_mod.is_browser_new_tab_title("New tab - Microsoft Edge"))
+        self.assertFalse(desk_mod.is_browser_new_tab_title("Facebook - Google Chrome"))
+        self.assertFalse(desk_mod.is_browser_new_tab_title("YouTube - Google Chrome"))
+
+        w_desk = desk_mod.winapi.WindowInfo(
+            hwnd=801, pid=7001, title="Program Manager", class_name="Progman",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_ide = desk_mod.winapi.WindowInfo(
+            hwnd=802, pid=7002, title="KABOOM - Antigravity", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_chrome_page = desk_mod.winapi.WindowInfo(
+            hwnd=803, pid=7003, title="Facebook - Google Chrome", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_chrome_newtab = desk_mod.winapi.WindowInfo(
+            hwnd=804, pid=7003, title="New Tab - Google Chrome", class_name="Chrome_WidgetWin_1",
+            is_visible=True, is_enabled=True, owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        pmap = {7001: "explorer.exe", 7002: "antigravity.exe", 7003: "chrome.exe"}
+
+        self.assertEqual(desk_mod.get_foreground_hierarchy_context(lambda: w_desk, lambda p: pmap[p]).branch, "desktop")
+        self.assertEqual(desk_mod.get_foreground_hierarchy_context(lambda: w_ide, lambda p: pmap[p]).branch, "ide")
+        ctx_page = desk_mod.get_foreground_hierarchy_context(lambda: w_chrome_page, lambda p: pmap[p])
+        self.assertEqual((ctx_page.branch, ctx_page.sub_branch), ("browser", "page"))
+        ctx_nt = desk_mod.get_foreground_hierarchy_context(lambda: w_chrome_newtab, lambda p: pmap[p])
+        self.assertEqual((ctx_nt.branch, ctx_nt.sub_branch), ("browser", "new_tab"))
+
+        # 2. Browser inner commands ("new tab", "open incognito") blocked outside browser, allowed inside browser!
+        keys_sent: list[list[int]] = []
+        self.assertFalse(
+            desk_mod.browser_new_tab(
+                foreground_fn=lambda: w_ide, proc_name_fn=lambda p: pmap[p], key_combo_fn=lambda s: (keys_sent.append(s) or True)
+            ).ok
+        )
+        self.assertFalse(
+            desk_mod.browser_incognito(
+                foreground_fn=lambda: w_ide, proc_name_fn=lambda p: pmap[p], key_combo_fn=lambda s: (keys_sent.append(s) or True)
+            ).ok
+        )
+        self.assertEqual(keys_sent, [])
+
+        self.assertTrue(
+            desk_mod.browser_new_tab(
+                foreground_fn=lambda: w_chrome_page, proc_name_fn=lambda p: pmap[p], key_combo_fn=lambda s: (keys_sent.append(s) or True)
+            ).ok
+        )
+        self.assertEqual(keys_sent[-1], [desk_mod.VK_CONTROL, ord("T")])
+        self.assertTrue(
+            desk_mod.browser_incognito(
+                foreground_fn=lambda: w_chrome_page, proc_name_fn=lambda p: pmap[p], key_combo_fn=lambda s: (keys_sent.append(s) or True)
+            ).ok
+        )
+        self.assertEqual(keys_sent[-1], [desk_mod.VK_CONTROL, desk_mod.VK_SHIFT, ord("N")])
+
+        # 3. open_website(..., require_new_tab=True): blocked on Desktop/IDE/Existing Tab, approved ONLY on New Tab!
+        navs: list[tuple[int, str]] = []
+        self.assertFalse(
+            desk_mod.open_website(
+                "youtube", require_new_tab=True, foreground_fn=lambda: w_desk, proc_name_fn=lambda p: pmap[p],
+                navigate_url_fn=lambda h, u: (navs.append((h, u)) or True),
+            ).ok
+        )
+        self.assertFalse(
+            desk_mod.open_website(
+                "youtube", require_new_tab=True, foreground_fn=lambda: w_chrome_page, proc_name_fn=lambda p: pmap[p],
+                navigate_url_fn=lambda h, u: (navs.append((h, u)) or True),
+            ).ok
+        )
+        self.assertEqual(navs, [])
+        r_nt_yt = desk_mod.open_website(
+            "youtube", require_new_tab=True, foreground_fn=lambda: w_chrome_newtab, proc_name_fn=lambda p: pmap[p],
+            navigate_url_fn=lambda h, u: (navs.append((h, u)) or True),
+        )
+        self.assertTrue(r_nt_yt.ok)
+        self.assertEqual(navs, [(804, "https://www.youtube.com")])
+
+        # 4. open_project_folder(..., require_ide_foreground=True): blocked on Desktop/Chrome!
+        r_proj_desk = desk_mod.open_project_folder(
+            "trackqa", require_ide_foreground=True, foreground_fn=lambda: w_desk, proc_name_fn=lambda p: pmap[p]
+        )
+        self.assertFalse(r_proj_desk.ok)
+        self.assertIn("not inside antigravity", r_proj_desk.summary.lower())
+
+        # 5. End-to-End Controller Hierarchy Enforcement across all 4 foreground branches!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logger = logging.getLogger(f"kaboom.test.asst.hier.{id(self)}")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+            cfg = cfg_mod.RemoteConfig(
+                bot_token=FAKE_BOT_TOKEN,
+                authorized_user_id=OWNER_UID,
+                authorized_chat_id=OWNER_CID,
+                voice_assistant_name="DeeDee",
+                owner_name="Tester",
+            )
+            cur_ctx = {"val": desk_mod.ForegroundContext(branch="desktop")}
+            app_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! App open."))
+            proj_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Project open."))
+            web_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Site open."))
+            nt_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Opened a new tab."))
+            inc_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Opened Incognito."))
+            song_mock = mock.Mock(return_value=desk_mod.DesktopActionResult(ok=True, summary="Done! Playing XXL by LANY."))
+
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                open_app_fn=app_mock,
+                open_project_fn=proj_mock,
+                open_website_fn=web_mock,
+                browser_new_tab_fn=nt_mock,
+                browser_incognito_fn=inc_mock,
+                spotify_song_fn=song_mock,
+                foreground_ctx_fn=lambda: cur_ctx["val"],
+                enforce_hierarchy=True,
+            )
+
+            # A. Desktop (Level 0): PC apps allowed; IDE/Browser inner commands REJECTED!
+            cur_ctx["val"] = desk_mod.ForegroundContext(branch="desktop")
+            self.assertEqual(ctrl.handle_hud_command("open antigravity", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
+            self.assertEqual(ctrl.handle_hud_command("open chrome", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
+            for blocked in ("open project folder trackqa", "open chat panel", "type this prompt", "new tab", "open incognito", "open youtube", "open website github", "search on google python"):
+                r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(r["action"], "none", f"Must reject {blocked!r} on Desktop")
+                self.assertIn("rejected", r["spoken_reply"].lower())
+
+            # B. Inside Antigravity (Branch 1 IDE): project/chat/prompt + same-level PC apps + play <song> allowed; Chrome inner REJECTED!
+            cur_ctx["val"] = desk_mod.ForegroundContext(branch="ide", app_canonical="antigravity", hwnd=802)
+            self.assertEqual(ctrl.handle_hud_command("open project folder trackqa", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_project")
+            self.assertEqual(ctrl.handle_hud_command("open chat panel", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_chat_panel")
+            self.assertEqual(ctrl.handle_hud_command("open chrome", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
+            self.assertEqual(ctrl.handle_hud_command("play XXL by LANY", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "spotify_control")
+            for blocked in ("new tab", "open incognito", "open youtube", "open website spotify", "search on google python"):
+                r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(r["action"], "none", f"Must reject Chrome inner {blocked!r} inside Antigravity")
+                self.assertIn("rejected", r["spoken_reply"].lower())
+
+            # C. Inside Chrome on Facebook (Branch 2A Browser Page): new tab + incognito + same-level PC apps allowed; websites REJECTED until New Tab!
+            cur_ctx["val"] = desk_mod.ForegroundContext(branch="browser", sub_branch="page", app_canonical="chrome", hwnd=803, title="Facebook - Google Chrome")
+            self.assertEqual(ctrl.handle_hud_command("new tab", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "browser_new_tab")
+            self.assertEqual(ctrl.handle_hud_command("open incognito", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "browser_incognito")
+            self.assertEqual(ctrl.handle_hud_command("open antigravity", from_voice=True, defer_execution=True, strict_keywords=True)["action"], "open_app")
+            for blocked in ("open youtube", "open website spotify", "search on google python", "open project folder trackqa", "open chat panel"):
+                r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(r["action"], "none", f"Must reject {blocked!r} on existing Browser tab")
+                self.assertIn("rejected", r["spoken_reply"].lower())
+
+            # D. Inside Chrome on fresh New Tab (Branch 2B Browser New Tab): ALL websites & Google Search APPROVED; IDE inner REJECTED!
+            cur_ctx["val"] = desk_mod.ForegroundContext(branch="browser", sub_branch="new_tab", app_canonical="chrome", hwnd=804, title="New Tab - Google Chrome")
+            for allowed_web in ("open youtube", "open spotify", "open onlinejobs.ph", "open website github", "open animepahe", "search on google python"):
+                r = ctrl.handle_hud_command(allowed_web, from_voice=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(r["action"], "open_website", f"Must allow {allowed_web!r} on Browser New Tab")
+            for blocked in ("open project folder trackqa", "open chat panel"):
+                r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
+                self.assertEqual(r["action"], "none", f"Must reject IDE inner {blocked!r} inside Chrome")
 
 
 if __name__ == "__main__":
