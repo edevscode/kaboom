@@ -3131,14 +3131,19 @@ _SPECIAL_WINDOWS_TOOLS: dict[str, _InstalledAppEntry] = {
 
 _APP_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "workbench": ("mysql workbench", "workbench"),
+    "work bench": ("mysql workbench", "workbench"),
     "mysql": ("mysql workbench",),
     "mysql workbench": ("mysql workbench",),
     "uipath": ("uipath studio", "uipath"),
     "ui path": ("uipath studio", "uipath"),
+    "youpath": ("uipath studio", "uipath"),
+    "you path": ("uipath studio", "uipath"),
+    "u path": ("uipath studio", "uipath"),
     "word": ("word", "microsoft word", "winword"),
     "ms word": ("word", "microsoft word", "winword"),
     "microsoft word": ("word", "microsoft word", "winword"),
     "excel": ("excel", "microsoft excel"),
+    "ex cell": ("excel", "microsoft excel"),
     "ms excel": ("excel", "microsoft excel"),
     "microsoft excel": ("excel", "microsoft excel"),
     "powerpoint": ("powerpoint", "microsoft powerpoint", "powerpnt"),
@@ -3147,7 +3152,9 @@ _APP_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "ppt": ("powerpoint", "microsoft powerpoint", "powerpnt"),
     "teams": ("microsoft teams", "teams"),
     "telegram": ("telegram", "telegram desktop"),
+    "tell gram": ("telegram", "telegram desktop"),
     "discord": ("discord",),
+    "dis cord": ("discord",),
     "obs": ("obs studio", "obs"),
     "postman": ("postman",),
     "vlc": ("vlc media player", "vlc"),
@@ -3160,6 +3167,8 @@ _APP_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "blender": ("blender",),
     "vscode": ("visual studio code", "code"),
     "vs code": ("visual studio code", "code"),
+    "bscode": ("visual studio code", "code"),
+    "bs code": ("visual studio code", "code"),
     "edge": ("microsoft edge", "edge"),
     "chrome": ("google chrome", "chrome"),
 }
@@ -3389,13 +3398,21 @@ def _score_installed_app_candidate(query: str, entry: _InstalledAppEntry) -> Opt
         if len(cand_compact) >= 4 and cand_compact in n_compact:
             return (3, q_idx * 10 + len(n_low) + sec_penalty)
 
-    if len(q_compact) >= 5:
+    if len(q_compact) >= 4:
         ratio = SequenceMatcher(None, q_compact, n_compact).ratio()
-        if ratio >= 0.84:
+        if ratio >= 0.78:
             return (4, int((1.0 - ratio) * 1000) + sec_penalty)
+        q_skel = _consonant_skeleton(q_low)
         for nw in n_words:
-            if len(nw) >= 5 and SequenceMatcher(None, q_compact, nw).ratio() >= 0.88:
+            if len(nw) >= 4 and SequenceMatcher(None, q_compact, nw).ratio() >= 0.80:
                 return (4, 150 + len(n_low) + sec_penalty)
+            if (
+                len(q_skel) >= 3
+                and len(nw) >= 4
+                and _consonant_skeleton(nw) == q_skel
+                and SequenceMatcher(None, q_compact, nw).ratio() >= 0.65
+            ):
+                return (4, 220 + len(n_low) + sec_penalty)
     return None
 
 
@@ -4020,16 +4037,17 @@ def _score_spotify_artist_match(req_artist: str, cand_artist: str) -> Optional[i
         ):
             return 14 if idx == 0 else 18
 
-    if len(req_norm) >= 3 and re.search(rf"\b{re.escape(req_norm)}\b", cand_norm):
+    req_words = req_norm.split()
+    if len(req_words) >= 2 and len(req_norm) >= 5 and re.search(rf"\b{re.escape(req_norm)}\b", cand_norm):
         return 16
 
     best_ratio = max(
         (SequenceMatcher(None, req_compact, p.replace(" ", "")).ratio() for p in parts if p),
         default=0.0,
     )
-    if len(req_compact) >= 4 and best_ratio >= 0.78:
+    if len(req_compact) >= 4 and best_ratio >= 0.82:
         return 24 + int((1.0 - best_ratio) * 100)
-    if len(req_compact) >= 3 and best_ratio >= 0.72 and req_compact[:1] == parts[0].replace(" ", "")[:1]:
+    if len(req_compact) >= 3 and best_ratio >= 0.78 and req_compact[:1] == parts[0].replace(" ", "")[:1]:
         return 32 + int((1.0 - best_ratio) * 100)
     return None
 

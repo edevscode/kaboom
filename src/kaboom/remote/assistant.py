@@ -325,10 +325,10 @@ _SPOTIFY_LIKED_SONGS_RE = re.compile(
 
 _SPOTIFY_PLAY_SONG_BY_ARTIST_RE = re.compile(
     r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
-    r"(?:(?:search[\s,]+(?:and|then|&)[\s,]+)?(?:i[\-\s]?play|play)|spotify[\s,]+play)"
+    r"(?:(playback)[\s,]+|(?:(?:search[\s,]+(?:and|then|&)[\s,]+)?(?:i[\-\s]?play|play)|spotify[\s,]+play)"
     r"(?:[\s,]+(?:mo|na|naman))?"
-    r"(?:[\s,]+(?:the[\s,]+song|song|track|yung|ang|ng))?"
-    r"[\s,]+[\"'\u201c]?(.+?)[\"'\u201d]?[\s,]+\bby\b[\s,]+[\"'\u201c]?(.+?)[\"'\u201d]?"
+    r"(?:[\s,]+(?:the[\s,]+song|song|track|yung|ang|ng))?[\s,]+)"
+    r"[\"'\u201c]?(.+?)[\"'\u201d]?[\s,]+\bby\b[\s,]+[\"'\u201c]?(.+?)[\"'\u201d]?"
     r"(?:[\s,]+(?:on|in|sa)[\s,]+spotify)?"
     r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
     re.IGNORECASE,
@@ -435,7 +435,15 @@ _MEDIA_SKIP_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Explicit open-website & Google search patterns
+# Explicit PC-app-ONLY identifier ("open app UiPath", "open app VS Code", "open program Word") — ZERO browser fallback!
+_OPEN_APP_EXPLICIT_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
+    r"(?:open|launch|start|buksan)[\s,]+(?:the[\s,]+|my[\s,]+)?"
+    r"(?:app|application|program|software|tool)[\s,:-]+(.+?)(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Explicit open-website & Google search patterns (NO bare "Google <anything>" so "Google Play" never false-triggers!)
 _OPEN_WEBSITE_EXPLICIT_RE = re.compile(
     r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
     r"(?:open|buksan|visit|browse|load|go\s+to)[\s,]+(?:the[\s,]+)?"
@@ -451,7 +459,7 @@ _VISIT_BROWSE_RE = re.compile(
 )
 _GOOGLE_SEARCH_RE = re.compile(
     r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
-    r"(?:google|search[\s,]+(?:(?:on|in|sa)[\s,]+google|the[\s,]+web|web|google))[\s,:-]+(.+?)"
+    r"(?:google[\s,]+search|search[\s,]+(?:(?:on|in|sa)[\s,]+google|the[\s,]+web|web|google))[\s,:-]+(.+?)"
     r"(?:[\s,]+(?:on|in|sa)[\s,]+(?:google\s+)?chrome)?[\s,.!?]*$",
     re.IGNORECASE,
 )
@@ -1312,8 +1320,12 @@ class DeeDeeAssistant:
 
         m_sp_song = _SPOTIFY_PLAY_SONG_BY_ARTIST_RE.match(clean_body)
         if m_sp_song:
-            sp_song = m_sp_song.group(1).strip(" .,:;!?\"'\u201c\u201d")
-            sp_artist = m_sp_song.group(2).strip(" .,:;!?\"'\u201c\u201d")
+            is_playback_merge = bool(m_sp_song.group(1))
+            sp_song = m_sp_song.group(2).strip(" .,:;!?\"'\u201c\u201d")
+            if is_playback_merge and sp_song and not sp_song.lower().startswith("back"):
+                # Whisper merged "Play Backburner" -> "Playback Burner"
+                sp_song = f"back{sp_song.lower()}" if len(sp_song.split()) == 1 else f"back {sp_song}"
+            sp_artist = m_sp_song.group(3).strip(" .,:;!?\"'\u201c\u201d")
             if sp_song and sp_artist and len(sp_song.split()) <= 8 and len(sp_artist.split()) <= 5:
                 reply = f"Okay{who}, searching and playing {sp_song} by {sp_artist} on Spotify now."
                 self._remember(raw, reply)
@@ -1372,6 +1384,35 @@ class DeeDeeAssistant:
                 show_live=visual_mod,
                 awake=not strict_keywords,
             )
+
+        #    4c-2b. Explicit PC-App-ONLY identifier ("open app UiPath", "open app VS Code", "open app Word")
+        #           NEVER falls back to browser or Google Search!
+        m_app_exp = _OPEN_APP_EXPLICIT_RE.match(clean_body)
+        if m_app_exp:
+            exp_app = m_app_exp.group(1).strip(" .,:;!?\"'`")
+            if exp_app and exp_app.lower() not in _NON_PROJECT_OPEN_WORDS:
+                canon_exp = normalize_app_key(exp_app)
+                if canon_exp in ("antigravity", "vscode", "cursor", "windsurf", "chrome", "edge", "firefox"):
+                    label = "Antigravity" if canon_exp == "antigravity" else canon_exp.title()
+                    reply = f"Okay{who}, I will open {label} now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="open_app",
+                        params={"app": canon_exp, "new_window": True},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+                label = exp_app.title() if exp_app.islower() else exp_app
+                reply = f"Okay{who}, I will open {label} on your PC now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="open_app",
+                    params={"app": exp_app, "new_window": False},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
 
         #    4c-3. Explicit Website / Google Search / "go to <domain>" commands (unlimited sites in Chrome)
         m_web_exp = _OPEN_WEBSITE_EXPLICIT_RE.match(clean_body)
@@ -1643,12 +1684,13 @@ class DeeDeeAssistant:
                 awake=not strict_keywords,
             )
 
-        #    4g. Direct open ("open youtube", "open spotify", "open onlinejobs.ph", "open <any PC app>", "open trackqa", "open animepahe"):
-        #        Priority: (1) special Windows tools/panels -> open_app,
-        #                  (2) known website shortcut (including Spotify!) or explicit dotted domain -> Chrome website,
-        #                  (3) ANY installed app on PC (Start Menu / App Paths / StartApps) -> open_app,
-        #                  (4) real project folder on PC -> open_project,
-        #                  (5) safe unlimited website DNS / Google search fallback -> open_website!
+        #    4g. Plain "open <name>" (Option A — Zero Blind Browser Fallback!):
+        #        ONLY matches 100%-verified targets:
+        #          (1) special Windows panels/tools -> open_app,
+        #          (2) known website shortcut (including Spotify!) or explicit dotted domain -> open_website,
+        #          (3) real local project folder on PC -> open_project,
+        #          (4) real installed app on PC (Start Menu / App Paths / StartApps) -> open_app.
+        #        NEVER randomly opens Chrome/Google Search for unverified words — use "open website <X>" or "search on google <X>"!
         m_direct = _DIRECT_OPEN_TARGET_RE.match(clean_body)
         if m_direct and not (plan.matched and plan.primary_action not in (None, "confirm", "menu")):
             article = (m_direct.group(1) or "").strip().lower()
@@ -1705,18 +1747,6 @@ class DeeDeeAssistant:
                         spoken_reply=reply,
                         action="open_app",
                         params={"app": cand, "new_window": False},
-                        show_live=visual_mod,
-                        awake=not strict_keywords,
-                    )
-
-                # 5) Unlimited website DNS / Google Search fallback (guarded against everyday non-web speech)
-                if normalize_app_key(cand) is None and _is_safe_bare_website_candidate(cand, article=article):
-                    reply = f"Okay{who}, I will open {cand} in Chrome now."
-                    self._remember(raw, reply)
-                    return AssistantTurnResult(
-                        spoken_reply=reply,
-                        action="open_website",
-                        params={"query": cand, "force_search": False},
                         show_live=visual_mod,
                         awake=not strict_keywords,
                     )

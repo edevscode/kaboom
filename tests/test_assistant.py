@@ -1387,10 +1387,11 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 ("open onlinejobs.ph", "onlinejobs.ph", False),
                 ("open online jobs dot ph", "online jobs dot ph", False),
                 ("open github", "github", False),
-                ("open animepahe", "animepahe", False),
+                ("open website animepahe", "animepahe", False),
                 ("open website vercel.app", "vercel.app", False),
                 ("go to myblog.dev", "myblog.dev", False),
-                ("google python asyncio", "python asyncio", True),
+                ("search on google python asyncio", "python asyncio", True),
+                ("google search python asyncio", "python asyncio", True),
             ]:
                 web_mock.reset_mock()
                 t = ctrl.handle_hud_command(
@@ -1845,9 +1846,11 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             ("you!", "LANY"),
         )
 
-        # Strict rejection of wrong artist, wrong song, karaoke, cover, tribute, slowed
+            # Strict rejection of wrong artist (including 1-word artist vs multi-word different artist like 'Niki G'!),
+            # wrong song, karaoke, cover, tribute, slowed
         for bad_btn, q_song, q_art in [
             ("Play XXL by Some Other Artist", "xxl", "lany"),
+            ("Play burner by niki g", "backburner", "niki"),
             ("Play Stuck by LANY", "xxl", "lany"),
             ("Play Cornelia Street (Karaoke Version) by Taylor Swift", "cornelia street", "taylor swift"),
             ("Play Cornelia Street (Cover) by Indie Singers", "cornelia street", "taylor swift"),
@@ -2026,6 +2029,7 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 ("play xxl by lany", "xxl", "lany"),
                 ("play somewhere in brooklyn by bruno mars", "somewhere in brooklyn", "bruno mars"),
                 ("play cornelia street by taylor swift", "cornelia street", "taylor swift"),
+                ("Playback Burner by NIKI", "backburner", "NIKI"),
                 ("search and play xxl by lany on spotify", "xxl", "lany"),
                 ("cornelia street by taylor swift", "cornelia street", "taylor swift"),
                 ("somewhere in brooklyn by bruno mars", "somewhere in brooklyn", "bruno mars"),
@@ -2065,6 +2069,34 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             r_vs = d.respond("open BScode.", strict_keywords=True)
             self.assertEqual(r_vs.action, "open_app")
             self.assertEqual(r_vs.params.get("app"), "vscode")
+
+            # Option A: Explicit `open app <X>` identifier NEVER falls back to browser/Google Search!
+            for app_cmd, exp_app in [
+                ("open app UiPath", "UiPath"),
+                ("open app BScode", "vscode"),
+                ("open app Workbench", "Workbench"),
+                ("open app Settings", "Settings"),
+                ("open app nonexistentapp999", "nonexistentapp999"),
+            ]:
+                r_ea = d.respond(app_cmd, strict_keywords=True)
+                self.assertEqual(r_ea.action, "open_app", f"Expected open_app for {app_cmd!r}")
+                self.assertEqual(r_ea.params.get("app"), exp_app)
+
+            # Option A: Plain `open <unknown>` and noisy `Google Play` / `Google, open Google` NEVER open Chrome!
+            for no_browser in (
+                "open randomunknownthing999",
+                "open nonexistentapp999",
+                "Google Play Store, open Google Play store",
+                "Google, open Google,",
+                "Google Play, open Google Play",
+            ):
+                r_nb = d.respond(
+                    no_browser,
+                    strict_keywords=True,
+                    folder_exists_fn=lambda _q: False,
+                    installed_app_exists_fn=lambda _q: False,
+                )
+                self.assertTrue(r_nb.ignored, f"Must NEVER blindly open browser for: {no_browser!r}")
 
 
 if __name__ == "__main__":
