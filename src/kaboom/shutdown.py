@@ -61,6 +61,7 @@ def run_countdown(
     check_escape_fn: Optional[Callable[[], Optional[str]]] = None,
     use_global_escape: bool = True,
     render_fn: Optional[Callable[[int], None]] = None,
+    action_label: str = "Shutting down Windows",
 ) -> CountdownResult:
     """Display a live countdown and allow instant cancellation via ESC.
 
@@ -105,7 +106,7 @@ def run_countdown(
                     render_fn(whole_sec)
                 else:
                     sys.stdout.write(
-                        f"\r  Shutting down Windows in {whole_sec}s... [Press ESC to cancel]   "
+                        f"\r  {action_label} in {whole_sec}s... [Press ESC to cancel]   "
                     )
                     sys.stdout.flush()
 
@@ -184,4 +185,37 @@ def execute_shutdown(
         logger.info("Windows shutdown command accepted (%s).", detail)
     else:
         logger.error("Windows shutdown failed: %s", detail)
+    return ok, detail
+
+
+def execute_restart(
+    logger: logging.Logger,
+    dry_run: bool = False,
+    no_restart: bool = False,
+    restart_fn: Optional[Callable[[], tuple[bool, str]]] = None,
+) -> tuple[bool, str]:
+    """Trigger a clean Windows restart (or simulate in dry-run / no-restart modes)."""
+    if dry_run:
+        msg = "Dry-run mode: Windows restart skipped."
+        logger.info(msg)
+        return True, msg
+
+    if no_restart:
+        msg = "No-restart flag set: Windows restart skipped."
+        logger.info(msg)
+        return True, msg
+
+    trigger = restart_fn or winapi.initiate_windows_restart
+    logger.info("Initiating Windows restart...")
+    for handler in logger.handlers:
+        try:
+            handler.flush()
+        except Exception:
+            pass
+
+    ok, detail = trigger()
+    if ok:
+        logger.info("Windows restart command accepted (%s).", detail)
+    else:
+        logger.error("Windows restart failed: %s", detail)
     return ok, detail

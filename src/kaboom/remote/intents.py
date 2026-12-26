@@ -130,10 +130,10 @@ def strip_assistant_prefix(text: str, assistant_name: str = "DeeDee") -> tuple[s
 
 # --- Safety-Ordered KABOOM Core Regex Rules (English + Taglish) ---
 
-# 1. Cancel ALWAYS checked first so "wag mag rest well" / "cancel shutdown" never triggers shutdown
+# 1. Cancel ALWAYS checked first so "wag mag rest well" / "cancel shutdown" / "cancel restart" never triggers power action
 _CANCEL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(cancel|abort|nevermind|never mind)\b"),
-    re.compile(r"\b(stop|halt)\b(?:\s+(?:shutdown|shut down|rest well|restwell|it|na|muna))?"),
+    re.compile(r"\b(stop|halt)\b(?:\s+(?:shutdown|shut down|rest well|restwell|restart|reboot|it|na|muna))?"),
     re.compile(r"\b(huwag|wag)\b(?:\s+(?:na|muna|ituloy|mag|i))?"),
     re.compile(r"\b(tigil|itigil|tama na|bawi|bawiin)\b"),
 )
@@ -143,6 +143,12 @@ _DRY_RUN_REST_WELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(preview|dry\s*run|simulate|test|silip|silipin)\b.*\b(rest\s*well|rest\s*will|shutdown|shut\s*down|temp|close)\b"),
     re.compile(r"\b(rest\s*well|rest\s*will|shutdown|shut\s*down)\b.*\b(preview|dry\s*run|simulate|test)\b"),
     re.compile(r"\b(check\s+open\s+apps|anong\s+nakabukas|ano\s+nakabukas|open\s+apps)\b"),
+)
+
+# 2b. Dry-Run Restart checked BEFORE Restart
+_DRY_RUN_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(preview|dry\s*run|simulate|test|silip|silipin)\b.*\b(restart|reboot)\b"),
+    re.compile(r"\b(restart|reboot)\b.*\b(preview|dry\s*run|simulate|test)\b"),
 )
 
 # 3. Dry-Run Wake Up checked BEFORE Wake Up
@@ -163,12 +169,16 @@ _CONFIRM_EXACT_PHRASES: frozenset[str] = frozenset(
         "confirm",
         "confirmed",
         "confirm rest well",
+        "confirm restart",
+        "confirm reboot",
         "confirm shutdown",
         "confirm shut down",
         "yes",
         "yes confirm",
         "yes please",
         "yes rest well",
+        "yes restart",
+        "yes reboot",
         "yes shutdown",
         "yeah",
         "yep",
@@ -203,6 +213,21 @@ _REST_WELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(shut\s*down|shutdown|power\s*off|turn\s*off)\b(?:\s+(?:the\s+|my\s+)?(?:pc|laptop|computer|windows))?"),
     re.compile(r"\b(patayin|i-?shut\s*down|patay\s+na)\b(?:\s+(?:na|mo|yung|ang|pc|laptop))?"),
     re.compile(r"\b(matulog\s+na|tulog\s+na|good\s*night|sleep\s+well)\b"),
+)
+
+# 6b. Restart (cleanup + reboot + automatic Wake Up recovery — ALWAYS requires confirmation!
+#     Strict patterns prevent accidental PC reboot on phrases like "restart spotify" or "restart the song".)
+_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:kaboom\s+)?(?:restart|reboot|irestart|i[\s-]*restart|mag[\s-]*restart)"
+        r"(?:\s+(?:mo|na|muna|now|please|pls|natin))?$"
+    ),
+    re.compile(
+        r"\b(?:restart|reboot|irestart|i[\s-]*restart|mag[\s-]*restart)\b\s+"
+        r"(?:(?:mo|na|natin)\s+)?(?:the\s+|my\s+|this\s+|ang\s+|yung\s+|ung\s+)?"
+        r"(?:pc|laptop|computer|windows|system|machine|unit|device)\b"
+    ),
+    re.compile(r"\bkaboom\s+(?:restart|reboot)\b"),
 )
 
 # 7. Wake Up (workspace restoration)
@@ -275,7 +300,7 @@ class RuleBasedIntentParser:
         base = (
             f"{self.assistant_name}, Antigravity, Chrome, VS Code, UiPath, Workbench, Notepad, Word, "
             "Settings, YouTube, Spotify, LANY, NIKI, new tab, incognito, open folder, chat panel, "
-            "type this prompt, maximize, minimize, close, play, pause, liked songs, Wake Up, Rest Well"
+            "type this prompt, maximize, minimize, close, play, pause, liked songs, Wake Up, Rest Well, Restart"
         )
         if extra_folder_names:
             extras: list[str] = []
@@ -310,14 +335,29 @@ class RuleBasedIntentParser:
             return IntentPlan(raw_text=raw, normalized_text="", addressed_assistant=addressed)
 
         visual_mod = _detect_visual_modifier(norm)
+        norm_no_visual = norm
+        if visual_mod is not None:
+            for vpat in (*_VISUAL_MONITOR_OFF_PATTERNS, *_VISUAL_WHILE_DOING_PATTERNS):
+                norm_no_visual = vpat.sub(" ", norm_no_visual)
+            # Clean up trailing connectors/pronouns left behind by inline visual clauses ("... and show while doing it")
+            norm_no_visual = re.sub(r"\b(?:and|at|tapos|then)\s+(?:it|this|that)\b", " ", norm_no_visual)
+            norm_no_visual = re.sub(r"\b(?:and|at|tapos|then)\s*$", "", norm_no_visual)
+            norm_no_visual = re.sub(r"\s+", " ", norm_no_visual).strip()
 
         # 0. Explicit "stop/hide live screen" checked before generic cancel so
         #    "wag na ipakita screen" disables visual monitor cleanly.
         if visual_mod is False:
-            # Only return standalone visual_monitor_off if no primary action like rest_well/wake_up is also requested
+            # Only return standalone visual_monitor_off if no primary action like rest_well/restart/wake_up is also requested
             has_primary = any(
-                pat.search(norm)
-                for pat in (*_REST_WELL_PATTERNS, *_WAKE_UP_PATTERNS, *_DRY_RUN_REST_WELL_PATTERNS, *_DRY_RUN_WAKE_UP_PATTERNS)
+                pat.search(norm_no_visual)
+                for pat in (
+                    *_REST_WELL_PATTERNS,
+                    *_RESTART_PATTERNS,
+                    *_WAKE_UP_PATTERNS,
+                    *_DRY_RUN_REST_WELL_PATTERNS,
+                    *_DRY_RUN_RESTART_PATTERNS,
+                    *_DRY_RUN_WAKE_UP_PATTERNS,
+                )
             )
             if not has_primary:
                 return IntentPlan(
@@ -356,6 +396,18 @@ class RuleBasedIntentParser:
                     normalized_text=norm,
                     steps=(ActionStep(action="dry_run_rest_well"),),
                     matched_rule="dry_run_rest_well",
+                    addressed_assistant=addressed,
+                    visual_monitor=visual_mod,
+                )
+
+        # 2b. Dry Run Restart
+        for pat in _DRY_RUN_RESTART_PATTERNS:
+            if pat.search(norm):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="dry_run_restart"),),
+                    matched_rule="dry_run_restart",
                     addressed_assistant=addressed,
                     visual_monitor=visual_mod,
                 )
@@ -401,6 +453,18 @@ class RuleBasedIntentParser:
                     normalized_text=norm,
                     steps=(ActionStep(action="rest_well", requires_confirmation=True),),
                     matched_rule="rest_well",
+                    addressed_assistant=addressed,
+                    visual_monitor=visual_mod,
+                )
+
+        # 6b. Restart (requires confirmation!)
+        for pat in _RESTART_PATTERNS:
+            if pat.search(norm_no_visual):
+                return IntentPlan(
+                    raw_text=raw,
+                    normalized_text=norm,
+                    steps=(ActionStep(action="restart", requires_confirmation=True),),
+                    matched_rule="restart",
                     addressed_assistant=addressed,
                     visual_monitor=visual_mod,
                 )

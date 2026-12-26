@@ -29,6 +29,16 @@ def get_default_snapshot_path() -> Path:
     return get_default_snapshot_dir() / "workspace_snapshot.json"
 
 
+def get_pending_restart_marker_path() -> Path:
+    """Return the pending post-restart auto-recovery marker path."""
+    return get_default_snapshot_dir() / "pending_restart_restore.json"
+
+
+def get_restart_recovery_result_path() -> Path:
+    """Return the one-shot post-restart recovery result file path."""
+    return get_default_snapshot_dir() / "restart_recovery_result.json"
+
+
 def get_default_remote_config_path() -> Path:
     """Return the local-only configuration file path for KABOOM - Remote."""
     return get_app_data_dir() / "remote_config.json"

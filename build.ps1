@@ -2,11 +2,12 @@
 .SYNOPSIS
     Build standalone KABOOM executables:
     - dist\KABOOM-RestWell.exe
+    - dist\KABOOM-Restart.exe
     - dist\KABOOM-WakeUp.exe
     - dist\KABOOM-Remote.exe
 #>
 param(
-    [ValidateSet("All", "RestWell", "WakeUp", "Remote")]
+    [ValidateSet("All", "RestWell", "Restart", "WakeUp", "Remote")]
     [string]$Target = "All",
     [switch]$CreateShortcuts,
     [switch]$RemoveLegacyShortcut,
@@ -28,6 +29,7 @@ if ($LASTEXITCODE -ne 0) {
 $RequiredIcons = @(
     (Join-Path $PSScriptRoot "assets\rest_well.ico"),
     (Join-Path $PSScriptRoot "assets\wake_up.ico"),
+    (Join-Path $PSScriptRoot "assets\restart.ico"),
     (Join-Path $PSScriptRoot "assets\kaboom.ico")
 )
 $MissingIcons = $RequiredIcons | Where-Object { -not (Test-Path $_) }
@@ -45,6 +47,13 @@ if ($Target -eq "All" -or $Target -eq "RestWell") {
         Name = "KABOOM-RestWell"
         Spec = Join-Path $PSScriptRoot "specs\rest_well.spec"
         Exe  = Join-Path $PSScriptRoot "dist\KABOOM-RestWell.exe"
+    }
+}
+if ($Target -eq "All" -or $Target -eq "Restart") {
+    $BuildTargets += @{
+        Name = "KABOOM-Restart"
+        Spec = Join-Path $PSScriptRoot "specs\restart.spec"
+        Exe  = Join-Path $PSScriptRoot "dist\KABOOM-Restart.exe"
     }
 }
 if ($Target -eq "All" -or $Target -eq "WakeUp") {

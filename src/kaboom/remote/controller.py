@@ -63,6 +63,12 @@ from kaboom.remote.voice import (
     is_local_whisper_available,
 )
 from kaboom.shared.paths import get_default_log_dir, get_default_snapshot_path
+from kaboom.shared.restart_recovery import (
+    arm_post_restart_recovery,
+    claim_pending_restart_recovery,
+    consume_recovery_result,
+    disarm_post_restart_recovery,
+)
 from kaboom.shared.snapshot import (
     SnapshotValidationError,
     build_snapshot_from_targets,
@@ -71,7 +77,7 @@ from kaboom.shared.snapshot import (
     save_snapshot_atomic,
     update_snapshot_with_closure_report,
 )
-from kaboom.shutdown import execute_shutdown, run_countdown
+from kaboom.shutdown import execute_restart, execute_shutdown, run_countdown
 from kaboom.temp_cleaner import clean_temp_directories, format_bytes
 from kaboom.wakeup.restorer import restore_workspace
 
@@ -98,11 +104,14 @@ def build_main_keyboard(
                 {"text": "🟢 Wake Up", "callback_data": "run_wake_up"},
             ],
             [
+                {"text": "🔄 Restart", "callback_data": "prompt_restart"},
                 {"text": "📊 Status", "callback_data": "show_status"},
-                {"text": "🧪 Dry Run", "callback_data": "prompt_dry_run"},
             ],
             [
+                {"text": "🧪 Dry Run", "callback_data": "prompt_dry_run"},
                 {"text": "📸 Screen", "callback_data": "snap_screen"},
+            ],
+            [
                 {"text": "👁️ Live View", "callback_data": "start_live_screen"},
             ],
         ]
@@ -143,6 +152,9 @@ def build_dry_run_menu_keyboard() -> dict[str, Any]:
                 {"text": "☀️ Preview Wake Up", "callback_data": "run_dry_run_wake_up"},
             ],
             [
+                {"text": "🔄 Preview Restart", "callback_data": "run_dry_run_restart"},
+            ],
+            [
                 {"text": "⬅️ Back", "callback_data": "back_to_menu"},
             ],
         ]
@@ -160,10 +172,29 @@ def build_confirm_rest_well_keyboard(nonce: str) -> dict[str, Any]:
     }
 
 
+def build_confirm_restart_keyboard(nonce: str) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Confirm Restart", "callback_data": f"confirm_rs:{nonce}"},
+                {"text": "❌ Cancel", "callback_data": "cancel_prompt"},
+            ]
+        ]
+    }
+
+
 def build_cancel_shutdown_keyboard() -> dict[str, Any]:
     return {
         "inline_keyboard": [
             [{"text": "🛑 Cancel Shutdown", "callback_data": "cancel_shutdown"}]
+        ]
+    }
+
+
+def build_cancel_restart_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "🛑 Cancel Restart", "callback_data": "cancel_shutdown"}]
         ]
     }
 
@@ -189,6 +220,11 @@ class KaboomRemoteController:
         snapshot_path: Optional[Path] = None,
         log_dir: Optional[Path] = None,
         shutdown_fn: Optional[Callable[[], tuple[bool, str]]] = None,
+        restart_fn: Optional[Callable[[], tuple[bool, str]]] = None,
+        arm_recovery_fn: Optional[Callable[..., Any]] = None,
+        disarm_recovery_fn: Optional[Callable[..., Any]] = None,
+        pending_marker_path: Optional[Path] = None,
+        recovery_result_path: Optional[Path] = None,
         use_global_escape: bool = True,
         hostname: Optional[str] = None,
         background_mode: bool = False,
@@ -227,6 +263,19 @@ class KaboomRemoteController:
         self.snapshot_path = Path(snapshot_path) if snapshot_path else get_default_snapshot_path()
         self.log_dir = Path(log_dir) if log_dir else get_default_log_dir()
         self._shutdown_fn = shutdown_fn
+        self._restart_fn = restart_fn
+        self._arm_recovery_fn = arm_recovery_fn
+        self._disarm_recovery_fn = disarm_recovery_fn
+        self._pending_marker_path = (
+            Path(pending_marker_path)
+            if pending_marker_path
+            else self.snapshot_path.parent / "pending_restart_restore.json"
+        )
+        self._recovery_result_path = (
+            Path(recovery_result_path)
+            if recovery_result_path
+            else self.snapshot_path.parent / "restart_recovery_result.json"
+        )
         self._use_global_escape = use_global_escape
         self.hostname = hostname or socket.gethostname()
         self._background_mode = background_mode
@@ -291,6 +340,7 @@ class KaboomRemoteController:
         self._busy_action: Optional[str] = None
         self._warmup_in_progress: bool = False
         self._pending_confirm_nonce: Optional[str] = None
+        self._pending_confirm_action: str = "rest_well"  # "rest_well" | "restart"
         self._pending_confirm_expires: float = 0.0
         self._pending_confirm_visual: Optional[bool] = None
         self._hud_last_reply: str = ""
@@ -882,20 +932,27 @@ class KaboomRemoteController:
         return f"Your PC is {state_str}, uptime {_format_uptime()}. {snap_part}"
 
     def _run_hud_dry_run_spoken(self, kind: str) -> str:
-        """Run a safe read-only Rest Well or Wake Up preview and return a spoken summary."""
-        if kind == "dry_run_rest_well":
+        """Run a safe read-only Rest Well, Restart, or Wake Up preview and return a spoken summary."""
+        if kind in ("dry_run_rest_well", "dry_run_restart"):
+            is_restart = kind == "dry_run_restart"
             try:
                 user_apps, _, _ = discover_user_applications(logger=self.logger)
                 temp_report = clean_temp_directories(dry_run=True, logger=self.logger)
                 n_apps = len(user_apps)
-                freed = format_bytes(temp_report.bytes_freed)
+                freed = format_bytes(temp_report.total_bytes_freed)
+                if is_restart:
+                    return (
+                        f"Restart preview: {n_apps} open {'app' if n_apps == 1 else 'apps'} would be saved and closed, "
+                        f"about {freed} of temporary files would be cleaned, and your workspace would auto-recover after reboot. "
+                        "Nothing was touched."
+                    )
                 return (
                     f"Rest Well preview: {n_apps} open {'app' if n_apps == 1 else 'apps'} would be saved and closed, "
                     f"and about {freed} of temporary files would be cleaned. Nothing was touched."
                 )
             except Exception as exc:
-                self.logger.warning("HUD dry_run_rest_well failed: %s", exc)
-                return "Sorry, I couldn't complete the Rest Well preview right now."
+                self.logger.warning("HUD %s failed: %s", kind, exc)
+                return f"Sorry, I couldn't complete the {'Restart' if is_restart else 'Rest Well'} preview right now."
 
         try:
             snap, _ = load_snapshot(snapshot_path=self.snapshot_path, logger=self.logger)
@@ -1009,7 +1066,7 @@ class KaboomRemoteController:
                 "status": self.get_hud_status_dict(),
             }
 
-        if action in ("dry_run_rest_well", "dry_run_wake_up"):
+        if action in ("dry_run_rest_well", "dry_run_restart", "dry_run_wake_up"):
             summary = self._run_hud_dry_run_spoken(action)
             self._set_hud_reply(summary)
             return {
@@ -1025,10 +1082,13 @@ class KaboomRemoteController:
         if action == "confirm":
             expired = False
             busy_name = None
+            confirm_kind = "rest_well"
             with self._state_lock:
                 expected = self._pending_confirm_nonce
                 expires = self._pending_confirm_expires
+                confirm_kind = self._pending_confirm_action
                 self._pending_confirm_nonce = None
+                self._pending_confirm_action = "rest_well"
                 self._pending_confirm_expires = 0.0
                 self._pending_confirm_visual = None
                 if not expected or now > expires:
@@ -1036,10 +1096,10 @@ class KaboomRemoteController:
                 elif self._busy_action is not None:
                     busy_name = self._busy_action
                 else:
-                    self._busy_action = "Rest Well"
+                    self._busy_action = "Restart" if confirm_kind == "restart" else "Rest Well"
                     self._cancel_shutdown_event.clear()
             if expired:
-                msg = "That confirmation expired. Say Rest Well again if you still want to shut down."
+                msg = "That confirmation expired. Say Rest Well or Restart again if you want to proceed."
                 return {
                     "ok": False,
                     "spoken_reply": msg,
@@ -1060,11 +1120,18 @@ class KaboomRemoteController:
                     "show_live": live_flag,
                     "status": self.get_hud_status_dict(),
                 }
-            msg_id = self._safe_send(
-                f"🔄 Starting KABOOM - Rest Well on {self.hostname}...",
-                reply_markup=build_cancel_shutdown_keyboard(),
-            )
-            self._start_worker(target=self._run_rest_well_worker, args=(msg_id, False))
+            if confirm_kind == "restart":
+                msg_id = self._safe_send(
+                    f"🔄 Starting KABOOM - Restart on {self.hostname}...",
+                    reply_markup=build_cancel_restart_keyboard(),
+                )
+                self._start_worker(target=self._run_restart_worker, args=(msg_id, False))
+            else:
+                msg_id = self._safe_send(
+                    f"🔄 Starting KABOOM - Rest Well on {self.hostname}...",
+                    reply_markup=build_cancel_shutdown_keyboard(),
+                )
+                self._start_worker(target=self._run_rest_well_worker, args=(msg_id, False))
             return {
                 "ok": True,
                 "spoken_reply": "",
@@ -1099,6 +1166,7 @@ class KaboomRemoteController:
         now = time.monotonic()
         with self._state_lock:
             confirm_pending = bool(self._pending_confirm_nonce and now <= self._pending_confirm_expires)
+            confirm_action = self._pending_confirm_action
             busy_action = self._busy_action
 
         fg_ctx = self._foreground_ctx_fn() if self._enforce_hierarchy else None
@@ -1110,6 +1178,7 @@ class KaboomRemoteController:
             strict_keywords=strict_keywords,
             multi_chunk_prompt=multi_chunk_prompt,
             foreground_ctx=fg_ctx,
+            confirm_action=confirm_action,
         )
         action = turn.action
         spoken = turn.spoken_reply
@@ -1199,10 +1268,11 @@ class KaboomRemoteController:
                 active = self._busy_action
                 had_pending = self._pending_confirm_nonce is not None
                 self._pending_confirm_nonce = None
+                self._pending_confirm_action = "rest_well"
                 self._pending_confirm_expires = 0.0
                 self._pending_confirm_visual = None
                 self._pending_hud_action = None
-            if active == "Rest Well":
+            if active in ("Rest Well", "Restart"):
                 self._cancel_shutdown_event.set()
                 return _finish(f"{prefix}🛑 {spoken}")
             if had_pending:
@@ -1217,7 +1287,7 @@ class KaboomRemoteController:
                     confirm_visual = self._pending_confirm_visual
                     busy_name = self._busy_action
                 if not expected or now > expires:
-                    msg = "There's no pending Rest Well confirmation right now, or it expired. Say Rest Well first."
+                    msg = "There's no pending confirmation right now, or it expired. Say Rest Well or Restart first."
                     return _finish(f"{prefix}{msg}", spoken_text=msg)
                 if busy_name is not None:
                     msg = f"I'm currently busy running {busy_name}."
@@ -1232,11 +1302,14 @@ class KaboomRemoteController:
             expired = False
             busy_name = None
             confirm_visual = None
+            confirm_kind = "rest_well"
             with self._state_lock:
                 expected = self._pending_confirm_nonce
                 expires = self._pending_confirm_expires
                 confirm_visual = self._pending_confirm_visual
+                confirm_kind = self._pending_confirm_action
                 self._pending_confirm_nonce = None
+                self._pending_confirm_action = "rest_well"
                 self._pending_confirm_expires = 0.0
                 self._pending_confirm_visual = None
                 if not expected or now > expires:
@@ -1244,11 +1317,11 @@ class KaboomRemoteController:
                 elif self._busy_action is not None:
                     busy_name = self._busy_action
                 else:
-                    self._busy_action = "Rest Well"
+                    self._busy_action = "Restart" if confirm_kind == "restart" else "Rest Well"
                     self._cancel_shutdown_event.clear()
 
             if expired:
-                msg = "There's no pending Rest Well confirmation right now, or it expired. Say Rest Well first."
+                msg = "There's no pending confirmation right now, or it expired. Say Rest Well or Restart first."
                 return _finish(f"{prefix}{msg}", spoken_text=msg)
             if busy_name is not None:
                 msg = f"I'm currently busy running {busy_name}."
@@ -1258,11 +1331,15 @@ class KaboomRemoteController:
             if live_flag:
                 with self._state_lock:
                     self._hud_live_requested = True
-            msg_id = self._safe_send(f"🔄 Starting KABOOM - Rest Well on {self.hostname}...", reply_markup=build_cancel_shutdown_keyboard())
-            self._start_worker(target=self._run_rest_well_worker, args=(msg_id, False))
+            if confirm_kind == "restart":
+                msg_id = self._safe_send(f"🔄 Starting KABOOM - Restart on {self.hostname}...", reply_markup=build_cancel_restart_keyboard())
+                self._start_worker(target=self._run_restart_worker, args=(msg_id, False))
+            else:
+                msg_id = self._safe_send(f"🔄 Starting KABOOM - Rest Well on {self.hostname}...", reply_markup=build_cancel_shutdown_keyboard())
+                self._start_worker(target=self._run_rest_well_worker, args=(msg_id, False))
             return _finish(f"{prefix}🔄 {spoken}", live_flag=live_flag)
 
-        if action == "rest_well":
+        if action in ("rest_well", "restart"):
             busy_name = None
             nonce = ""
             with self._state_lock:
@@ -1271,6 +1348,7 @@ class KaboomRemoteController:
                 else:
                     nonce = secrets.token_hex(8)
                     self._pending_confirm_nonce = nonce
+                    self._pending_confirm_action = action
                     self._pending_confirm_expires = time.monotonic() + CONFIRM_EXPIRY_SECONDS
                     self._pending_confirm_visual = turn.show_live
             if busy_name is not None:
@@ -1310,20 +1388,22 @@ class KaboomRemoteController:
             self._start_worker(target=self._run_wake_up_worker, args=(msg_id, False, False))
             return _finish(f"{prefix}🔄 {spoken}", live_flag=live_flag)
 
-        if action == "dry_run_rest_well":
+        if action in ("dry_run_rest_well", "dry_run_restart"):
             if defer_execution:
-                action_id = self._queue_pending_hud_action("dry_run_rest_well", {}, None)
+                action_id = self._queue_pending_hud_action(action, {}, None)
                 return _finish(f"{prefix}🔄 {spoken}", pending_action_id=action_id)
             busy_name = None
+            is_restart = action == "dry_run_restart"
             with self._state_lock:
                 if self._busy_action is not None:
                     busy_name = self._busy_action
                 else:
-                    self._busy_action = "Rest Well Dry Run"
+                    self._busy_action = "Restart Dry Run" if is_restart else "Rest Well Dry Run"
             if busy_name is not None:
                 msg = f"I'm currently busy running {busy_name}."
                 return _finish(f"{prefix}⏳ {msg}", spoken_text=msg)
-            self._start_worker(target=self._run_rest_well_dry_run_worker, args=(None,))
+            worker = self._run_restart_dry_run_worker if is_restart else self._run_rest_well_dry_run_worker
+            self._start_worker(target=worker, args=(None,))
             return _finish(f"{prefix}🔄 {spoken}")
 
         if action == "dry_run_wake_up":
@@ -1824,7 +1904,7 @@ class KaboomRemoteController:
                 winapi.set_efficiency_mode(True)
                 winapi.trim_working_set()
 
-    def _run_rest_well_dry_run_worker(self, message_id: Optional[int]) -> None:
+    def _run_rest_well_dry_run_worker(self, message_id: Optional[int], is_restart: bool = False) -> None:
         if self._background_mode:
             winapi.set_efficiency_mode(False)
         try:
@@ -1842,12 +1922,19 @@ class KaboomRemoteController:
                 extra_protected=[self.log_dir, self.snapshot_path.parent],
             )
 
+            header = (
+                f"🔄 KABOOM Restart Dry Run Preview ({self.hostname})"
+                if is_restart
+                else f"🌙 KABOOM Rest Well Dry Run Preview ({self.hostname})"
+            )
             lines = [
-                f"🌙 KABOOM Rest Well Dry Run Preview ({self.hostname})",
+                header,
                 f"• Would close: {len(app_report.closed)} | Deferred/Protected: {len(app_report.skipped)}",
                 f"• Temp would free: {format_bytes(temp_report.total_bytes_freed)} "
                 f"({temp_report.total_files_deleted} file(s), {temp_report.total_dirs_deleted} folder(s))",
             ]
+            if is_restart:
+                lines.append("• Post-reboot: KABOOM - Wake Up would auto-recover your workspace on next login.")
 
             dirty_names = [t.name for t in targets if t.dirty_titles]
             if dirty_names:
@@ -1871,14 +1958,16 @@ class KaboomRemoteController:
             else:
                 lines.append("• No open user applications detected.")
 
-            lines.append("\nNo apps closed, no files deleted, no shutdown triggered.")
+            tail_action = "restart" if is_restart else "shutdown"
+            lines.append(f"\nNo apps closed, no files deleted, no {tail_action} triggered.")
             summary_text = "\n".join(lines)
             self._set_hud_reply(summary_text)
             if message_id is not None:
                 self._safe_edit(message_id, summary_text, reply_markup=self._main_keyboard())
         except Exception as exc:
-            self.logger.exception("Unhandled error in remote Rest Well dry-run worker: %s", exc)
-            err_txt = f"❌ Rest Well Dry Run encountered an unexpected error ({exc}). Check remote.log."
+            label = "Restart" if is_restart else "Rest Well"
+            self.logger.exception("Unhandled error in remote %s dry-run worker: %s", label, exc)
+            err_txt = f"❌ {label} Dry Run encountered an unexpected error ({exc}). Check remote.log."
             self._set_hud_reply(err_txt)
             if message_id is not None:
                 self._safe_edit(message_id, err_txt, reply_markup=self._main_keyboard())
@@ -1889,17 +1978,36 @@ class KaboomRemoteController:
                 winapi.set_efficiency_mode(True)
                 winapi.trim_working_set()
 
+    def _run_restart_dry_run_worker(self, message_id: Optional[int]) -> None:
+        self._run_rest_well_dry_run_worker(message_id, is_restart=True)
+
     def _run_rest_well_worker(self, message_id: Optional[int], show_live: bool = False) -> None:
+        self._run_power_worker(message_id=message_id, show_live=show_live, is_restart=False)
+
+    def _run_restart_worker(self, message_id: Optional[int], show_live: bool = False) -> None:
+        self._run_power_worker(message_id=message_id, show_live=show_live, is_restart=True)
+
+    def _run_power_worker(
+        self,
+        message_id: Optional[int],
+        show_live: bool = False,
+        is_restart: bool = False,
+    ) -> None:
+        title = "KABOOM - Restart" if is_restart else "KABOOM - Rest Well"
+        noun = "Restart" if is_restart else "Shutdown"
+        noun_lower = noun.lower()
+        cancel_kb = build_cancel_restart_keyboard() if is_restart else build_cancel_shutdown_keyboard()
         if self._background_mode:
             winapi.set_efficiency_mode(False)
         if show_live:
-            self.start_live_screen(label="🔴 Monitoring Rest Well...", max_frames=min(12, self._live_max_frames))
+            live_lbl = "🔄 Monitoring Restart..." if is_restart else "🔴 Monitoring Rest Well..."
+            self.start_live_screen(label=live_lbl, max_frames=min(12, self._live_max_frames))
         try:
             self._safe_edit(
                 message_id,
-                f"🔄 Running KABOOM - Rest Well on {self.hostname}...\n"
+                f"🔄 Running {title} on {self.hostname}...\n"
                 "1/4 Capturing workspace snapshot & closing apps...",
-                reply_markup=build_cancel_shutdown_keyboard(),
+                reply_markup=cancel_kb,
             )
 
             discovered = discover_user_applications(logger=self.logger)
@@ -1916,7 +2024,7 @@ class KaboomRemoteController:
                 )
                 pre_close_saved = True
             except Exception as exc:
-                self.logger.error("Remote Rest Well: failed pre-close snapshot save: %s", exc)
+                self.logger.error("Remote %s: failed pre-close snapshot save: %s", title, exc)
 
             close_started_ts = time.time()
             app_report = close_user_applications(
@@ -1943,7 +2051,7 @@ class KaboomRemoteController:
                     preserve_backup=(not pre_close_saved),
                 )
             except Exception as exc:
-                self.logger.error("Remote Rest Well: failed post-close snapshot update: %s", exc)
+                self.logger.error("Remote %s: failed post-close snapshot update: %s", title, exc)
 
             temp_report = clean_temp_directories(
                 logger=self.logger,
@@ -1970,7 +2078,7 @@ class KaboomRemoteController:
             if self._cancel_shutdown_event.is_set():
                 self._safe_edit(
                     message_id,
-                    "✅ Shutdown cancelled from Telegram!\n"
+                    f"✅ {noun} cancelled from Telegram!\n"
                     "Snapshot & cleanup finished safely; laptop stayed ON.\n"
                     + "\n".join(summary_lines),
                     reply_markup=self._main_keyboard(),
@@ -1979,12 +2087,13 @@ class KaboomRemoteController:
 
             countdown_sec = max(0, int(self.config.rest_well_countdown))
             if countdown_sec > 0:
+                verb_ing = "Restarting" if is_restart else "Shutting down"
                 self._safe_edit(
                     message_id,
-                    f"⏳ Shutting down {self.hostname} in {countdown_sec}s...\n"
+                    f"⏳ {verb_ing} {self.hostname} in {countdown_sec}s...\n"
                     + "\n".join(summary_lines)
                     + "\n\nTap Cancel below (or press ESC on laptop) to abort.",
-                    reply_markup=build_cancel_shutdown_keyboard(),
+                    reply_markup=cancel_kb,
                 )
 
             cd_result = run_countdown(
@@ -1993,43 +2102,85 @@ class KaboomRemoteController:
                 check_escape_fn=lambda: "Cancelled from Telegram" if self._cancel_shutdown_event.is_set() else None,
                 use_global_escape=self._use_global_escape,
                 render_fn=lambda _rem: None,
+                action_label="Restarting Windows" if is_restart else "Shutting down Windows",
             )
 
             if cd_result.cancelled:
                 cancel_txt = (
-                    f"✅ Shutdown cancelled ({cd_result.reason})!\n"
+                    f"✅ {noun} cancelled ({cd_result.reason})!\n"
                     f"{self.hostname} stays ON.\n" + "\n".join(summary_lines)
                 )
                 self._set_hud_reply(cancel_txt)
                 self._safe_edit(message_id, cancel_txt, reply_markup=self._main_keyboard())
                 return
 
+            recovery_armed = False
+            if is_restart:
+                try:
+                    arm_fn = self._arm_recovery_fn or arm_post_restart_recovery
+                    arm_fn(
+                        snapshot_path=self.snapshot_path,
+                        source="remote_telegram",
+                        notify_telegram=True,
+                        marker_path=self._pending_marker_path,
+                        result_path=self._recovery_result_path,
+                        logger=self.logger,
+                    )
+                    recovery_armed = True
+                except Exception as arm_exc:
+                    self.logger.error("Remote Restart: failed arming post-restart auto-recovery: %s", arm_exc)
+
             self.stop_live_screen(wait=False)
-            shut_txt = f"🔴 Shutting down {self.hostname} now… Rest well!\n" + "\n".join(summary_lines)
-            self._set_hud_reply(shut_txt)
-            self._safe_edit(message_id, shut_txt, reply_markup=None)
+            if is_restart:
+                action_txt = (
+                    f"🔄 Restarting {self.hostname} now… Your workspace will auto-recover after login!\n"
+                    + "\n".join(summary_lines)
+                )
+            else:
+                action_txt = f"🔴 Shutting down {self.hostname} now… Rest well!\n" + "\n".join(summary_lines)
+            self._set_hud_reply(action_txt)
+            self._safe_edit(message_id, action_txt, reply_markup=None)
             if self._before_shutdown_hook is not None:
                 try:
                     self._before_shutdown_hook()
                 except Exception:
                     pass
 
-            ok, detail = execute_shutdown(
-                logger=self.logger,
-                dry_run=False,
-                no_shutdown=False,
-                shutdown_fn=self._shutdown_fn,
-            )
-            if not ok:
-                self._safe_send(
-                    f"❌ Windows shutdown failed: {detail}",
-                    reply_markup=self._main_keyboard(),
+            if is_restart:
+                ok, detail = execute_restart(
+                    logger=self.logger,
+                    dry_run=False,
+                    no_restart=False,
+                    restart_fn=self._restart_fn,
                 )
+                if not ok:
+                    if recovery_armed:
+                        disarm_fn = self._disarm_recovery_fn or disarm_post_restart_recovery
+                        try:
+                            disarm_fn(marker_path=self._pending_marker_path, logger=self.logger)
+                        except Exception:
+                            pass
+                    self._safe_send(
+                        f"❌ Windows restart failed: {detail}",
+                        reply_markup=self._main_keyboard(),
+                    )
+            else:
+                ok, detail = execute_shutdown(
+                    logger=self.logger,
+                    dry_run=False,
+                    no_shutdown=False,
+                    shutdown_fn=self._shutdown_fn,
+                )
+                if not ok:
+                    self._safe_send(
+                        f"❌ Windows shutdown failed: {detail}",
+                        reply_markup=self._main_keyboard(),
+                    )
         except Exception as exc:
-            self.logger.exception("Unhandled error in remote Rest Well worker: %s", exc)
+            self.logger.exception("Unhandled error in remote %s worker: %s", title, exc)
             self._safe_edit(
                 message_id,
-                f"❌ Rest Well encountered an unexpected error ({exc}). Check remote.log.",
+                f"❌ {noun_lower.title()} encountered an unexpected error ({exc}). Check remote.log.",
                 reply_markup=self._main_keyboard(),
             )
         finally:
@@ -2098,20 +2249,23 @@ class KaboomRemoteController:
         with self._state_lock:
             active = self._busy_action
             had_pending = self._pending_confirm_nonce is not None
+            pending_act = self._pending_confirm_action
             self._pending_confirm_nonce = None
+            self._pending_confirm_action = "rest_well"
             self._pending_confirm_expires = 0.0
 
-        if active == "Rest Well":
+        if active in ("Rest Well", "Restart"):
             self._cancel_shutdown_event.set()
-            self._safe_send(f"{prefix}🛑 Cancel signal sent to Rest Well countdown.")
+            self._safe_send(f"{prefix}🛑 Cancel signal sent to {active} countdown.")
         elif had_pending:
+            label = "Restart" if pending_act == "restart" else "Rest Well"
             self._safe_send(
-                f"{prefix}✅ Cancelled pending Rest Well confirmation.",
+                f"{prefix}✅ Cancelled pending {label} confirmation.",
                 reply_markup=self._main_keyboard(),
             )
         else:
             self._safe_send(
-                f"{prefix}No active shutdown to cancel.",
+                f"{prefix}No active shutdown or restart to cancel.",
                 reply_markup=self._main_keyboard(),
             )
 
@@ -2208,11 +2362,14 @@ class KaboomRemoteController:
             expired = False
             busy_name: Optional[str] = None
             confirm_visual: Optional[bool] = None
+            confirm_kind = "rest_well"
             with self._state_lock:
                 expected = self._pending_confirm_nonce
                 expires = self._pending_confirm_expires
                 confirm_visual = self._pending_confirm_visual
+                confirm_kind = self._pending_confirm_action
                 self._pending_confirm_nonce = None
+                self._pending_confirm_action = "rest_well"
                 self._pending_confirm_expires = 0.0
                 self._pending_confirm_visual = None
                 if not expected or now > expires:
@@ -2220,12 +2377,12 @@ class KaboomRemoteController:
                 elif self._busy_action is not None:
                     busy_name = self._busy_action
                 else:
-                    self._busy_action = "Rest Well"
+                    self._busy_action = "Restart" if confirm_kind == "restart" else "Rest Well"
                     self._cancel_shutdown_event.clear()
 
             if expired:
                 self._safe_send(
-                    f"{heard_prefix}No pending Rest Well confirmation (or it expired). Say \"Rest Well\" first.",
+                    f"{heard_prefix}No pending Rest Well confirmation (or Restart confirmation expired). Say \"Rest Well\" or \"Restart\" first.",
                     reply_markup=self._main_keyboard(),
                 )
                 return
@@ -2237,14 +2394,22 @@ class KaboomRemoteController:
                 return
 
             show_live = self._should_show_live_for_action(confirm_visual)
-            msg_id = self._safe_send(
-                f"{heard_prefix}🔄 Starting KABOOM - Rest Well on {self.hostname}...",
-                reply_markup=build_cancel_shutdown_keyboard(),
-            )
-            self._start_worker(target=self._run_rest_well_worker, args=(msg_id, show_live))
+            if confirm_kind == "restart":
+                msg_id = self._safe_send(
+                    f"{heard_prefix}🔄 Starting KABOOM - Restart on {self.hostname}...",
+                    reply_markup=build_cancel_restart_keyboard(),
+                )
+                self._start_worker(target=self._run_restart_worker, args=(msg_id, show_live))
+            else:
+                msg_id = self._safe_send(
+                    f"{heard_prefix}🔄 Starting KABOOM - Rest Well on {self.hostname}...",
+                    reply_markup=build_cancel_shutdown_keyboard(),
+                )
+                self._start_worker(target=self._run_rest_well_worker, args=(msg_id, show_live))
             return
 
-        if action == "rest_well":
+        if action in ("rest_well", "restart"):
+            is_restart = action == "restart"
             busy_name = None
             nonce = ""
             with self._state_lock:
@@ -2253,8 +2418,8 @@ class KaboomRemoteController:
                 else:
                     nonce = secrets.token_hex(8)
                     self._pending_confirm_nonce = nonce
+                    self._pending_confirm_action = action
                     self._pending_confirm_expires = time.monotonic() + CONFIRM_EXPIRY_SECONDS
-                    self._pending_confirm_visual = None
                     self._pending_confirm_visual = plan.visual_monitor
 
             if busy_name is not None:
@@ -2264,15 +2429,27 @@ class KaboomRemoteController:
                 )
                 return
 
-            live_note = "\n👁️ Live screen monitoring will run while Rest Well executes." if self._should_show_live_for_action(plan.visual_monitor) else ""
-            self._safe_send(
-                f"{heard_prefix}⚠️ Confirm KABOOM - Rest Well on {self.hostname}?\n\n"
-                "This will save your workspace snapshot (including browser tabs), "
-                "gracefully close apps, clean temp files, and shut down Windows."
-                f"{live_note}\n\n"
-                "Tap ✅ Confirm below or say \"confirm\" / \"oo\" within 30s.",
-                reply_markup=build_confirm_rest_well_keyboard(nonce),
-            )
+            if is_restart:
+                live_note = "\n👁️ Live screen monitoring will run while Restart executes." if self._should_show_live_for_action(plan.visual_monitor) else ""
+                self._safe_send(
+                    f"{heard_prefix}⚠️ Confirm KABOOM - Restart on {self.hostname}?\n\n"
+                    "This will save your workspace snapshot (including browser tabs), "
+                    "gracefully close apps, clean temp files, restart Windows, and "
+                    "automatically recover your workspace on next login."
+                    f"{live_note}\n\n"
+                    "Tap ✅ Confirm below or say \"confirm\" / \"oo\" within 30s.",
+                    reply_markup=build_confirm_restart_keyboard(nonce),
+                )
+            else:
+                live_note = "\n👁️ Live screen monitoring will run while Rest Well executes." if self._should_show_live_for_action(plan.visual_monitor) else ""
+                self._safe_send(
+                    f"{heard_prefix}⚠️ Confirm KABOOM - Rest Well on {self.hostname}?\n\n"
+                    "This will save your workspace snapshot (including browser tabs), "
+                    "gracefully close apps, clean temp files, and shut down Windows."
+                    f"{live_note}\n\n"
+                    "Tap ✅ Confirm below or say \"confirm\" / \"oo\" within 30s.",
+                    reply_markup=build_confirm_rest_well_keyboard(nonce),
+                )
             return
 
         if action == "wake_up":
@@ -2322,21 +2499,23 @@ class KaboomRemoteController:
             self._send_single_screenshot(caption_prefix=heard_prefix)
             return
 
-        if action == "dry_run_rest_well":
+        if action in ("dry_run_rest_well", "dry_run_restart"):
+            is_restart = action == "dry_run_restart"
             busy_name = None
             with self._state_lock:
                 if self._busy_action is not None:
                     busy_name = self._busy_action
                 else:
-                    self._busy_action = "Rest Well Dry Run"
+                    self._busy_action = "Restart Dry Run" if is_restart else "Rest Well Dry Run"
             if busy_name is not None:
                 self._safe_send(f"{heard_prefix}⏳ Busy running {busy_name}.", reply_markup=self._main_keyboard())
                 return
             msg_id = self._safe_send(
-                f"{heard_prefix}🔄 Scanning open apps & temp files on {self.hostname} (Dry Run)...",
+                f"{heard_prefix}🔄 Scanning open apps & temp files on {self.hostname} ({'Restart ' if is_restart else ''}Dry Run)...",
                 reply_markup=None,
             )
-            self._start_worker(target=self._run_rest_well_dry_run_worker, args=(msg_id,))
+            worker = self._run_restart_dry_run_worker if is_restart else self._run_rest_well_dry_run_worker
+            self._start_worker(target=worker, args=(msg_id,))
             return
 
         if action == "dry_run_wake_up":
@@ -2382,9 +2561,16 @@ class KaboomRemoteController:
         now = time.monotonic()
         with self._state_lock:
             confirm_pending = bool(self._pending_confirm_nonce and now <= self._pending_confirm_expires)
+            confirm_action = self._pending_confirm_action
             busy_action = self._busy_action
         fg_ctx = self._foreground_ctx_fn() if self._enforce_hierarchy else None
-        turn = self._assistant.respond(text, confirm_pending=confirm_pending, busy_action=busy_action, foreground_ctx=fg_ctx)
+        turn = self._assistant.respond(
+            text,
+            confirm_pending=confirm_pending,
+            busy_action=busy_action,
+            foreground_ctx=fg_ctx,
+            confirm_action=confirm_action,
+        )
         if turn.action in (
             "open_app",
             "open_website",
@@ -2484,6 +2670,7 @@ class KaboomRemoteController:
         if data == "cancel_prompt":
             with self._state_lock:
                 self._pending_confirm_nonce = None
+                self._pending_confirm_action = "rest_well"
                 self._pending_confirm_expires = 0.0
             self._safe_answer_cb(cb_id, "Cancelled")
             self._safe_edit(message_id, self.build_status_text(), reply_markup=self._main_keyboard())
@@ -2492,14 +2679,15 @@ class KaboomRemoteController:
         if data == "cancel_shutdown":
             with self._state_lock:
                 active = self._busy_action
-            if active == "Rest Well":
+            if active in ("Rest Well", "Restart"):
                 self._cancel_shutdown_event.set()
-                self._safe_answer_cb(cb_id, "Cancelling shutdown...")
+                self._safe_answer_cb(cb_id, f"Cancelling {active.lower()}...")
             else:
-                self._safe_answer_cb(cb_id, "No active shutdown")
+                self._safe_answer_cb(cb_id, "No active shutdown or restart")
             return
 
-        if data == "prompt_rest_well":
+        if data in ("prompt_rest_well", "prompt_restart"):
+            is_restart = data == "prompt_restart"
             busy_name: Optional[str] = None
             nonce = ""
             with self._state_lock:
@@ -2508,6 +2696,7 @@ class KaboomRemoteController:
                 else:
                     nonce = secrets.token_hex(8)
                     self._pending_confirm_nonce = nonce
+                    self._pending_confirm_action = "restart" if is_restart else "rest_well"
                     self._pending_confirm_expires = time.monotonic() + CONFIRM_EXPIRY_SECONDS
                     self._pending_confirm_visual = None
 
@@ -2516,16 +2705,28 @@ class KaboomRemoteController:
                 return
 
             self._safe_answer_cb(cb_id, "Tap Confirm within 30s")
-            self._safe_edit(
-                message_id,
-                f"⚠️ Confirm KABOOM - Rest Well on {self.hostname}?\n\n"
-                "This will save your workspace snapshot (including browser tabs), "
-                "gracefully close apps, clean temp files, and shut down Windows.",
-                reply_markup=build_confirm_rest_well_keyboard(nonce),
-            )
+            if is_restart:
+                self._safe_edit(
+                    message_id,
+                    f"⚠️ Confirm KABOOM - Restart on {self.hostname}?\n\n"
+                    "This will save your workspace snapshot (including browser tabs), "
+                    "gracefully close apps, clean temp files, restart Windows, and "
+                    "automatically recover your workspace on next login.",
+                    reply_markup=build_confirm_restart_keyboard(nonce),
+                )
+            else:
+                self._safe_edit(
+                    message_id,
+                    f"⚠️ Confirm KABOOM - Rest Well on {self.hostname}?\n\n"
+                    "This will save your workspace snapshot (including browser tabs), "
+                    "gracefully close apps, clean temp files, and shut down Windows.",
+                    reply_markup=build_confirm_rest_well_keyboard(nonce),
+                )
             return
 
-        if data.startswith("confirm_rw:"):
+        if data.startswith("confirm_rw:") or data.startswith("confirm_rs:"):
+            is_restart_cb = data.startswith("confirm_rs:")
+            expected_kind = "restart" if is_restart_cb else "rest_well"
             supplied_nonce = data.split(":", 1)[1]
             now = time.monotonic()
             expired = False
@@ -2533,23 +2734,31 @@ class KaboomRemoteController:
             confirm_visual: Optional[bool] = None
             with self._state_lock:
                 expected = self._pending_confirm_nonce
+                pending_kind = self._pending_confirm_action
                 expires = self._pending_confirm_expires
                 confirm_visual = self._pending_confirm_visual
                 # Always invalidate nonce on any attempt (single-use)
                 self._pending_confirm_nonce = None
+                self._pending_confirm_action = "rest_well"
                 self._pending_confirm_expires = 0.0
                 self._pending_confirm_visual = None
 
-                if not expected or now > expires or not secrets.compare_digest(supplied_nonce, expected):
+                if (
+                    not expected
+                    or pending_kind != expected_kind
+                    or now > expires
+                    or not secrets.compare_digest(supplied_nonce, expected)
+                ):
                     expired = True
                 elif self._busy_action is not None:
                     busy_name = self._busy_action
                 else:
-                    self._busy_action = "Rest Well"
+                    self._busy_action = "Restart" if is_restart_cb else "Rest Well"
                     self._cancel_shutdown_event.clear()
 
             if expired:
-                self._safe_answer_cb(cb_id, "Confirmation expired — tap Rest Well again.", show_alert=True)
+                label = "Restart" if is_restart_cb else "Rest Well"
+                self._safe_answer_cb(cb_id, f"Confirmation expired — tap {label} again.", show_alert=True)
                 self._safe_edit(message_id, self.build_status_text(), reply_markup=self._main_keyboard())
                 return
             if busy_name is not None:
@@ -2557,29 +2766,36 @@ class KaboomRemoteController:
                 return
 
             show_live = self._should_show_live_for_action(confirm_visual)
-            self._safe_answer_cb(cb_id, "Starting Rest Well...")
-            self._start_worker(target=self._run_rest_well_worker, args=(message_id, show_live))
+            if is_restart_cb:
+                self._safe_answer_cb(cb_id, "Starting Restart...")
+                self._start_worker(target=self._run_restart_worker, args=(message_id, show_live))
+            else:
+                self._safe_answer_cb(cb_id, "Starting Rest Well...")
+                self._start_worker(target=self._run_rest_well_worker, args=(message_id, show_live))
             return
 
-        if data == "run_dry_run_rest_well":
+        if data in ("run_dry_run_rest_well", "run_dry_run_restart"):
+            is_restart_dry = data == "run_dry_run_restart"
             busy_name = None
             with self._state_lock:
                 if self._busy_action is not None:
                     busy_name = self._busy_action
                 else:
-                    self._busy_action = "Rest Well Dry Run"
+                    self._busy_action = "Restart Dry Run" if is_restart_dry else "Rest Well Dry Run"
 
             if busy_name is not None:
                 self._safe_answer_cb(cb_id, f"Busy running {busy_name}", show_alert=True)
                 return
 
-            self._safe_answer_cb(cb_id, "Running Rest Well preview...")
+            label = "Restart" if is_restart_dry else "Rest Well"
+            self._safe_answer_cb(cb_id, f"Running {label} preview...")
             self._safe_edit(
                 message_id,
-                f"🔄 Scanning open apps & temp files on {self.hostname} (Dry Run)...",
+                f"🔄 Scanning open apps & temp files on {self.hostname} ({label} Dry Run)...",
                 reply_markup=None,
             )
-            self._start_worker(target=self._run_rest_well_dry_run_worker, args=(message_id,))
+            worker = self._run_restart_dry_run_worker if is_restart_dry else self._run_rest_well_dry_run_worker
+            self._start_worker(target=worker, args=(message_id,))
             return
 
         if data in ("run_wake_up", "run_dry_run", "run_dry_run_wake_up"):
@@ -2630,11 +2846,51 @@ class KaboomRemoteController:
         self.logger.info("Flushed %d stale offline Telegram update(s) up to update_id=%d.", len(updates), max_id)
         return max_id + 1
 
-    def send_startup_notification(self) -> None:
+    def _process_post_restart_recovery_on_startup(self) -> Optional[str]:
+        """Report RunOnce auto-recovery results or execute fallback Wake Up after a KABOOM Restart.
+
+        Returns an optional banner string to embed into the startup online notification.
+        """
+        rec_res = consume_recovery_result(result_path=self._recovery_result_path)
+        if rec_res is not None and rec_res.notify_telegram:
+            if rec_res.blocked_by_lock:
+                return f"🔄 Post-restart auto-recovery skipped: {rec_res.block_reason}"
+            lines = [
+                f"🔄 Post-restart workspace auto-recovered! "
+                f"(Restored: {rec_res.restored_count} | Skipped: {rec_res.skipped_count} | Failed: {rec_res.failed_count})"
+            ]
+            lines.extend(rec_res.summary_items[:6])
+            return "\n".join(lines)
+
+        # Safety-net fallback: if Windows RunOnce didn't fire (or was disabled) and a real
+        # reboot occurred since KABOOM - Restart armed the marker, auto-recover right now!
+        marker = claim_pending_restart_recovery(
+            marker_path=self._pending_marker_path,
+            require_reboot=True,
+            logger=self.logger,
+        )
+        if marker is not None:
+            with self._state_lock:
+                if self._busy_action is None:
+                    self._busy_action = "Wake Up"
+                    can_start = True
+                else:
+                    can_start = False
+            if can_start:
+                msg_id = self._safe_send(
+                    f"🔄 {self.hostname} restarted! Auto-recovering your workspace now...",
+                    reply_markup=None,
+                )
+                self._start_worker(target=self._run_wake_up_worker, args=(msg_id, False, False))
+                return "🔄 Post-restart auto-recovery started automatically."
+        return None
+
+    def send_startup_notification(self, extra_banner: Optional[str] = None) -> None:
         if not self.config.notify_on_startup:
             return
+        banner = f"\n\n{extra_banner}" if extra_banner else ""
         self._safe_send(
-            f"🟢 {self.hostname} is online!\n\n" + self.build_status_text(),
+            f"🟢 {self.hostname} is online!{banner}\n\n" + self.build_status_text(),
             reply_markup=self._main_keyboard(),
         )
 
@@ -2663,7 +2919,7 @@ class KaboomRemoteController:
                             {"command": "screen", "description": "Take an instant screen snapshot"},
                             {"command": "live", "description": "Start live-updating screen view"},
                             {"command": "status", "description": "Check laptop & snapshot status"},
-                            {"command": "cancel", "description": "Cancel active shutdown countdown"},
+                            {"command": "cancel", "description": "Cancel active shutdown/restart countdown"},
                         ]
                     )
                 except TelegramAPIError:
@@ -2682,7 +2938,8 @@ class KaboomRemoteController:
                         self.client.clear_chat_menu_button(chat_id=self.config.authorized_chat_id)
                 except TelegramAPIError:
                     pass
-                self.send_startup_notification()
+                recovery_banner = self._process_post_restart_recovery_on_startup()
+                self.send_startup_notification(extra_banner=recovery_banner)
                 connected = True
                 if self._background_mode:
                     winapi.trim_working_set()

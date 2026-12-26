@@ -14,7 +14,17 @@ from kaboom import __version__, __wake_up_name__, winapi
 from kaboom.logger import close_logger, setup_logger
 from kaboom.shared.console import init_console, pause_before_exit
 from kaboom.shared.paths import get_default_snapshot_path
+from kaboom.shared.restart_recovery import (
+    DEFAULT_RECOVERY_STARTUP_WAIT_SECONDS,
+    PendingRestartMarker,
+    RestartRecoveryResult,
+    claim_pending_restart_recovery,
+    disarm_post_restart_recovery,
+    peek_pending_restart_recovery,
+    save_recovery_result,
+)
 from kaboom.shared.snapshot import SnapshotValidationError, load_snapshot
+from kaboom.shutdown import run_countdown
 from kaboom.wakeup.restorer import restore_workspace
 
 
@@ -47,6 +57,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Delay in seconds between launching applications (default: 0.35).",
     )
     parser.add_argument(
+        "--from-restart",
+        action="store_true",
+        help="Internal post-restart auto-recovery mode triggered after KABOOM - Restart.",
+    )
+    parser.add_argument(
+        "--startup-wait",
+        type=int,
+        default=DEFAULT_RECOVERY_STARTUP_WAIT_SECONDS,
+        help=(
+            "Seconds to let Windows desktop & Wi-Fi settle in --from-restart mode before restoring "
+            f"(default: {DEFAULT_RECOVERY_STARTUP_WAIT_SECONDS})."
+        ),
+    )
+    parser.add_argument(
         "--no-pause",
         action="store_true",
         help="Exit immediately without waiting for a keypress.",
@@ -69,7 +93,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger_name="kaboom.wake_up",
     )
     snapshot_path = Path(args.snapshot) if args.snapshot else get_default_snapshot_path()
-    mode_label = "DRY-RUN" if args.dry_run else "LIVE"
+    mode_label = "DRY-RUN" if args.dry_run else ("POST-RESTART" if args.from_restart else "LIVE")
     session_id = winapi.get_session_id(os.getpid())
 
     logger.info("=" * 64)
@@ -84,11 +108,43 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     try:
+        claimed_marker: Optional[PendingRestartMarker] = None
+        if args.from_restart:
+            claimed_marker = claim_pending_restart_recovery(
+                require_reboot=(not args.dry_run),
+                logger=logger,
+            )
+            if claimed_marker is None:
+                logger.info("No eligible pending post-restart recovery marker found; exiting cleanly.")
+                return 0
+            if args.snapshot is None and claimed_marker.snapshot_path:
+                snapshot_path = Path(claimed_marker.snapshot_path)
+
         print(f"\n{c.bold}{c.green}========================================================{c.reset}")
-        print(f"{c.bold}{c.green}  {__wake_up_name__}  v{__version__}{c.reset}")
+        banner_suffix = " (Auto-Recovery)" if args.from_restart else ""
+        print(f"{c.bold}{c.green}  {__wake_up_name__}{banner_suffix}  v{__version__}{c.reset}")
         if args.dry_run:
             print(f"{c.yellow}  [DRY-RUN MODE: Snapshot validated; no applications will be launched]{c.reset}")
+        elif args.from_restart:
+            print(f"{c.cyan}  [POST-RESTART RECOVERY: Restoring your previous workspace automatically]{c.reset}")
         print(f"{c.bold}{c.green}========================================================{c.reset}\n")
+
+        if args.from_restart and not args.dry_run:
+            wait_sec = max(0, int(args.startup_wait))
+            if wait_sec > 0:
+                print(f"{c.bold}[0/2] Letting Windows desktop & Wi-Fi settle ({wait_sec}s)...{c.reset}")
+                cd_res = run_countdown(
+                    seconds=wait_sec,
+                    logger=logger,
+                    action_label="Restoring workspace",
+                )
+                if cd_res.cancelled:
+                    print(f"\n{c.bold}{c.yellow}  AUTO-RECOVERY CANCELLED ({cd_res.reason}).{c.reset}")
+                    print(f"  {c.dim}You can still run KABOOM - Wake Up anytime.{c.reset}")
+                    print(f"  {c.dim}Log file: {log_path}{c.reset}")
+                    pause_before_exit(args.no_pause)
+                    return 0
+                print("")
 
         # --- Phase 1: Load and Validate Workspace Snapshot ---
         print(f"{c.bold}[1/2] Reading workspace snapshot...{c.reset}")
@@ -146,6 +202,31 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"\n  {summary_color}Done:{c.reset} {len(report.restored)} {verb}, "
                 f"{len(report.skipped)} skipped, {len(report.failed)} failed."
             )
+            if not args.dry_run and not args.from_restart and peek_pending_restart_recovery() is not None:
+                # Manual Wake Up already restored the workspace; clear any lingering restart marker
+                disarm_post_restart_recovery(logger=logger)
+
+        if args.from_restart and not args.dry_run and claimed_marker is not None and claimed_marker.notify_telegram:
+            try:
+                summary_items = [
+                    f"{'✅' if it.status == 'restored' else ('⏭️' if it.status == 'skipped' else '❌')} {it.name} — {it.detail}"
+                    for it in report.items[:10]
+                ]
+                save_recovery_result(
+                    RestartRecoveryResult(
+                        completed_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                        restored_count=len(report.restored),
+                        skipped_count=len(report.skipped),
+                        failed_count=len(report.failed),
+                        blocked_by_lock=report.blocked_by_lock,
+                        block_reason=report.block_reason,
+                        summary_items=summary_items,
+                        notify_telegram=True,
+                    )
+                )
+            except Exception as res_exc:
+                logger.warning("Could not write post-restart recovery result: %s", res_exc)
+
         print(f"  {c.dim}Log file: {log_path}{c.reset}")
         pause_before_exit(args.no_pause)
         return 0

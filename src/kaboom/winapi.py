@@ -68,6 +68,7 @@ SE_PRIVILEGE_ENABLED = 0x00000002
 SE_SHUTDOWN_NAME = "SeShutdownPrivilege"
 
 EWX_SHUTDOWN = 0x00000001
+EWX_REBOOT = 0x00000002
 EWX_POWEROFF = 0x00000008
 SHTDN_REASON_MAJOR_OTHER = 0x00000000
 SHTDN_REASON_MINOR_OTHER = 0x00000000
@@ -586,6 +587,52 @@ def initiate_windows_shutdown() -> tuple[bool, str]:
         return False, f"shutdown.exe failed: {err}"
     except Exception as exc:
         return False, f"shutdown invocation failed: {exc}"
+
+
+def initiate_windows_restart() -> tuple[bool, str]:
+    """Initiate a clean, planned Windows restart without force-killing unsaved apps.
+
+    Uses Win32 ExitWindowsEx(EWX_REBOOT) with SeShutdownPrivilege first, then falls back
+    to `shutdown.exe /r /t 0` (without `/f`) so Windows still respects unsaved prompts.
+    """
+    if _enable_shutdown_privilege():
+        flags = EWX_REBOOT
+        reason = (
+            SHTDN_REASON_MAJOR_OTHER
+            | SHTDN_REASON_MINOR_OTHER
+            | SHTDN_REASON_FLAG_PLANNED
+        )
+        if user32.ExitWindowsEx(flags, reason):
+            return True, "Win32 ExitWindowsEx(EWX_REBOOT)"
+
+    # Fallback to Windows shutdown.exe /r without /f
+    shutdown_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "shutdown.exe",
+    )
+    try:
+        result = subprocess.run(
+            [
+                shutdown_exe,
+                "/r",
+                "/t",
+                "0",
+                "/d",
+                "p:0:0",
+                "/c",
+                "KABOOM - Restart",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            return True, "shutdown.exe /r /t 0"
+        err = (result.stderr or result.stdout or f"exit code {result.returncode}").strip()
+        return False, f"shutdown.exe /r failed: {err}"
+    except Exception as exc:
+        return False, f"restart invocation failed: {exc}"
 
 
 def acquire_named_mutex(name: str) -> tuple[Optional[int], str]:

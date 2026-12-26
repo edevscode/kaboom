@@ -59,10 +59,12 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "prompt_confirm",
         "send_ai_prompt",
         "rest_well",
+        "restart",
         "confirm",
         "cancel",
         "wake_up",
         "dry_run_rest_well",
+        "dry_run_restart",
         "dry_run_wake_up",
         "dry_run_menu",
         "status",
@@ -972,6 +974,7 @@ class DeeDeeAssistant:
         folder_exists_fn: Optional[Callable[[str], bool]] = None,
         installed_app_exists_fn: Optional[Callable[[str], bool]] = None,
         foreground_ctx: Optional[ForegroundContext] = None,
+        confirm_action: str = "rest_well",
     ) -> AssistantTurnResult:
         """Interpret a user utterance and enforce generic-to-inner hierarchy branch rules."""
         res = self._respond_core(
@@ -984,6 +987,7 @@ class DeeDeeAssistant:
             folder_exists_fn=folder_exists_fn,
             installed_app_exists_fn=installed_app_exists_fn,
             foreground_ctx=foreground_ctx,
+            confirm_action=confirm_action,
         )
         return self._apply_hierarchy_guard(res, foreground_ctx=foreground_ctx, strict_keywords=strict_keywords)
 
@@ -998,6 +1002,7 @@ class DeeDeeAssistant:
         folder_exists_fn: Optional[Callable[[str], bool]] = None,
         installed_app_exists_fn: Optional[Callable[[str], bool]] = None,
         foreground_ctx: Optional[ForegroundContext] = None,
+        confirm_action: str = "rest_well",
     ) -> AssistantTurnResult:
         """Interpret a user utterance and return both a spoken reply and an allowlisted action.
 
@@ -1298,7 +1303,7 @@ class DeeDeeAssistant:
         if require_wake_word and not addressed and not strict_keywords:
             urgent_plan = self._intent_parser.parse(raw)
             is_urgent = (
-                (urgent_plan.primary_action == "cancel" and (busy_action == "Rest Well" or confirm_pending))
+                (urgent_plan.primary_action == "cancel" and (busy_action in ("Rest Well", "Restart") or confirm_pending))
                 or (urgent_plan.primary_action == "confirm" and confirm_pending)
             )
             if not is_urgent:
@@ -1332,26 +1337,29 @@ class DeeDeeAssistant:
 
         # 3. Safety-first KABOOM intents: cancel / confirm
         plan = self._intent_parser.parse(raw)
+        is_power_busy = busy_action in ("Rest Well", "Restart")
         if plan.primary_action == "cancel" and (
-            busy_action == "Rest Well" or confirm_pending or not _MEDIA_STOP_RE.match(clean_body)
+            is_power_busy or confirm_pending or not _MEDIA_STOP_RE.match(clean_body)
         ):
             # In strict standby, only speak on cancel when an action/confirm is actually active (or addressed directly)
-            if strict_keywords and not addressed and busy_action != "Rest Well" and not confirm_pending:
+            if strict_keywords and not addressed and not is_power_busy and not confirm_pending:
                 return AssistantTurnResult(spoken_reply="", action="none", awake=False, ignored=True)
-            reply = (
-                f"Cancelling shutdown right away{who}!"
-                if busy_action == "Rest Well"
-                else (
-                    f"Okay{who}, I cancelled that."
-                    if confirm_pending
-                    else f"There's no active shutdown running right now{who}."
-                )
-            )
+            if busy_action == "Restart":
+                reply = f"Cancelling restart right away{who}!"
+            elif busy_action == "Rest Well":
+                reply = f"Cancelling shutdown right away{who}!"
+            elif confirm_pending:
+                reply = f"Okay{who}, I cancelled that."
+            else:
+                reply = f"There's no active shutdown or restart running right now{who}."
             self._remember(raw, reply)
             return AssistantTurnResult(spoken_reply=reply, action="cancel", awake=not strict_keywords)
 
         if plan.primary_action == "confirm" and confirm_pending:
-            reply = f"Confirmed{who}. Starting Rest Well on {self.hostname} now."
+            if confirm_action == "restart":
+                reply = f"Confirmed{who}. Starting Restart on {self.hostname} now. Your workspace will auto-recover after reboot."
+            else:
+                reply = f"Confirmed{who}. Starting Rest Well on {self.hostname} now."
             self._remember(raw, reply)
             return AssistantTurnResult(spoken_reply=reply, action="confirm", awake=not strict_keywords)
 
@@ -1948,10 +1956,12 @@ class DeeDeeAssistant:
             act = plan.primary_action
             spoken_map: dict[str, str] = {
                 "rest_well": f"Got it{who}. Before I shut down {self.hostname}, please tap Confirm or say confirm within 30 seconds.",
+                "restart": f"Got it{who}. Before I restart {self.hostname} and auto-recover your workspace, please tap Confirm or say confirm within 30 seconds.",
                 "wake_up": f"Okay{who}, waking up your workspace and restoring your apps now!",
                 "dry_run_rest_well": f"Sure{who}, let me check your open apps and temporary files without closing anything.",
+                "dry_run_restart": f"Sure{who}, let me preview what Restart would save, close, clean, and auto-recover without rebooting.",
                 "dry_run_wake_up": f"Sure{who}, previewing your saved workspace snapshot now.",
-                "dry_run_menu": f"Would you like me to preview Rest Well or Wake Up{who}?",
+                "dry_run_menu": f"Would you like me to preview Rest Well, Restart, or Wake Up{who}?",
                 "status": f"Checking {self.hostname} status for you now{who}.",
                 "visual_monitor_on": f"Sure{who}, turning on live screen view so you can watch while I work!",
                 "visual_monitor_off": f"Okay{who}, hiding the live screen now.",
@@ -2138,8 +2148,8 @@ class DeeDeeAssistant:
             f"confirm_pending={confirm_pending}, busy_action={busy_action or 'none'}. "
             "Respond ONLY with a valid JSON object matching this exact schema:\n"
             '{"spoken_reply": "short natural 1-2 sentence spoken response without markdown or emojis", '
-            '"action": "none|open_app|open_website|browser_new_tab|browser_incognito|media_control|spotify_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|confirm|cancel|wake_up|'
-            'dry_run_rest_well|dry_run_wake_up|status|live_screen|screenshot|visual_monitor_on|'
+            '"action": "none|open_app|open_website|browser_new_tab|browser_incognito|media_control|spotify_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|restart|confirm|cancel|wake_up|'
+            'dry_run_rest_well|dry_run_restart|dry_run_wake_up|status|live_screen|screenshot|visual_monitor_on|'
             'visual_monitor_off|stop_conversation", '
             '"params": {"app": "", "project": "", "prompt": "", "query": "", "action": "", "new_window": true}, '
             '"show_live": null}\n'

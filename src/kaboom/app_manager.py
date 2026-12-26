@@ -127,6 +127,7 @@ PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset(
         # KABOOM Suite executables (never kill or snapshot sibling KABOOM utilities)
         "kaboom-remote.exe",
         "kaboom-restwell.exe",
+        "kaboom-restart.exe",
         "kaboom-wakeup.exe",
     }
 )

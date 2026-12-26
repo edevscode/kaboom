@@ -715,12 +715,13 @@ class TestRemoteController(unittest.TestCase):
             hostname="TEST-PC",
         )
 
-        # Opening Dry Run submenu offers both Rest Well and Wake Up previews + Back
+        # Opening Dry Run submenu offers Rest Well, Wake Up, and Restart previews + Back
         ctrl.handle_update(_make_callback_update("prompt_dry_run", update_id=25))
         kb = client.edited_messages[-1]["reply_markup"]["inline_keyboard"]
         self.assertEqual(kb[0][0]["callback_data"], "run_dry_run_rest_well")
         self.assertEqual(kb[0][1]["callback_data"], "run_dry_run_wake_up")
-        self.assertEqual(kb[1][0]["callback_data"], "back_to_menu")
+        self.assertEqual(kb[1][0]["callback_data"], "run_dry_run_restart")
+        self.assertEqual(kb[2][0]["callback_data"], "back_to_menu")
 
         # Back returns cleanly to main keyboard
         ctrl.handle_update(_make_callback_update("back_to_menu", update_id=26))

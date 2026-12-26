@@ -1,7 +1,8 @@
-<#
+﻿<#
 .SYNOPSIS
-    Create or update both KABOOM Desktop shortcuts:
+    Create or update KABOOM Desktop shortcuts:
     - KABOOM – Rest Well
+    - KABOOM – Restart
     - KABOOM – Wake Up
 #>
 param(
@@ -25,6 +26,12 @@ $Shortcuts = @(
         Exe         = Join-Path $DistDir "KABOOM-RestWell.exe"
         Icon        = Join-Path $PSScriptRoot "assets\rest_well.ico"
         Description = "KABOOM - Rest Well: Snapshot workspace, clean up, and shut down Windows"
+    },
+    @{
+        Name        = "KABOOM $EnDash Restart.lnk"
+        Exe         = Join-Path $DistDir "KABOOM-Restart.exe"
+        Icon        = Join-Path $PSScriptRoot "assets\restart.ico"
+        Description = "KABOOM - Restart: Snapshot workspace, clean up, restart Windows, and auto-recover on login"
     },
     @{
         Name        = "KABOOM $EnDash Wake Up.lnk"

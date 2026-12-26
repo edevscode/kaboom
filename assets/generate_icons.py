@@ -3,6 +3,7 @@
 Produces:
 - assets/rest_well.ico  (dark badge, glowing crimson-red power/shutdown symbol)
 - assets/wake_up.ico    (dark badge, glowing emerald-green power/restore symbol)
+- assets/restart.ico    (dark badge, glowing cyan-blue circular restart arrow)
 - assets/kaboom.ico     (dark badge, shared crimson + emerald KABOOM suite emblem)
 """
 
@@ -180,6 +181,47 @@ def render_wake_up(size: int = 512) -> Image.Image:
     return _add_symbol_glow(base, sym, blur_radius=size * 0.045)
 
 
+def render_restart(size: int = 512) -> Image.Image:
+    """Dark tile + glowing cyan-blue circular restart arrow (unmistakable from Red/Green)."""
+    base = _draw_base_tile(
+        size,
+        border_rgba=(36, 182, 255, 255),
+        glow_rgba=(14, 150, 235, 118),
+    )
+
+    sym = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(sym)
+
+    cx = size / 2.0
+    cy = size * 0.52
+    ring_r = size * 0.275
+    stroke = max(6, int(size * 0.078))
+
+    # Smooth open circular arrow arc (leaving clean top-right gap for arrowhead)
+    start_deg = 22.0
+    end_deg = 308.0
+    _draw_power_ring(draw, cx, cy, ring_r, stroke, (56, 208, 255, 255), start_deg=start_deg, end_deg=end_deg)
+
+    # Crisp clockwise arrowhead anchored at end_deg (~308 deg, pointing down-right along tangent)
+    mid_r = ring_r - stroke / 2.0
+    rad = math.radians(end_deg)
+    ax = cx + mid_r * math.cos(rad)
+    ay = cy + mid_r * math.sin(rad)
+    # Clockwise tangent at angle `rad` in screen coordinates (y down): (-sin(rad), cos(rad))
+    tx, ty = -math.sin(rad), math.cos(rad)
+    # Outward radial unit vector: (cos(rad), sin(rad))
+    rx, ry = math.cos(rad), math.sin(rad)
+
+    head_len = size * 0.145
+    head_wing = size * 0.095
+    tip = (ax + tx * head_len, ay + ty * head_len)
+    wing_outer = (ax - tx * (head_len * 0.28) + rx * head_wing, ay - ty * (head_len * 0.28) + ry * head_wing)
+    wing_inner = (ax - tx * (head_len * 0.28) - rx * head_wing, ay - ty * (head_len * 0.28) - ry * head_wing)
+    draw.polygon([tip, wing_outer, wing_inner], fill=(176, 240, 255, 255))
+
+    return _add_symbol_glow(base, sym, blur_radius=size * 0.045)
+
+
 def render_shared_kaboom(size: int = 512) -> Image.Image:
     """Shared KABOOM brand tile combining crimson and emerald suite accents."""
     base = _draw_base_tile(
@@ -224,6 +266,7 @@ def main() -> None:
     assets_dir = Path(__file__).resolve().parent
     save_multires_ico(render_rest_well(512), assets_dir / "rest_well.ico")
     save_multires_ico(render_wake_up(512), assets_dir / "wake_up.ico")
+    save_multires_ico(render_restart(512), assets_dir / "restart.ico")
     save_multires_ico(render_shared_kaboom(512), assets_dir / "kaboom.ico")
 
 
