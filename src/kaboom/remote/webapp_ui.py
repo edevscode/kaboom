@@ -323,6 +323,8 @@ let micFreqBuf = null;
 let rollingNoiseFloor = 0.008;
 let activeRecorder = null;
 let activeTurnHeardSpeech = false;
+let activeTurnPeakRms = 0;
+let activeTurnManualStop = false;
 let silenceRaf = null;
 let recordTimeout = null;
 let resumeTimer = null;
@@ -764,6 +766,7 @@ function onOrbTap() {{
       return;
     }}
     activeTurnHeardSpeech = true;
+    activeTurnManualStop = true;
     activeRecorder.stop();
     return;
   }}
@@ -832,6 +835,9 @@ function startTurnRecording() {{
   }}
 
   activeTurnHeardSpeech = false;
+  activeTurnPeakRms = 0;
+  activeTurnManualStop = false;
+  const minNearPeakRms = isStandby ? 0.036 : 0.024;
   rec.ondataavailable = (ev) => {{
     if (ev.data && ev.data.size > 0) chunks.push(ev.data);
   }};
@@ -839,10 +845,13 @@ function startTurnRecording() {{
     const mime = rec.mimeType || pickedMime || "audio/webm";
     const blob = new Blob(chunks, {{ type: mime }});
     const spoke = activeTurnHeardSpeech;
+    const peakRms = activeTurnPeakRms;
+    const manualStop = activeTurnManualStop;
     stopCurrentRecorder(false);
     if (sessionMode === "stopped") return;
-    if (!spoke || blob.size < 450) {{
-      scheduleListenLoop(200);
+    // Near-field proximity gate right on the phone: drop distant room/TV clips BEFORE uploading!
+    if (!spoke || blob.size < 450 || (!manualStop && micAnalyser && peakRms < minNearPeakRms)) {{
+      scheduleListenLoop(180);
       return;
     }}
     await sendVoiceAudio(blob, mime);
@@ -856,15 +865,15 @@ function startTurnRecording() {{
     return;
   }}
 
-  // Live reactive orb aura + voice-isolated adaptive SNR end-of-speech auto-stop:
+  // Live reactive orb aura + Near-Field Proximity VAD:
   // - Bandpass-filtered analyser strips <115 Hz hum/fan and >3800 Hz hiss BEFORE measuring RMS.
-  // - Peak-relative drop detection (rms < peakSpeechRms * 0.34) stops cleanly 650ms after speech ends
-  //   even in noisy rooms, and rolling silent cycles prevent mid-command cutoff!
+  // - Higher near-field RMS floor (0.030) + 3.0x SNR margin + 100ms onset + adaptive room ceiling (0.080)
+  //   ignores far-field TV/YouTube/laptop speakers while snapping cleanly onto voice near the phone!
   const silenceStopMs = isPromptCollect ? 1400 : (isPromptConfirm ? 900 : 650);
   const maxAfterSpeechMs = isPromptCollect ? 12000 : 3200;
-  const minSpeechFloor = isStandby ? 0.017 : 0.014;
-  const snrFactor = isStandby ? 2.5 : 2.2;
-  const minFramesToTrigger = isStandby ? 4 : 3;
+  const minSpeechFloor = isStandby ? 0.030 : 0.020;
+  const snrFactor = isStandby ? 3.0 : 2.3;
+  const minFramesToTrigger = isStandby ? 6 : 4;
   const srHz = (playbackAudioCtx && playbackAudioCtx.sampleRate) ? playbackAudioCtx.sampleRate : 48000;
   const binHz = srHz / (micAnalyser ? micAnalyser.fftSize : 512);
   const loVoiceBin = Math.max(1, Math.floor(300 / binHz));
@@ -908,9 +917,9 @@ function startTurnRecording() {{
         speechDominant = (voiceEnergy / totalEnergy) >= 0.40;
       }}
 
-      const triggerThresh = Math.min(0.095, Math.max(minSpeechFloor, rollingNoiseFloor * snrFactor));
+      const triggerThresh = Math.min(0.145, Math.max(minSpeechFloor, rollingNoiseFloor * snrFactor));
       const holdThresh = activeTurnHeardSpeech
-        ? Math.max(triggerThresh * 0.85, peakSpeechRms * 0.34)
+        ? Math.max(triggerThresh * 0.78, peakSpeechRms * 0.34)
         : triggerThresh;
       const now = performance.now();
 
@@ -921,23 +930,25 @@ function startTurnRecording() {{
             activeTurnHeardSpeech = true;
             speechStartedAt = now;
             peakSpeechRms = rms;
+            activeTurnPeakRms = rms;
             armSpeechHardStop();
           }} else if (rms > peakSpeechRms) {{
             peakSpeechRms = rms;
+            if (rms > activeTurnPeakRms) activeTurnPeakRms = rms;
           }}
           if (promptMode === "collecting") lastPromptSpeechTs = Date.now();
           silenceStart = 0;
         }}
       }} else {{
         voiceFrames = Math.max(0, voiceFrames - 1);
-        // Adapt noise floor smoothly only when NOT actively speaking
+        // Adapt noise floor smoothly to room music/TV so near-field voice stays cleanly separated
         if (!activeTurnHeardSpeech) {{
           if (rms < rollingNoiseFloor) {{
             rollingNoiseFloor = rollingNoiseFloor * 0.85 + rms * 0.15;
-          }} else if (rms < triggerThresh * 1.1) {{
-            rollingNoiseFloor = rollingNoiseFloor * 0.985 + rms * 0.015;
+          }} else if (rms < triggerThresh * 1.15) {{
+            rollingNoiseFloor = rollingNoiseFloor * 0.96 + rms * 0.04;
           }}
-          rollingNoiseFloor = Math.max(0.004, Math.min(0.045, rollingNoiseFloor));
+          rollingNoiseFloor = Math.max(0.005, Math.min(0.080, rollingNoiseFloor));
         }}
         if (activeTurnHeardSpeech) {{
           if (!silenceStart) silenceStart = now;

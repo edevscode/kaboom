@@ -377,12 +377,15 @@ def _bandpass_speech(x: np.ndarray, sr: int = 16000, low_hz: float = 80.0, high_
 
 
 def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarray, dict]:
-    # Isolate human speech cleanly: 80-7600Hz bandpass (preserves crisp S/T/K/X/F consonants!),
-    # SNR-adaptive spectral gating (ZERO harsh gating when voice is already clean >= 16dB!), and RMS normalization.
+    # Isolate near-field human speech cleanly:
+    # 1) 80-7600Hz bandpass (preserves crisp S/T/K/X/F consonants while cutting rumble)
+    # 2) Pre-normalization near-field proximity gate (rejects distant TV/YouTube/room chatter in ~10ms
+    #    BEFORE Whisper ever runs, and NEVER amplifies faint room audio 6x into Whisper!)
+    # 3) SNR-adaptive spectral gating (bypasses gating on clean near voice >= 16dB) + gentle RMS normalization.
     t0 = time.perf_counter()
     audio_sec = float(audio.size) / float(sr) if sr > 0 else 0.0
     if audio.size < 400:
-        return audio, {"dsp_ms": 0.0, "audio_sec": round(audio_sec, 2), "snr_db": 0.0, "skipped_noise": True}
+        return audio, {"dsp_ms": 0.0, "audio_sec": round(audio_sec, 2), "snr_db": 0.0, "rms": 0.0, "skipped_noise": True}
 
     x = audio.astype(np.float32) - float(np.mean(audio))
     x = _bandpass_speech(x, sr=sr, low_hz=80.0, high_hz=7600.0)
@@ -390,14 +393,19 @@ def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarra
     n_fft = 512
     hop = 160
     snr_db = 0.0
-    active_rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+    pre_active_rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+    active_rms = pre_active_rms
 
     if x.size >= n_fft:
         win = np.hanning(n_fft).astype(np.float32)
         pad_len = (hop - (x.size - n_fft) % hop) % hop
         xp = np.pad(x, (0, pad_len))
         n_frames = 1 + (xp.size - n_fft) // hop
-        frames = np.lib.stride_tricks.sliding_window_view(xp, n_fft)[::hop] * win
+        raw_frames = np.lib.stride_tricks.sliding_window_view(xp, n_fft)[::hop]
+        pre_frame_sq = np.mean(raw_frames * raw_frames, axis=1)
+        pre_active_rms = float(np.sqrt(np.percentile(pre_frame_sq, 90)) + 1e-8)
+
+        frames = raw_frames * win
         spec = np.fft.rfft(frames, axis=1)
         mag = np.abs(spec)
         frame_energy = np.mean(mag * mag, axis=1)
@@ -406,11 +414,25 @@ def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarra
         quiet_idx = np.argpartition(frame_energy, q_count - 1)[:q_count]
         noise_mag = np.percentile(mag[quiet_idx], 75, axis=0, keepdims=True)
         noise_e = float(np.mean(frame_energy[quiet_idx]) + 1e-10)
-        speech_e = float(np.percentile(frame_energy, 85) + 1e-10)
+        speech_e = float(np.percentile(frame_energy, 90) + 1e-10)
         snr_db = float(10.0 * np.log10(max(speech_e, 1e-10) / noise_e))
 
+        # Near-field proximity gate BEFORE spectral subtraction or Whisper:
+        # - Very quiet far-field audio (pre_active_rms < 0.015) is always dropped.
+        # - Medium-quiet audio (pre_active_rms < 0.038) MUST stand sharply above ambient noise (snr >= 15.8 dB).
+        # - Loud close-to-mic speech (pre_active_rms >= 0.038) passes even in short continuous-speech clips!
+        if pre_active_rms < 0.015 or (pre_active_rms < 0.038 and snr_db < 15.8):
+            dsp_ms = (time.perf_counter() - t0) * 1000.0
+            return x, {
+                "dsp_ms": round(dsp_ms, 1),
+                "audio_sec": round(audio_sec, 2),
+                "snr_db": round(snr_db, 1),
+                "rms": round(pre_active_rms, 4),
+                "skipped_noise": True,
+            }
+
         # Only apply spectral subtraction when background noise is actually significant!
-        # Clean voice (snr >= 16 dB) bypasses spectral subtraction completely to avoid consonant distortion.
+        # Clean near-field voice (snr >= 16 dB) bypasses spectral subtraction completely for crisp consonants.
         if snr_db < 16.0:
             if snr_db < 10.0 and audio_sec >= 1.5:
                 oversub, floor = 1.15, 0.16
@@ -439,7 +461,7 @@ def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarra
         active_rms = float(np.sqrt(np.percentile(frame_sq, 85)) + 1e-8)
         frame_rms = np.sqrt(frame_sq)
         noise_floor_rms = float(np.percentile(frame_rms, 25))
-        speech_gate = max(0.0045, noise_floor_rms * 2.2, active_rms * 0.20)
+        speech_gate = max(0.008, noise_floor_rms * 2.2, active_rms * 0.22)
         active_idx = np.flatnonzero(frame_rms >= speech_gate)
         if active_idx.size > 0:
             pad_samples = int(sr * 0.22)
@@ -448,26 +470,33 @@ def _isolate_voice_signal(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarra
             if (end_s - start_s) >= 400 and (end_s - start_s) < int(x.size * 0.92):
                 x = x[start_s:end_s]
 
-    # Skip pure dead silence or sustained very-low-SNR ambient noise before invoking Whisper
-    skipped_noise = bool(
-        active_rms < 0.004
-        or (audio_sec >= 2.2 and snr_db < 2.2 and active_rms < 0.012)
-    )
-    if skipped_noise:
+    if pre_active_rms < 0.015 or active_rms < 0.008:
         dsp_ms = (time.perf_counter() - t0) * 1000.0
-        return x, {"dsp_ms": round(dsp_ms, 1), "audio_sec": round(audio_sec, 2), "snr_db": round(snr_db, 1), "skipped_noise": True}
+        return x, {
+            "dsp_ms": round(dsp_ms, 1),
+            "audio_sec": round(audio_sec, 2),
+            "snr_db": round(snr_db, 1),
+            "rms": round(pre_active_rms, 4),
+            "skipped_noise": True,
+        }
 
-    # Peak-safe RMS normalization so softly spoken isolated voice hits Whisper clearly
+    # Gentle peak-safe RMS normalization (capped at 2.8x so distant background sound is NEVER over-amplified!)
     rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
-    if rms > 0.002:
-        gain_scale = min(6.0, 0.09 / rms)
+    if rms > 0.005:
+        gain_scale = min(2.8, 0.09 / rms)
         x = x * gain_scale
         peak = float(np.max(np.abs(x)) + 1e-8)
         if peak > 0.92:
             x = x * (0.92 / peak)
 
     dsp_ms = (time.perf_counter() - t0) * 1000.0
-    return x.astype(np.float32), {"dsp_ms": round(dsp_ms, 1), "audio_sec": round(audio_sec, 2), "snr_db": round(snr_db, 1), "skipped_noise": False}
+    return x.astype(np.float32), {
+        "dsp_ms": round(dsp_ms, 1),
+        "audio_sec": round(audio_sec, 2),
+        "snr_db": round(snr_db, 1),
+        "rms": round(pre_active_rms, 4),
+        "skipped_noise": False,
+    }
 
 
 def _decode_audio_16k_mono(raw: bytes) -> np.ndarray:
@@ -527,7 +556,7 @@ def main() -> int:
             if req.get("cmd") == "quit":
                 break
             raw = base64.b64decode(req["audio_b64"])
-            prompt = str(req.get("prompt") or "")[:240]
+            prompt = str(req.get("prompt") or "")[:500]
             audio_arr = _decode_audio_16k_mono(raw)
             iso_arr, metrics = _isolate_voice_signal(audio_arr, sr=16000)
             whisper_ms = 0.0

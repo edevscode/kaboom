@@ -622,6 +622,50 @@ class TestControllerVoiceAndDictation(unittest.TestCase):
         self.assertEqual(loaded.groq_api_key, FAKE_GROQ_KEY)
         self.assertEqual(loaded.voice_assistant_name, "DeeDee")
 
+    def test_near_field_voice_gate_rejects_far_field_and_passes_near_voice(self) -> None:
+        script = voice_mod._LOCAL_WHISPER_WORKER_SCRIPT
+        self.assertIn("pre_active_rms < 0.015", script)
+        self.assertIn("snr_db < 15.8", script)
+        self.assertIn("[:500]", script)
+        # Extract & exercise _bandpass_speech + _isolate_voice_signal directly when numpy is present
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            return
+
+        ns: dict = {"np": np, "time": __import__("time"), "_HAS_SCIPY_SIGNAL": False}
+        start_idx = script.index("def _bandpass_speech(")
+        end_idx = script.index("def _decode_audio_16k_mono(")
+        exec(script[start_idx:end_idx], ns)  # noqa: S102
+        isolate = ns["_isolate_voice_signal"]
+
+        sr = 16000
+        rng = np.random.default_rng(42)
+        t = np.arange(sr * 2, dtype=np.float32) / float(sr)
+
+        # 1) Far-field quiet background TV/chatter (RMS ~0.010, low SNR ~9 dB) -> REJECTED!
+        far_quiet = (0.006 * rng.standard_normal(t.size) + 0.010 * np.sin(2 * np.pi * 420 * t)).astype(np.float32)
+        _, m_far1 = isolate(far_quiet, sr=sr)
+        self.assertTrue(m_far1["skipped_noise"], f"Expected quiet far-field rejection: {m_far1}")
+
+        # 2) Far-field moderate TV/YouTube (RMS ~0.022, SNR ~10 dB) -> REJECTED!
+        env = np.where((t >= 0.4) & (t <= 1.6), 1.0, 0.25).astype(np.float32)
+        far_tv = (0.008 * rng.standard_normal(t.size) + 0.025 * env * np.sin(2 * np.pi * 500 * t)).astype(np.float32)
+        _, m_far2 = isolate(far_tv, sr=sr)
+        self.assertTrue(m_far2["skipped_noise"], f"Expected low-SNR TV far-field rejection: {m_far2}")
+
+        # 3) Near-field close speech (RMS ~0.09, SNR > 20 dB) -> PASSED!
+        speech_env = np.where((t >= 0.6) & (t <= 1.4), 1.0, 0.0).astype(np.float32)
+        near_voice = (0.002 * rng.standard_normal(t.size) + 0.12 * speech_env * np.sin(2 * np.pi * 350 * t)).astype(np.float32)
+        _, m_near = isolate(near_voice, sr=sr)
+        self.assertFalse(m_near["skipped_noise"], f"Near-field voice must pass: {m_near}")
+        self.assertGreater(m_near["rms"], 0.05)
+
+        # 4) Loud continuous close-to-mic short utterance (no silence tail, RMS ~0.08) -> PASSED!
+        loud_short = (0.004 * rng.standard_normal(sr) + 0.10 * np.sin(2 * np.pi * 380 * t[:sr])).astype(np.float32)
+        _, m_loud = isolate(loud_short, sr=sr)
+        self.assertFalse(m_loud["skipped_noise"], f"Loud close speech must pass even without silence tail: {m_loud}")
+
 
 if __name__ == "__main__":
     unittest.main()

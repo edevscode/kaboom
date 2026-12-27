@@ -587,13 +587,14 @@ class KaboomRemoteController:
             + (f" audio={tx_metrics.get('audio_sec')}s" if tx_metrics.get("audio_sec") is not None else "")
             + (f" dsp={tx_metrics.get('dsp_ms')}ms" if tx_metrics.get("dsp_ms") is not None else "")
             + (f" whisper={tx_metrics.get('whisper_ms')}ms" if tx_metrics.get("whisper_ms") is not None else "")
+            + (f" rms={tx_metrics.get('rms')}" if tx_metrics.get("rms") is not None else "")
             + (f" snr={tx_metrics.get('snr_db')}dB" if tx_metrics.get("snr_db") is not None else "")
             + (" skipped_noise=True" if tx_metrics.get("skipped_noise") else "")
         )
 
         if not transcript.strip():
             if tx_metrics.get("skipped_noise"):
-                self.logger.debug("HUD voice skipped ambient noise: %s", metrics_str)
+                self.logger.info("HUD voice skipped far-field/ambient noise: %s", metrics_str)
             return {
                 "transcript": "",
                 "spoken_reply": "",

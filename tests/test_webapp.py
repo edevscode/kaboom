@@ -246,6 +246,8 @@ class TestDeeDeeWebAppLoopbackServer(unittest.TestCase):
         self.assertIn("createBufferSource", html)
         self.assertIn("createDynamicsCompressor", html)
         self.assertNotIn("createWaveShaper", html)
+        self.assertIn("minNearPeakRms", html)
+        self.assertIn("activeTurnPeakRms", html)
         self.assertIn("X-DeeDee-Defer", html)
         self.assertIn("X-DeeDee-Strict", html)
         self.assertIn("/api/execute", html)
