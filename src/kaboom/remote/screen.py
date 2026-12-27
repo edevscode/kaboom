@@ -696,9 +696,9 @@ def _get_foreground_window_rect_and_title() -> tuple[Optional[tuple[int, int, in
     _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetClassNameW.restype = ctypes.c_int
     _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    _user32.GetWindowTextLengthW.restype = wintypes.c_int
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    _user32.GetWindowTextW.restype = wintypes.c_int
+    _user32.GetWindowTextW.restype = ctypes.c_int
 
     hwnd = int(_user32.GetForegroundWindow() or 0)
     if not hwnd or not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):

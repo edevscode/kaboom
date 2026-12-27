@@ -2414,6 +2414,8 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
 
         # "mute mic" MUST remain farewell/stop_conversation (never hijacked by volume mute!)
         self.assertEqual(deedee.respond("mute mic", strict_keywords=True).action, "stop_conversation")
+        # Random background chatter containing "up" + "sound" must NOT falsely trigger volume control
+        self.assertTrue(deedee.respond("app, screen up. We are sound the f-", strict_keywords=True).ignored)
 
         # 3. Take SS parsing (including Whisper phonetic twins of "take ss" + Taglish)
         for ss_phrase in [

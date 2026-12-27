@@ -426,7 +426,7 @@ _BRIGHTNESS_WORD_RE = re.compile(
 def _parse_brightness_command(clean_body: str) -> Optional[dict[str, Any]]:
     """Parse English/Taglish brightness commands into `{mode, level?, delta?}`."""
     s = (clean_body or "").strip()
-    if not s:
+    if not s or len(s.split()) > 9:
         return None
     if _BRIGHTER_STANDALONE_RE.match(s):
         return {"mode": "up", "delta": _extract_relative_delta(s, 15)}
@@ -483,7 +483,9 @@ _QUIETER_STANDALONE_RE = re.compile(
     re.IGNORECASE,
 )
 _VOLUME_WORD_RE = re.compile(
-    r"\b(?:volume|vol|audio|sound|speaker|speakers)\b",
+    r"\b(?:volume|vol)\b"
+    r"|\b(?:adjust|set|change|increase|decrease|raise|lower|turn\s+(?:up|down)|mute|un[\-\s]?mute|max|min|lakasan|hinaan|taasan|babaan)\b[\s,]+(?:the[\s,]+|my[\s,]+|ang[\s,]+|yung[\s,]+)?(?:audio|sound|speaker|speakers)\b"
+    r"|\b(?:audio|sound)\b[\s,]+(?:up|down|level|to\s+\d|\d{1,3}\b)",
     re.IGNORECASE,
 )
 
@@ -491,7 +493,7 @@ _VOLUME_WORD_RE = re.compile(
 def _parse_volume_command(clean_body: str) -> Optional[dict[str, Any]]:
     """Parse English/Taglish volume & mute commands into `{mode, level?, delta?}`."""
     s = (clean_body or "").strip()
-    if not s:
+    if not s or len(s.split()) > 9:
         return None
     if _UNMUTE_STANDALONE_RE.match(s):
         return {"mode": "unmute"}
