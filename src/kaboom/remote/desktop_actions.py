@@ -6236,3 +6236,415 @@ def press_enter_active(
         detail=f"press_enter hwnd={fg.hwnd} proc={pname}",
         app_canonical=canon,
     )
+
+
+# --- Antigravity / IDE File-Edit Review Controls ("Accept" / "Reject" with Confirmation) ---
+
+@dataclass(frozen=True)
+class IDEReviewButton:
+    """An accessible Accept or Reject file-review button detected inside Antigravity / IDE."""
+
+    hwnd: int
+    decision: str  # "accept" | "reject"
+    name: str
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+    is_all: bool = False
+    rank: int = 10
+
+
+_IDE_SHORTCUT_SUFFIX_RE = re.compile(
+    r"\s*(?:\([^)]{0,32}\)|\b(?:alt|ctrl|shift|cmd|meta)\s*\+\s*[a-z0-9+]+)\s*$",
+    re.IGNORECASE,
+)
+_IDE_ACCEPT_ALL_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"^accept\s+all$", re.IGNORECASE), 0),
+    (re.compile(r"^accept\s+all\s+(?:changes|edits|files|hunks|diffs?)$", re.IGNORECASE), 1),
+    (re.compile(r"^keep\s+all(?:\s+(?:changes|edits|files))?$", re.IGNORECASE), 2),
+)
+_IDE_ACCEPT_SINGLE_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"^accept$", re.IGNORECASE), 10),
+    (re.compile(r"^accept\s+(?:file|this\s+file|change|changes|edit|edits|hunk|block|diff)$", re.IGNORECASE), 11),
+    (re.compile(r"^keep(?:\s+(?:file|this\s+file|change|changes|edit|edits))?$", re.IGNORECASE), 12),
+)
+_IDE_REJECT_ALL_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"^reject\s+all$", re.IGNORECASE), 0),
+    (re.compile(r"^reject\s+all\s+(?:changes|edits|files|hunks|diffs?)$", re.IGNORECASE), 1),
+)
+_IDE_REJECT_SINGLE_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"^reject$", re.IGNORECASE), 10),
+    (re.compile(r"^reject\s+(?:file|this\s+file|change|changes|edit|edits|hunk|block|diff)$", re.IGNORECASE), 11),
+)
+
+
+def classify_ide_review_button(
+    name: str,
+    offscreen: bool = False,
+    is_enabled: bool = True,
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0),
+    win_rect: Optional[tuple[int, int, int, int]] = None,
+) -> Optional[tuple[str, bool, int]]:
+    """Classify a UIA Button inside Antigravity/IDE as `('accept'|'reject', is_all, rank)` or `None`.
+
+    Strictly matches Antigravity's file-edit review buttons (`Accept`, `Accept all`, `Reject`,
+    `Reject all`, etc.) and NEVER matches Git Source Control `Discard Changes`, `Undo to this point`,
+    `Cancel (Ctrl+D)`, `Open Changes`, or `Synchronize Changes`.
+    """
+    if offscreen or not is_enabled:
+        return None
+    left, top, right, bottom = rect
+    if (int(right) - int(left)) < 14 or (int(bottom) - int(top)) < 12:
+        return None
+    if win_rect is not None:
+        w_left, w_top, w_right, w_bottom = win_rect
+        if (
+            left < w_left - 24
+            or top < w_top - 24
+            or right > w_right + 24
+            or bottom > w_bottom + 24
+        ):
+            return None
+
+    clean = (name or "").strip()
+    if not clean or len(clean) > 64:
+        return None
+    base = clean
+    for _ in range(2):
+        nxt = _IDE_SHORTCUT_SUFFIX_RE.sub("", base).strip()
+        if nxt == base:
+            break
+        base = nxt
+    base = re.sub(r"\s+", " ", base).strip()
+    if not base:
+        return None
+
+    for pat, rk in _IDE_ACCEPT_ALL_PATTERNS:
+        if pat.match(base):
+            return ("accept", True, rk)
+    for pat, rk in _IDE_ACCEPT_SINGLE_PATTERNS:
+        if pat.match(base):
+            return ("accept", False, rk)
+    for pat, rk in _IDE_REJECT_ALL_PATTERNS:
+        if pat.match(base):
+            return ("reject", True, rk)
+    for pat, rk in _IDE_REJECT_SINGLE_PATTERNS:
+        if pat.match(base):
+            return ("reject", False, rk)
+    return None
+
+
+def _pick_best_ide_review_button(
+    candidates: list[IDEReviewButton],
+    decision: str,
+    scope: str = "auto",
+    preferred_name: str = "",
+) -> Optional[IDEReviewButton]:
+    """Select the highest-priority Accept or Reject button for `scope` ('auto' | 'all' | 'file')."""
+    dec = (decision or "accept").strip().lower()
+    sc = (scope or "auto").strip().lower()
+    matching = [c for c in candidates if c.decision == dec]
+    if not matching:
+        return None
+    if preferred_name:
+        exact = [c for c in matching if c.name == preferred_name]
+        if exact:
+            return exact[0]
+
+    def _key(c: IDEReviewButton) -> tuple[int, int, int, int]:
+        if sc == "file":
+            scope_pen = 0 if not c.is_all else 1
+        else:
+            scope_pen = 0 if c.is_all else 1
+        # Prefer buttons further down/right in the Agent panel review bar as tie-breaker
+        return (scope_pen, c.rank, -int(c.rect[1]), -int(c.rect[0]))
+
+    return min(matching, key=_key)
+
+
+def _scan_ide_review_buttons_uia(hwnd: int) -> list[IDEReviewButton]:
+    """Enumerate visible Accept / Reject file-edit review buttons inside `hwnd` via UIA."""
+    if not hwnd:
+        return []
+    win_rect_obj = wintypes.RECT()
+    win_rect: Optional[tuple[int, int, int, int]] = None
+    if _user32.GetWindowRect(hwnd, ctypes.byref(win_rect_obj)):
+        win_rect = (
+            int(win_rect_obj.left),
+            int(win_rect_obj.top),
+            int(win_rect_obj.right),
+            int(win_rect_obj.bottom),
+        )
+
+    found: list[IDEReviewButton] = []
+    with _uia_session() as uia:
+        if uia is None:
+            return []
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return []
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        try:
+            hr_c = int(
+                _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia,
+                    _UIA_CONTROL_TYPE_PROPERTY_ID,
+                    _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_BUTTON)),
+                    ctypes.byref(cond),
+                )
+            )
+            if hr_c < 0 or not cond.value:
+                return []
+            hr_a = int(
+                _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                )
+            )
+            if hr_a < 0 or not arr.value:
+                return []
+            length = ctypes.c_int(0)
+            _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+            for idx in range(min(400, max(0, int(length.value)))):
+                item = ctypes.c_void_p()
+                _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    arr, idx, ctypes.byref(item)
+                )
+                if not item.value:
+                    continue
+                try:
+                    offscreen = wintypes.BOOL(0)
+                    _uia_vt(item, 38, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(offscreen))
+                    if offscreen.value:
+                        continue
+                    enabled = wintypes.BOOL(1)
+                    _uia_vt(item, 28, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(enabled))
+                    if not enabled.value:
+                        continue
+                    nm = _uia_read_bstr_prop(item, 23)
+                    rect = wintypes.RECT()
+                    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+                    if hr_r < 0:
+                        continue
+                    rc = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                    cls_res = classify_ide_review_button(
+                        nm,
+                        offscreen=bool(offscreen.value),
+                        is_enabled=bool(enabled.value),
+                        rect=rc,
+                        win_rect=win_rect,
+                    )
+                    if cls_res is None:
+                        continue
+                    dec, is_all, rk = cls_res
+                    found.append(
+                        IDEReviewButton(
+                            hwnd=int(hwnd),
+                            decision=dec,
+                            name=nm.strip(),
+                            rect=rc,
+                            is_all=is_all,
+                            rank=rk,
+                        )
+                    )
+                finally:
+                    _uia_release(item)
+        finally:
+            _uia_release(arr)
+            _uia_release(cond)
+            _uia_release(root)
+    return found
+
+
+def _invoke_ide_review_button_uia(
+    hwnd: int,
+    decision: str,
+    scope: str = "auto",
+    preferred_name: str = "",
+) -> tuple[bool, str]:
+    """Re-locate the live Accept/Reject UIA Button inside `hwnd` and invoke it safely."""
+    if not hwnd:
+        return False, ""
+    win_rect_obj = wintypes.RECT()
+    win_rect: Optional[tuple[int, int, int, int]] = None
+    if _user32.GetWindowRect(hwnd, ctypes.byref(win_rect_obj)):
+        win_rect = (
+            int(win_rect_obj.left),
+            int(win_rect_obj.top),
+            int(win_rect_obj.right),
+            int(win_rect_obj.bottom),
+        )
+
+    with _uia_session() as uia:
+        if uia is None:
+            return False, ""
+        root = ctypes.c_void_p()
+        hr = int(_uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, hwnd, ctypes.byref(root)))
+        if hr < 0 or not root.value:
+            return False, ""
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        matched_items: list[tuple[IDEReviewButton, ctypes.c_void_p]] = []
+        try:
+            hr_c = int(
+                _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                    uia,
+                    _UIA_CONTROL_TYPE_PROPERTY_ID,
+                    _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_BUTTON)),
+                    ctypes.byref(cond),
+                )
+            )
+            if hr_c < 0 or not cond.value:
+                return False, ""
+            hr_a = int(
+                _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                )
+            )
+            if hr_a < 0 or not arr.value:
+                return False, ""
+            length = ctypes.c_int(0)
+            _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+            for idx in range(min(400, max(0, int(length.value)))):
+                item = ctypes.c_void_p()
+                _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                    arr, idx, ctypes.byref(item)
+                )
+                if not item.value:
+                    continue
+                keep = False
+                try:
+                    offscreen = wintypes.BOOL(0)
+                    _uia_vt(item, 38, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(offscreen))
+                    if offscreen.value:
+                        continue
+                    enabled = wintypes.BOOL(1)
+                    _uia_vt(item, 28, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(item, ctypes.byref(enabled))
+                    if not enabled.value:
+                        continue
+                    nm = _uia_read_bstr_prop(item, 23)
+                    rect = wintypes.RECT()
+                    hr_r = int(_uia_vt(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rect)))
+                    if hr_r < 0:
+                        continue
+                    rc = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                    cls_res = classify_ide_review_button(
+                        nm,
+                        offscreen=bool(offscreen.value),
+                        is_enabled=bool(enabled.value),
+                        rect=rc,
+                        win_rect=win_rect,
+                    )
+                    if cls_res is None:
+                        continue
+                    dec, is_all, rk = cls_res
+                    if dec != decision:
+                        continue
+                    btn = IDEReviewButton(
+                        hwnd=int(hwnd),
+                        decision=dec,
+                        name=nm.strip(),
+                        rect=rc,
+                        is_all=is_all,
+                        rank=rk,
+                    )
+                    matched_items.append((btn, item))
+                    keep = True
+                finally:
+                    if not keep:
+                        _uia_release(item)
+
+            best = _pick_best_ide_review_button(
+                [b for b, _el in matched_items],
+                decision=decision,
+                scope=scope,
+                preferred_name=preferred_name,
+            )
+            if best is None:
+                return False, ""
+            for btn, el in matched_items:
+                if btn is best:
+                    ok = _invoke_uia_button(el, hwnd, btn.rect)
+                    return ok, btn.name
+            return False, ""
+        finally:
+            for _btn, el in matched_items:
+                _uia_release(el)
+            _uia_release(arr)
+            _uia_release(cond)
+            _uia_release(root)
+
+
+def inspect_ide_review_button(
+    decision: str = "accept",
+    scope: str = "auto",
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    scan_buttons_fn: Callable[[int], list[IDEReviewButton]] = _scan_ide_review_buttons_uia,
+) -> Optional[IDEReviewButton]:
+    """Return the best visible Accept or Reject review button in the foreground Antigravity/IDE window."""
+    dec = (decision or "accept").strip().lower()
+    if dec not in ("accept", "reject"):
+        return None
+    ctx = get_foreground_hierarchy_context(foreground_fn=foreground_fn, proc_name_fn=proc_name_fn)
+    if ctx.branch != "ide" or not ctx.hwnd:
+        return None
+    buttons = scan_buttons_fn(ctx.hwnd)
+    return _pick_best_ide_review_button(buttons, decision=dec, scope=scope)
+
+
+def execute_ide_review_action(
+    decision: str = "accept",
+    scope: str = "auto",
+    expected_hwnd: int = 0,
+    expected_button_name: str = "",
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    invoke_button_fn: Callable[[int, str, str, str], tuple[bool, str]] = _invoke_ide_review_button_uia,
+) -> DesktopActionResult:
+    """Click a verified Accept or Reject file-edit review button inside the foreground IDE window."""
+    dec = (decision or "accept").strip().lower()
+    if dec not in ("accept", "reject"):
+        return DesktopActionResult(
+            ok=False,
+            summary="Unsupported IDE review action.",
+            detail=f"invalid_decision={dec!r}",
+        )
+
+    ctx = get_foreground_hierarchy_context(foreground_fn=foreground_fn, proc_name_fn=proc_name_fn)
+    if ctx.branch != "ide" or not ctx.hwnd:
+        return DesktopActionResult(
+            ok=False,
+            summary="Rejected because you are not inside Antigravity. Focus Antigravity first.",
+            detail=f"hierarchy_not_ide branch={ctx.branch}",
+        )
+    if expected_hwnd and int(ctx.hwnd) != int(expected_hwnd):
+        return DesktopActionResult(
+            ok=False,
+            summary="Your active Antigravity window changed before I could proceed, so I cancelled safely.",
+            detail=f"ide_window_changed expected={expected_hwnd} got={ctx.hwnd}",
+            app_canonical=ctx.app_canonical,
+        )
+
+    ide_label = "Antigravity" if ctx.app_canonical == "antigravity" else (ctx.app_canonical.title() or "Antigravity")
+    ok, clicked_name = invoke_button_fn(ctx.hwnd, dec, scope, expected_button_name)
+    if not ok:
+        if not clicked_name:
+            return DesktopActionResult(
+                ok=False,
+                summary=f"I couldn't find a {dec.title()} button in {ide_label} right now.",
+                detail=f"ide_review_not_found decision={dec} hwnd={ctx.hwnd}",
+                app_canonical=ctx.app_canonical,
+            )
+        return DesktopActionResult(
+            ok=False,
+            summary=f"I found {clicked_name} in {ide_label}, but couldn't click it right now.",
+            detail=f"ide_review_invoke_failed decision={dec} btn={clicked_name!r} hwnd={ctx.hwnd}",
+            app_canonical=ctx.app_canonical,
+        )
+
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Clicked {clicked_name} in {ide_label}.",
+        detail=f"ide_review_ok decision={dec} btn={clicked_name!r} hwnd={ctx.hwnd}",
+        app_canonical=ctx.app_canonical,
+    )

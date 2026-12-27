@@ -302,9 +302,9 @@ class RuleBasedIntentParser:
             f"{self.assistant_name}, Antigravity, Chrome, VS Code, UiPath, Workbench, Notepad, Word, "
             "Settings, YouTube, Spotify, LANY, NIKI, new tab, switch tab, next tab, previous tab, "
             "switch window, incognito, open folder, chat panel, type this prompt, please type, please search, "
-            "press enter, submit, maximize, minimize, close, play, pause, liked songs, "
-            "adjust brightness, adjust volume, fifty, forty, mute, unmute, take SS, "
-            "take screenshot, Wake Up, Rest Well, Restart"
+            "press enter, submit, accept, accept all, reject, reject all, maximize, minimize, close, play, pause, "
+            "liked songs, adjust brightness, adjust volume, fifty, forty, mute, unmute, take SS, "
+            "Wake Up, Rest Well, Restart"
         )
         if extra_folder_names:
             extras: list[str] = []

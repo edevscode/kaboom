@@ -3056,6 +3056,250 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertTrue(he_done["ok"])
             self.assertEqual(enter_called, [True])
 
+    def test_antigravity_accept_and_reject_with_mandatory_confirmation(self) -> None:
+        win_rc = (0, 0, 1280, 720)
+        btn_rc = (1020, 520, 1110, 548)
+
+        # 1. Pure UIA button classifier: strict Accept/Reject review buttons ONLY!
+        for nm, exp_dec, exp_all in [
+            ("Accept all", "accept", True),
+            ("Accept All (Alt+Enter)", "accept", True),
+            ("Accept all changes", "accept", True),
+            ("Accept all (3)", "accept", True),
+            ("Keep all", "accept", True),
+            ("Accept", "accept", False),
+            ("Accept (Alt+Enter)", "accept", False),
+            ("Accept File", "accept", False),
+            ("Accept Changes", "accept", False),
+            ("Reject all", "reject", True),
+            ("Reject All (Alt+Backspace)", "reject", True),
+            ("Reject all changes", "reject", True),
+            ("Reject", "reject", False),
+            ("Reject File", "reject", False),
+            ("Reject Changes", "reject", False),
+        ]:
+            res = desk_mod.classify_ide_review_button(nm, rect=btn_rc, win_rect=win_rc)
+            self.assertIsNotNone(res, f"Should classify {nm!r}")
+            assert res is not None
+            self.assertEqual((res[0], res[1]), (exp_dec, exp_all), f"Wrong classification for {nm!r}")
+
+        # Dangerous / unrelated Antigravity buttons MUST NEVER match!
+        for bad_nm in (
+            "Discard Changes",
+            "Undo to this point",
+            "Cancel (Ctrl+D)",
+            "Open Changes",
+            "KABOOM (Git) - Synchronize Changes",
+            "Run Python File",
+            "Accept Incoming Change",
+            "Accept Current Change",
+            "Accept Both Changes",
+            "Accept Cookies",
+            "Send message",
+        ):
+            self.assertIsNone(
+                desk_mod.classify_ide_review_button(bad_nm, rect=btn_rc, win_rect=win_rc),
+                f"Must NEVER match unrelated button: {bad_nm!r}",
+            )
+
+        # 2. Scope preference: auto/all prefers "Accept all"; file prefers "Accept File"
+        b_all = desk_mod.IDEReviewButton(hwnd=801, decision="accept", name="Accept all", rect=(1120, 520, 1200, 548), is_all=True, rank=0)
+        b_one = desk_mod.IDEReviewButton(hwnd=801, decision="accept", name="Accept File", rect=(700, 100, 780, 128), is_all=False, rank=11)
+        b_rej = desk_mod.IDEReviewButton(hwnd=801, decision="reject", name="Reject all", rect=(1030, 520, 1110, 548), is_all=True, rank=0)
+        self.assertEqual(desk_mod._pick_best_ide_review_button([b_one, b_all], "accept", "auto"), b_all)
+        self.assertEqual(desk_mod._pick_best_ide_review_button([b_one, b_all], "accept", "all"), b_all)
+        self.assertEqual(desk_mod._pick_best_ide_review_button([b_one, b_all], "accept", "file"), b_one)
+
+        # 3. execute_ide_review_action safety checks (IDE-only + expected_hwnd lock)
+        w_ag = desk_mod.winapi.WindowInfo(
+            hwnd=801, pid=4001, title="KABOOM - Antigravity IDE",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_chrome = desk_mod.winapi.WindowInfo(
+            hwnd=901, pid=5001, title="YouTube - Google Chrome",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        pmap = {4001: "antigravity.exe", 5001: "chrome.exe"}
+
+        invoked: list[tuple[int, str, str, str]] = []
+        r_ok = desk_mod.execute_ide_review_action(
+            decision="accept",
+            scope="auto",
+            expected_hwnd=801,
+            expected_button_name="Accept all",
+            foreground_fn=lambda: w_ag,
+            proc_name_fn=lambda p: pmap[p],
+            invoke_button_fn=lambda h, d, s, p: (invoked.append((h, d, s, p)), (True, "Accept all"))[1],
+        )
+        self.assertTrue(r_ok.ok)
+        self.assertIn("Accept all", r_ok.summary)
+        self.assertEqual(invoked, [(801, "accept", "auto", "Accept all")])
+
+        # Outside Antigravity -> rejected!
+        r_not_ide = desk_mod.execute_ide_review_action(
+            decision="reject",
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda p: pmap[p],
+            invoke_button_fn=lambda h, d, s, p: (True, "Reject all"),
+        )
+        self.assertFalse(r_not_ide.ok)
+        self.assertIn("not inside antigravity", r_not_ide.summary.lower())
+
+        # Window changed between prompt and confirmation -> safely cancelled!
+        r_changed = desk_mod.execute_ide_review_action(
+            decision="accept",
+            expected_hwnd=999,
+            foreground_fn=lambda: w_ag,
+            proc_name_fn=lambda p: pmap[p],
+            invoke_button_fn=lambda h, d, s, p: (True, "Accept all"),
+        )
+        self.assertFalse(r_changed.ok)
+        self.assertIn("changed", r_changed.summary.lower())
+
+        # 4. Mandatory Two-Turn Confirmation in DeeDeeAssistant
+        deedee = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Eron")
+        ag_ctx = desk_mod.ForegroundContext(
+            hwnd=801, proc_name="antigravity.exe", app_canonical="antigravity",
+            title="KABOOM - Antigravity IDE", branch="ide", sub_branch="workspace",
+        )
+        chrome_ctx = desk_mod.ForegroundContext(
+            hwnd=901, proc_name="chrome.exe", app_canonical="chrome",
+            title="YouTube - Google Chrome", branch="browser", sub_branch="webpage",
+        )
+
+        def _mock_inspect(dec: str, _sc: str) -> desk_mod.IDEReviewButton | None:
+            return b_all if dec == "accept" else b_rej
+
+        # 4a. Reject outside Antigravity
+        r_out = deedee.respond("accept", strict_keywords=True, foreground_ctx=chrome_ctx, inspect_ide_review_fn=_mock_inspect)
+        self.assertEqual(r_out.action, "none")
+        self.assertIn("not inside antigravity", r_out.spoken_reply.lower())
+
+        # 4b. When no Accept button is visible on Antigravity -> tell user right away (no useless confirmation)
+        r_none = deedee.respond("accept", strict_keywords=True, foreground_ctx=ag_ctx, inspect_ide_review_fn=lambda _d, _s: None)
+        self.assertEqual(r_none.action, "none")
+        self.assertIn("couldn't find", r_none.spoken_reply.lower())
+        self.assertFalse(deedee.has_pending_ide_review_confirm())
+
+        # 4c. Accept -> asks confirmation -> ignores random chatter -> confirms on "yes" -> executes!
+        t1 = deedee.respond("accept", strict_keywords=True, foreground_ctx=ag_ctx, inspect_ide_review_fn=_mock_inspect)
+        self.assertEqual(t1.action, "await_ide_review_confirm")
+        self.assertIn("are you sure", t1.spoken_reply.lower())
+        self.assertIn("Accept all", t1.spoken_reply)
+        self.assertTrue(deedee.has_pending_ide_review_confirm())
+
+        # Unrelated noise while waiting for confirmation -> quietly ignored, still pending!
+        t_noise = deedee.respond("what time is it right now", strict_keywords=True, foreground_ctx=ag_ctx)
+        self.assertTrue(t_noise.ignored)
+        self.assertTrue(deedee.has_pending_ide_review_confirm())
+
+        t2 = deedee.respond("yes", strict_keywords=True, foreground_ctx=ag_ctx)
+        self.assertEqual(t2.action, "ide_review_action")
+        self.assertEqual(t2.params["decision"], "accept")
+        self.assertEqual(t2.params["expected_hwnd"], 801)
+        self.assertFalse(deedee.has_pending_ide_review_confirm())
+
+        # 4d. Reject -> asks confirmation -> "no" / "cancel" aborts cleanly!
+        tr1 = deedee.respond("reject", strict_keywords=True, foreground_ctx=ag_ctx, inspect_ide_review_fn=_mock_inspect)
+        self.assertEqual(tr1.action, "await_ide_review_confirm")
+        self.assertIn("Reject all", tr1.spoken_reply)
+        tr_cancel = deedee.respond("no", strict_keywords=True, foreground_ctx=ag_ctx)
+        self.assertEqual(tr_cancel.action, "none")
+        self.assertIn("cancelled", tr_cancel.spoken_reply.lower())
+        self.assertFalse(deedee.has_pending_ide_review_confirm())
+
+        # Saying "reject" while confirming "accept" cancels safely instead of clicking accept!
+        deedee.respond("accept all", strict_keywords=True, foreground_ctx=ag_ctx, inspect_ide_review_fn=_mock_inspect)
+        t_opp = deedee.respond("reject", strict_keywords=True, foreground_ctx=ag_ctx)
+        self.assertEqual(t_opp.action, "none")
+        self.assertIn("cancelled", t_opp.spoken_reply.lower())
+
+        # Taglish confirmation ("oo" / "sige") proceeds cleanly for reject!
+        deedee.respond("please reject", strict_keywords=True, foreground_ctx=ag_ctx, inspect_ide_review_fn=_mock_inspect)
+        tr_go = deedee.respond("sige", strict_keywords=True, foreground_ctx=ag_ctx)
+        self.assertEqual(tr_go.action, "ide_review_action")
+        self.assertEqual(tr_go.params["decision"], "reject")
+
+        # Standby background chatter safety
+        for bg in (
+            "i accept your apology",
+            "they will reject the proposal later",
+            "except for tomorrow morning",
+        ):
+            self.assertTrue(
+                deedee.respond(bg, strict_keywords=True, foreground_ctx=ag_ctx, inspect_ide_review_fn=_mock_inspect).ignored,
+                f"Should ignore background chatter: {bg!r}",
+            )
+
+        # 5. Controller HUD Speak-First + Telegram chat confirmation roundtrip
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            sent_msgs: list[str] = []
+
+            class _CapTg(_DummyTg):
+                def send_message(self, chat_id: int, text: str, reply_markup: Any = None) -> int:
+                    sent_msgs.append(text)
+                    return len(sent_msgs)
+
+            cfg = cfg_mod.RemoteConfig(
+                bot_token="123456789:AAFakeTokenForIdeReview1234567890",
+                authorized_user_id=900001,
+                authorized_chat_id=900001,
+                voice_assistant_name="DeeDee",
+                owner_name="Eron",
+            )
+            logger = logging.getLogger("kaboom.test.idereview")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            review_calls: list[dict[str, Any]] = []
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_CapTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                inspect_ide_review_fn=_mock_inspect,
+                ide_review_action_fn=lambda **kw: (
+                    review_calls.append(kw),
+                    desk_mod.DesktopActionResult(ok=True, summary=f"Done! Clicked {kw.get('expected_button_name') or kw['decision']} in Antigravity."),
+                )[1],
+                foreground_ctx_fn=lambda: ag_ctx,
+            )
+
+            # HUD Speak-First: "accept" asks -> "confirm" defers -> execute clicks!
+            h1 = ctrl.handle_hud_command("accept", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(h1["action"], "await_ide_review_confirm")
+            self.assertEqual(h1["pending_action_id"], "")
+            self.assertEqual(review_calls, [])
+
+            h2 = ctrl.handle_hud_command("confirm", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(h2["action"], "ide_review_action")
+            self.assertTrue(h2["pending_action_id"])
+            h2_done = ctrl.execute_pending_hud_action(h2["pending_action_id"])
+            self.assertTrue(h2_done["ok"])
+            self.assertEqual(len(review_calls), 1)
+            self.assertEqual(review_calls[-1]["decision"], "accept")
+
+            # Telegram chat: "reject" asks -> "yes" resolves IDE confirmation (NOT "No pending Rest Well")!
+            ctrl._dispatch_natural_command("reject", source="text")
+            self.assertTrue(any("are you sure" in m.lower() for m in sent_msgs))
+            ctrl._dispatch_natural_command("yes", source="text")
+            self.assertEqual(len(review_calls), 2)
+            self.assertEqual(review_calls[-1]["decision"], "reject")
+
+        # Whisper prompt hint includes accept/reject AND dynamic folder names within budget
+        from kaboom.remote.intents import RuleBasedIntentParser
+
+        hint = RuleBasedIntentParser("DeeDee").build_whisper_prompt_hint(["TrackQA"])
+        for kw in ("accept", "accept all", "reject", "reject all", "TrackQA"):
+            self.assertIn(kw, hint)
+        self.assertLessEqual(len(hint), 500)
+
 
 if __name__ == "__main__":
     unittest.main()

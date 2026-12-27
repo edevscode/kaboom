@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 from kaboom.remote.config import DEFAULT_LLM_MODEL, redact_token
 from kaboom.remote.desktop_actions import (
     ForegroundContext,
+    IDEReviewButton,
     ScreenInputInspection,
     find_installed_pc_app,
     find_project_folder,
@@ -69,6 +70,8 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "type_text_field",
         "search_field",
         "press_enter",
+        "await_ide_review_confirm",
+        "ide_review_action",
         "rest_well",
         "restart",
         "confirm",
@@ -125,6 +128,11 @@ class ConversationMemory:
     awaiting_field_mode: str = ""  # "" | "type" | "search"
     awaiting_field_until: float = 0.0
     awaiting_field_hwnd: int = 0
+    awaiting_ide_review_decision: str = ""  # "" | "accept" | "reject"
+    awaiting_ide_review_scope: str = "auto"  # "auto" | "all" | "file"
+    awaiting_ide_review_label: str = ""
+    awaiting_ide_review_hwnd: int = 0
+    awaiting_ide_review_until: float = 0.0
     prompt_stage: str = "idle"  # "idle" | "collecting" | "confirming"
     prompt_chunks: list[str] = field(default_factory=list)
     turns: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=20))
@@ -222,6 +230,42 @@ _PRESS_ENTER_RE = re.compile(
     r"|(?:i[\-\s]?)?submit(?:[\s,]+(?:it|this|that|now|mo|na))?"
     r")"
     r"(?:[\s,]+(?:mo|na|naman|now|please|pls))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Antigravity / IDE file-edit Accept & Reject commands (strictly full-utterance anchored + always requires confirmation!)
+_IDE_ACCEPT_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|pls|paki|pakisuyo)[\s,\-]+)?"
+    r"(?:(?:click|press|hit|tap)[\s,]+(?:the[\s,]+)?)?"
+    r"(?:(?:i[\-\s]?)?accept(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:the[\s,]+|this[\s,]+|these[\s,]+)?)?"
+    r"(?:(all)(?:[\s,]+(?:the[\s,]+)?(?:changes|edits|files))?|(file|this[\s,]+file)|(changes|edits|it|this|that))?"
+    r"|except[\s,]+(all)(?:[\s,]+(?:changes|edits|files))?"
+    r"|except[\s,]+(changes|edits|file))"
+    r"(?:[\s,]+(?:in|on|sa)[\s,]+antigravity)?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_IDE_REJECT_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|pls|paki|pakisuyo)[\s,\-]+)?"
+    r"(?:(?:click|press|hit|tap)[\s,]+(?:the[\s,]+)?)?"
+    r"(?:i[\-\s]?)?reject(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:the[\s,]+|this[\s,]+|these[\s,]+)?)?"
+    r"(?:(all)(?:[\s,]+(?:the[\s,]+)?(?:changes|edits|files))?|(file|this[\s,]+file)|(changes|edits|it|this|that))?"
+    r"(?:[\s,]+(?:in|on|sa)[\s,]+antigravity)?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_IDE_REVIEW_CANCEL_RE = re.compile(
+    r"^(?:no|nope|nah|no\s+thanks|no\s+thank\s+you|cancel|never\s*mind|nevermind|stop|abort|"
+    r"don'?t|do\s+not|hindi|hindi\s+na|huwag|huwag\s+na|wag|wag\s+na|bawi|skip)(?:[\s,.!?]+.*)?$",
+    re.IGNORECASE,
+)
+_IDE_REVIEW_CONFIRM_RE = re.compile(
+    r"^(?:yes|yeah|yep|yup|confirm|confirmed|proceed|go|go\s+ahead|go\s+na|do\s+it|ok|okay|"
+    r"oo|oo\s+na|oo\s+sige|sige|sige\s+na|tuloy|tuloy\s+na|ituloy|ituloy\s+na|ituloy\s+mo|"
+    r"yes\s+please|yes\s+confirm|yes\s+proceed|confirm\s+it|proceed\s+now|go\s+ahead\s+and\s+(?:accept|reject))"
+    r"(?:[\s,]+(?:please|pls|na|now|deedee))?[\s,.!?]*$",
     re.IGNORECASE,
 )
 
@@ -797,6 +841,10 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("press enter", "press_enter", {}),
     ("hit enter", "press_enter", {}),
     ("submit it", "press_enter", {}),
+    ("accept all", "await_ide_review_confirm", {"decision": "accept", "scope": "all"}),
+    ("accept changes", "await_ide_review_confirm", {"decision": "accept", "scope": "auto"}),
+    ("reject all", "await_ide_review_confirm", {"decision": "reject", "scope": "all"}),
+    ("reject changes", "await_ide_review_confirm", {"decision": "reject", "scope": "auto"}),
     ("wake up", "wake_up", {}),
     ("status", "status", {}),
     ("live screen", "live_screen", {}),
@@ -1159,6 +1207,21 @@ class DeeDeeAssistant:
         who = self._owner_suffix()
         return f"Hi{who}, I'm {self.assistant_name}! How are you? How may I help you?"
 
+    def has_pending_ide_review_confirm(self) -> bool:
+        """Return True when DeeDee is waiting for Yes/Cancel confirmation on an IDE Accept/Reject action."""
+        with self._lock:
+            return bool(
+                self.memory.awaiting_ide_review_decision
+                and self.memory.awaiting_ide_review_until > time.monotonic()
+            )
+
+    def _clear_ide_review_locked(self) -> None:
+        self.memory.awaiting_ide_review_decision = ""
+        self.memory.awaiting_ide_review_scope = "auto"
+        self.memory.awaiting_ide_review_label = ""
+        self.memory.awaiting_ide_review_hwnd = 0
+        self.memory.awaiting_ide_review_until = 0.0
+
     def finalize_prompt_after_idle(self) -> AssistantTurnResult:
         """Called after 15 seconds of silence while collecting a prompt; asks if user wants to add more."""
         who = self._owner_suffix()
@@ -1201,7 +1264,15 @@ class DeeDeeAssistant:
         sub = foreground_ctx.sub_branch
 
         # Branch 1: IDE inner actions ONLY allowed when focused inside an IDE (Antigravity / VS Code / etc.)
-        if act in ("open_project", "await_folder", "open_chat_panel", "await_prompt", "send_ai_prompt"):
+        if act in (
+            "open_project",
+            "await_folder",
+            "open_chat_panel",
+            "await_prompt",
+            "send_ai_prompt",
+            "await_ide_review_confirm",
+            "ide_review_action",
+        ):
             if branch != "ide":
                 if act == "await_prompt":
                     with self._lock:
@@ -1210,6 +1281,9 @@ class DeeDeeAssistant:
                 elif act == "await_folder":
                     with self._lock:
                         self.memory.awaiting_folder_until = 0.0
+                elif act in ("await_ide_review_confirm", "ide_review_action"):
+                    with self._lock:
+                        self._clear_ide_review_locked()
                 if act in ("open_project", "await_folder"):
                     msg = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first before opening a folder."
                 else:
@@ -1267,6 +1341,7 @@ class DeeDeeAssistant:
         foreground_ctx: Optional[ForegroundContext] = None,
         confirm_action: str = "rest_well",
         inspect_fields_fn: Optional[Callable[[], ScreenInputInspection]] = None,
+        inspect_ide_review_fn: Optional[Callable[[str, str], Optional[IDEReviewButton]]] = None,
     ) -> AssistantTurnResult:
         """Interpret a user utterance and enforce generic-to-inner hierarchy branch rules."""
         res = self._respond_core(
@@ -1281,6 +1356,7 @@ class DeeDeeAssistant:
             foreground_ctx=foreground_ctx,
             confirm_action=confirm_action,
             inspect_fields_fn=inspect_fields_fn,
+            inspect_ide_review_fn=inspect_ide_review_fn,
         )
         return self._apply_hierarchy_guard(res, foreground_ctx=foreground_ctx, strict_keywords=strict_keywords)
 
@@ -1297,6 +1373,7 @@ class DeeDeeAssistant:
         foreground_ctx: Optional[ForegroundContext] = None,
         confirm_action: str = "rest_well",
         inspect_fields_fn: Optional[Callable[[], ScreenInputInspection]] = None,
+        inspect_ide_review_fn: Optional[Callable[[str, str], Optional[IDEReviewButton]]] = None,
     ) -> AssistantTurnResult:
         """Interpret a user utterance and return both a spoken reply and an allowlisted action.
 
@@ -1354,6 +1431,16 @@ class DeeDeeAssistant:
                 self.memory.awaiting_field_mode = ""
                 self.memory.awaiting_field_until = 0.0
                 self.memory.awaiting_field_hwnd = 0
+            awaiting_ide_dec = (
+                self.memory.awaiting_ide_review_decision
+                if self.memory.awaiting_ide_review_until > now_mono
+                else ""
+            )
+            awaiting_ide_scope = self.memory.awaiting_ide_review_scope if awaiting_ide_dec else "auto"
+            awaiting_ide_label = self.memory.awaiting_ide_review_label if awaiting_ide_dec else ""
+            awaiting_ide_hwnd = self.memory.awaiting_ide_review_hwnd if awaiting_ide_dec else 0
+            if not awaiting_ide_dec and self.memory.awaiting_ide_review_until > 0.0:
+                self._clear_ide_review_locked()
 
         # Guard against degenerate Whisper repetition-loop hallucinations (e.g. "Google, open Google, open Google...")
         if strict_keywords and p_stage == "idle":
@@ -1606,6 +1693,54 @@ class DeeDeeAssistant:
             # Unrelated chatter while awaiting folder name -> stay waiting quietly
             return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
 
+        # 0F. Active Two-Turn Antigravity Accept / Reject Confirmation:
+        #     Wait explicitly for Confirm/Yes or Cancel/No before clicking Accept or Reject!
+        if awaiting_ide_dec and not confirm_pending and p_stage == "idle":
+            conf_probe = (clean_body or raw).strip()
+            verb_ing = "accepting" if awaiting_ide_dec == "accept" else "rejecting"
+            btn_label = awaiting_ide_label or awaiting_ide_dec.title()
+
+            # Explicit cancel OR saying the opposite decision ("reject" while confirming "accept") -> cancel safely!
+            said_opposite = (
+                (awaiting_ide_dec == "accept" and bool(_IDE_REJECT_RE.match(conf_probe)))
+                or (awaiting_ide_dec == "reject" and bool(_IDE_ACCEPT_RE.match(conf_probe)))
+            )
+            if _IDE_REVIEW_CANCEL_RE.match(conf_probe) or said_opposite:
+                with self._lock:
+                    self._clear_ide_review_locked()
+                reply = f"Okay{who}, cancelled {verb_ing} the changes in Antigravity."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            said_same_decision = (
+                (awaiting_ide_dec == "accept" and bool(_IDE_ACCEPT_RE.match(conf_probe)))
+                or (awaiting_ide_dec == "reject" and bool(_IDE_REJECT_RE.match(conf_probe)))
+            )
+            if _IDE_REVIEW_CONFIRM_RE.match(conf_probe) or said_same_decision:
+                with self._lock:
+                    self._clear_ide_review_locked()
+                if foreground_ctx is not None and foreground_ctx.branch != "ide":
+                    reply = f"Rejected{who}, focus left Antigravity before I could proceed."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+                reply = f"Confirmed{who}, clicking {btn_label} in Antigravity now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="ide_review_action",
+                    params={
+                        "decision": awaiting_ide_dec,
+                        "scope": awaiting_ide_scope,
+                        "expected_hwnd": awaiting_ide_hwnd,
+                        "button_name": btn_label,
+                    },
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+            # Unrelated chatter while awaiting Accept/Reject confirmation -> stay safely silent!
+            return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
+
         # 0D. Active Two-Turn Brightness / Volume Level Prompt ("adjust brightness" -> "What level from 0 to 100?"):
         if awaiting_level_kind and p_stage == "idle":
             lvl_txt = (clean_body or raw).strip()
@@ -1665,6 +1800,54 @@ class DeeDeeAssistant:
             # Unrelated chatter while waiting for level -> stay waiting quietly
             return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
 
+        # 0F. Active Two-Turn Antigravity Accept / Reject Confirmation:
+        #     Wait explicitly for Confirm/Yes or Cancel/No before clicking Accept or Reject!
+        if awaiting_ide_dec and not confirm_pending and p_stage == "idle":
+            conf_probe = (clean_body or raw).strip()
+            verb_ing = "accepting" if awaiting_ide_dec == "accept" else "rejecting"
+            btn_label = awaiting_ide_label or awaiting_ide_dec.title()
+
+            # Explicit cancel OR saying the opposite decision ("reject" while confirming "accept") -> cancel safely!
+            said_opposite = (
+                (awaiting_ide_dec == "accept" and bool(_IDE_REJECT_RE.match(conf_probe)))
+                or (awaiting_ide_dec == "reject" and bool(_IDE_ACCEPT_RE.match(conf_probe)))
+            )
+            if _IDE_REVIEW_CANCEL_RE.match(conf_probe) or said_opposite:
+                with self._lock:
+                    self._clear_ide_review_locked()
+                reply = f"Okay{who}, cancelled {verb_ing} the changes in Antigravity."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            said_same_decision = (
+                (awaiting_ide_dec == "accept" and bool(_IDE_ACCEPT_RE.match(conf_probe)))
+                or (awaiting_ide_dec == "reject" and bool(_IDE_REJECT_RE.match(conf_probe)))
+            )
+            if _IDE_REVIEW_CONFIRM_RE.match(conf_probe) or said_same_decision:
+                with self._lock:
+                    self._clear_ide_review_locked()
+                if foreground_ctx is not None and foreground_ctx.branch != "ide":
+                    reply = f"Rejected{who}, focus left Antigravity before I could proceed."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+                reply = f"Confirmed{who}, clicking {btn_label} in Antigravity now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="ide_review_action",
+                    params={
+                        "decision": awaiting_ide_dec,
+                        "scope": awaiting_ide_scope,
+                        "expected_hwnd": awaiting_ide_hwnd,
+                        "button_name": btn_label,
+                    },
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+            # Unrelated chatter while awaiting Accept/Reject confirmation -> stay safely silent!
+            return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
+
         # 0E. Active Two-Turn Universal Text Field ("type"/"please type") or Search Bar ("search"/"please search"):
         #     Preserve `raw` verbatim (so greetings like "Hello..." or "Please..." are NOT stripped!).
         if awaiting_field_mode and p_stage == "idle":
@@ -1707,6 +1890,54 @@ class DeeDeeAssistant:
 
             return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
 
+        # 0F. Active Two-Turn Antigravity Accept / Reject Confirmation:
+        #     Wait explicitly for Confirm/Yes or Cancel/No before clicking Accept or Reject!
+        if awaiting_ide_dec and not confirm_pending and p_stage == "idle":
+            conf_probe = (clean_body or raw).strip()
+            verb_ing = "accepting" if awaiting_ide_dec == "accept" else "rejecting"
+            btn_label = awaiting_ide_label or awaiting_ide_dec.title()
+
+            # Explicit cancel OR saying the opposite decision ("reject" while confirming "accept") -> cancel safely!
+            said_opposite = (
+                (awaiting_ide_dec == "accept" and bool(_IDE_REJECT_RE.match(conf_probe)))
+                or (awaiting_ide_dec == "reject" and bool(_IDE_ACCEPT_RE.match(conf_probe)))
+            )
+            if _IDE_REVIEW_CANCEL_RE.match(conf_probe) or said_opposite:
+                with self._lock:
+                    self._clear_ide_review_locked()
+                reply = f"Okay{who}, cancelled {verb_ing} the changes in Antigravity."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            said_same_decision = (
+                (awaiting_ide_dec == "accept" and bool(_IDE_ACCEPT_RE.match(conf_probe)))
+                or (awaiting_ide_dec == "reject" and bool(_IDE_REJECT_RE.match(conf_probe)))
+            )
+            if _IDE_REVIEW_CONFIRM_RE.match(conf_probe) or said_same_decision:
+                with self._lock:
+                    self._clear_ide_review_locked()
+                if foreground_ctx is not None and foreground_ctx.branch != "ide":
+                    reply = f"Rejected{who}, focus left Antigravity before I could proceed."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+                reply = f"Confirmed{who}, clicking {btn_label} in Antigravity now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="ide_review_action",
+                    params={
+                        "decision": awaiting_ide_dec,
+                        "scope": awaiting_ide_scope,
+                        "expected_hwnd": awaiting_ide_hwnd,
+                        "button_name": btn_label,
+                    },
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+            # Unrelated chatter while awaiting Accept/Reject confirmation -> stay safely silent!
+            return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
+
         # In Standby require_wake_word mode (when NOT in strict_keywords universal-trigger mode),
         # ignore background chatter unless user calls DeeDee's name or urgent shutdown cancel/confirm.
         if require_wake_word and not addressed and not strict_keywords:
@@ -1738,6 +1969,7 @@ class DeeDeeAssistant:
                 self.memory.awaiting_field_mode = ""
                 self.memory.awaiting_field_until = 0.0
                 self.memory.awaiting_field_hwnd = 0
+                self._clear_ide_review_locked()
             reply = f"Alright{who}, going back to standby now. Just call my name whenever you need me!"
             self._remember(raw, reply)
             return AssistantTurnResult(
@@ -1947,6 +2179,54 @@ class DeeDeeAssistant:
                 params={},
                 show_live=visual_mod,
                 awake=not strict_keywords,
+            )
+
+        #    4c-0c. Antigravity / IDE File-Edit Accept & Reject (ALWAYS asks for confirmation first!)
+        m_ide_acc = _IDE_ACCEPT_RE.match(clean_body)
+        m_ide_rej = None if m_ide_acc else _IDE_REJECT_RE.match(clean_body)
+        if m_ide_acc or m_ide_rej:
+            ide_dec = "accept" if m_ide_acc else "reject"
+            if m_ide_acc:
+                ide_scope = "all" if (m_ide_acc.group(1) or m_ide_acc.group(4)) else ("file" if m_ide_acc.group(2) else "auto")
+            else:
+                assert m_ide_rej is not None
+                ide_scope = "all" if m_ide_rej.group(1) else ("file" if m_ide_rej.group(2) else "auto")
+
+            if foreground_ctx is not None and foreground_ctx.branch != "ide":
+                reply = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            btn_label = f"{ide_dec.title()} all" if ide_scope == "all" else ide_dec.title()
+            btn_hwnd = int(foreground_ctx.hwnd) if foreground_ctx is not None else 0
+            if inspect_ide_review_fn is not None:
+                found_btn = inspect_ide_review_fn(ide_dec, ide_scope)
+                if found_btn is None:
+                    reply = f"I couldn't find a {ide_dec.title()} button in Antigravity right now{who}."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="none",
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+                btn_label = found_btn.name or btn_label
+                btn_hwnd = int(found_btn.hwnd or btn_hwnd)
+
+            with self._lock:
+                self.memory.awaiting_ide_review_decision = ide_dec
+                self.memory.awaiting_ide_review_scope = ide_scope
+                self.memory.awaiting_ide_review_label = btn_label
+                self.memory.awaiting_ide_review_hwnd = btn_hwnd
+                self.memory.awaiting_ide_review_until = time.monotonic() + 25.0
+            reply = f"Are you sure you want me to click {btn_label} in Antigravity{who}? Say confirm or yes to proceed, or cancel."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="await_ide_review_confirm",
+                params={"decision": ide_dec, "scope": ide_scope, "button_name": btn_label},
+                show_live=visual_mod,
+                awake=True,
             )
 
         #    4c-1. Custom Spotify Controls: Play ALL Liked Songs + Detailed `<Song> by <Artist>` Search & Play
@@ -2653,6 +2933,38 @@ class DeeDeeAssistant:
                 reply = f"Okay{who}, taking a screenshot of the current window now."
             elif f_act == "press_enter":
                 reply = f"Okay{who}, pressing enter now."
+            elif f_act == "await_ide_review_confirm":
+                ide_dec = str(f_params.get("decision") or "accept")
+                ide_scope = str(f_params.get("scope") or "auto")
+                if foreground_ctx is not None and foreground_ctx.branch != "ide":
+                    reply = f"Rejected{who}, you are not inside Antigravity. Open or switch to Antigravity first."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+                btn_label = f"{ide_dec.title()} all" if ide_scope == "all" else ide_dec.title()
+                btn_hwnd = int(foreground_ctx.hwnd) if foreground_ctx is not None else 0
+                if inspect_ide_review_fn is not None:
+                    found_btn = inspect_ide_review_fn(ide_dec, ide_scope)
+                    if found_btn is None:
+                        reply = f"I couldn't find a {ide_dec.title()} button in Antigravity right now{who}."
+                        self._remember(raw, reply)
+                        return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+                    btn_label = found_btn.name or btn_label
+                    btn_hwnd = int(found_btn.hwnd or btn_hwnd)
+                with self._lock:
+                    self.memory.awaiting_ide_review_decision = ide_dec
+                    self.memory.awaiting_ide_review_scope = ide_scope
+                    self.memory.awaiting_ide_review_label = btn_label
+                    self.memory.awaiting_ide_review_hwnd = btn_hwnd
+                    self.memory.awaiting_ide_review_until = time.monotonic() + 25.0
+                reply = f"Are you sure you want me to click {btn_label} in Antigravity{who}? Say confirm or yes to proceed, or cancel."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="await_ide_review_confirm",
+                    params={"decision": ide_dec, "scope": ide_scope, "button_name": btn_label},
+                    show_live=visual_mod,
+                    awake=True,
+                )
             elif f_act == "wake_up":
                 reply = f"Okay{who}, waking up your workspace and restoring your apps now!"
             elif f_act == "status":

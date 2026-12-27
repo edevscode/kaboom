@@ -23,6 +23,7 @@ from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_co
 from kaboom.remote.desktop_actions import (
     DesktopActionResult,
     ForegroundContext,
+    IDEReviewButton,
     ScreenInputInspection,
     browser_incognito,
     browser_new_tab,
@@ -32,8 +33,10 @@ from kaboom.remote.desktop_actions import (
     control_media,
     control_volume,
     control_window_state,
+    execute_ide_review_action,
     get_foreground_hierarchy_context,
     inspect_foreground_input_fields,
+    inspect_ide_review_button,
     list_available_project_folder_names,
     open_ai_chat_panel,
     open_application,
@@ -269,6 +272,8 @@ class KaboomRemoteController:
         type_text_field_fn: Optional[Callable[..., DesktopActionResult]] = None,
         search_field_fn: Optional[Callable[..., DesktopActionResult]] = None,
         press_enter_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        inspect_ide_review_fn: Optional[Callable[[str, str], Optional[IDEReviewButton]]] = None,
+        ide_review_action_fn: Optional[Callable[..., DesktopActionResult]] = None,
         foreground_ctx_fn: Optional[Callable[[], ForegroundContext]] = None,
         enforce_hierarchy: Optional[bool] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
@@ -326,6 +331,12 @@ class KaboomRemoteController:
         self._type_text_field_fn: Callable[..., DesktopActionResult] = type_text_field_fn or type_into_text_field
         self._search_field_fn: Callable[..., DesktopActionResult] = search_field_fn or search_in_search_bar
         self._press_enter_fn: Callable[..., DesktopActionResult] = press_enter_fn or press_enter_active
+        self._inspect_ide_review_fn: Callable[[str, str], Optional[IDEReviewButton]] = (
+            inspect_ide_review_fn or inspect_ide_review_button
+        )
+        self._ide_review_action_fn: Callable[..., DesktopActionResult] = (
+            ide_review_action_fn or execute_ide_review_action
+        )
         self._foreground_ctx_fn: Callable[[], ForegroundContext] = foreground_ctx_fn or get_foreground_hierarchy_context
         if enforce_hierarchy is not None:
             self._enforce_hierarchy = bool(enforce_hierarchy)
@@ -989,6 +1000,26 @@ class KaboomRemoteController:
             )
             return res
 
+        if action == "ide_review_action":
+            dec = str(params.get("decision") or "accept").strip().lower()
+            sc = str(params.get("scope") or "auto").strip().lower()
+            exp_hwnd = int(params.get("expected_hwnd") or 0)
+            btn_name = str(params.get("button_name") or "").strip()
+            res = self._ide_review_action_fn(
+                decision=dec,
+                scope=sc,
+                expected_hwnd=exp_hwnd,
+                expected_button_name=btn_name,
+            )
+            self.logger.info(
+                "HUD desktop action ide_review_action: ok=%s, decision=%s, detail=%s, summary=%s",
+                res.ok,
+                dec,
+                res.detail,
+                res.summary,
+            )
+            return res
+
         return DesktopActionResult(ok=False, summary="Unsupported desktop action.")
 
     def _build_desktop_done_reply(
@@ -1030,6 +1061,7 @@ class KaboomRemoteController:
             "type_text_field",
             "search_field",
             "press_enter",
+            "ide_review_action",
         ):
             return res.summary
         if action == "send_ai_prompt":
@@ -1147,6 +1179,7 @@ class KaboomRemoteController:
             "type_text_field",
             "search_field",
             "press_enter",
+            "ide_review_action",
         ):
             res = self._execute_desktop_assistant_action(action, params)
             done_spoken = self._build_desktop_done_reply(action, params, res)
@@ -1305,6 +1338,7 @@ class KaboomRemoteController:
             foreground_ctx=fg_ctx,
             confirm_action=confirm_action,
             inspect_fields_fn=self._inspect_fields_fn,
+            inspect_ide_review_fn=self._inspect_ide_review_fn,
         )
         action = turn.action
         spoken = turn.spoken_reply
@@ -1354,7 +1388,7 @@ class KaboomRemoteController:
                 "status": self.get_hud_status_dict(),
             }
 
-        # Pure conversation / greeting / prompt, folder, level & field dictation / standby
+        # Pure conversation / greeting / prompt, folder, level, field & IDE review confirmation / standby
         if action in (
             "none",
             "stop_conversation",
@@ -1364,6 +1398,7 @@ class KaboomRemoteController:
             "await_volume",
             "await_field_type",
             "await_field_search",
+            "await_ide_review_confirm",
             "prompt_append",
             "prompt_confirm",
         ):
@@ -1392,6 +1427,7 @@ class KaboomRemoteController:
             "type_text_field",
             "search_field",
             "press_enter",
+            "ide_review_action",
         ):
             live_flag = True if self._should_show_live_for_action(turn.show_live) else turn.show_live
             if live_flag:
@@ -2525,6 +2561,18 @@ class KaboomRemoteController:
         heard_prefix = f'🎤 Heard: "{text}"\n' if source == "voice" else ""
         action = plan.primary_action
 
+        # If an Antigravity Accept/Reject confirmation is active (and no Rest Well/Restart confirm/countdown is active),
+        # let DeeDee's confirmation handler resolve "yes" / "confirm" / "cancel" directly!
+        if action in ("confirm", "cancel") and self._assistant.has_pending_ide_review_confirm():
+            now_chk = time.monotonic()
+            with self._state_lock:
+                power_active = bool(
+                    (self._pending_confirm_nonce and now_chk <= self._pending_confirm_expires)
+                    or self._busy_action in ("Rest Well", "Restart")
+                )
+            if not power_active:
+                action = None
+
         if action == "cancel":
             self._cancel_pending_or_active_shutdown(prefix=heard_prefix)
             return
@@ -2743,6 +2791,7 @@ class KaboomRemoteController:
             foreground_ctx=fg_ctx,
             confirm_action=confirm_action,
             inspect_fields_fn=self._inspect_fields_fn,
+            inspect_ide_review_fn=self._inspect_ide_review_fn,
         )
         if turn.action in (
             "open_app",
@@ -2766,6 +2815,7 @@ class KaboomRemoteController:
             "type_text_field",
             "search_field",
             "press_enter",
+            "ide_review_action",
         ):
             res = self._execute_desktop_assistant_action(turn.action, turn.params)
             if self._should_show_live_for_action(turn.show_live):
