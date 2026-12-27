@@ -303,6 +303,8 @@ let isSpeaking = false;
 let isThinking = false;
 let isStartingSession = false;
 let expectingLongSpeech = false;
+let fieldDictationDeadline = 0;
+let fieldDictationLabel = "";
 let lastActivityTs = Date.now();
 
 // Single persistent Web Audio context (permanently unlocked on 1st user tap -> guaranteed audible!)
@@ -687,6 +689,8 @@ function enterStopped(reason) {{
   promptHasText = false;
   isStartingSession = false;
   expectingLongSpeech = false;
+  fieldDictationDeadline = 0;
+  fieldDictationLabel = "";
   stopSpeaking();
   releasePersistentMic();
   setVisualState("stopped", "🎙️", "Tap orb to talk with " + assistantName, reason || "1 tap unlocks voice & audio");
@@ -793,7 +797,13 @@ function startTurnRecording() {{
 
   const isPromptCollect = (promptMode === "collecting");
   const isPromptConfirm = (promptMode === "confirming");
-  const isStandby = (!isPromptCollect && !isPromptConfirm);
+  if (expectingLongSpeech && fieldDictationDeadline > 0 && Date.now() > fieldDictationDeadline) {{
+    expectingLongSpeech = false;
+    fieldDictationDeadline = 0;
+    fieldDictationLabel = "";
+  }}
+  const isFieldDictation = (!isPromptCollect && !isPromptConfirm && expectingLongSpeech);
+  const isStandby = (!isPromptCollect && !isPromptConfirm && !isFieldDictation);
   // Re-enable the SAME persistent mic tracks (ZERO getUserMedia calls -> ZERO permission popups!)
   setMicTracksMuted(false);
 
@@ -830,6 +840,8 @@ function startTurnRecording() {{
     );
   }} else if (isPromptConfirm) {{
     setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
+  }} else if (isFieldDictation) {{
+    setVisualState("listening", "🎙️", fieldDictationLabel || "Listening...", 'Speak now • or say "Cancel"');
   }} else {{
     setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
   }}
@@ -869,8 +881,8 @@ function startTurnRecording() {{
   // - Bandpass-filtered analyser strips <115 Hz hum/fan and >3800 Hz hiss BEFORE measuring RMS.
   // - Higher near-field RMS floor (0.030) + 3.0x SNR margin + 100ms onset + adaptive room ceiling (0.080)
   //   ignores far-field TV/YouTube/laptop speakers while snapping cleanly onto voice near the phone!
-  const silenceStopMs = isPromptCollect ? 1400 : (isPromptConfirm ? 900 : 650);
-  const maxAfterSpeechMs = isPromptCollect ? 12000 : 3200;
+  const silenceStopMs = (isPromptCollect || isFieldDictation) ? 1400 : (isPromptConfirm ? 900 : 650);
+  const maxAfterSpeechMs = (isPromptCollect || isFieldDictation) ? 12000 : 3200;
   const minSpeechFloor = isStandby ? 0.030 : 0.020;
   const snrFactor = isStandby ? 3.0 : 2.3;
   const minFramesToTrigger = isStandby ? 6 : 4;
@@ -971,11 +983,11 @@ function startTurnRecording() {{
   // Recycle silent buffers every 2.8s in Standby (0 bytes uploaded!) so clips never carry 4-5s of dead silence
   recordTimeout = setTimeout(() => {{
     if (activeRecorder && activeRecorder.state === "recording") activeRecorder.stop();
-  }}, isPromptCollect ? 14000 : 2800);
+  }}, (isPromptCollect || isFieldDictation) ? 14000 : 2800);
 }}
 
 async function sendVoiceAudio(blob, mime) {{
-  const wasStandby = (promptMode === "idle");
+  const wasStandby = (promptMode === "idle" && !expectingLongSpeech);
   isThinking = true;
   if (promptMode === "confirming") {{
     setVisualState("thinking", "⏳", assistantName + " is checking...", "");
@@ -1087,7 +1099,7 @@ function handleTurnResult(data, wasStandby) {{
 
   // Ignored background chatter in strict Standby -> stay completely silent!
   if (data.ignored) {{
-    if (promptMode === "idle" && sessionMode !== "stopped") {{
+    if (promptMode === "idle" && !expectingLongSpeech && sessionMode !== "stopped") {{
       document.getElementById("stateSub").textContent = "Listening only for exact commands";
     }}
     if (sessionMode !== "stopped") scheduleListenLoop(120);
@@ -1096,6 +1108,15 @@ function handleTurnResult(data, wasStandby) {{
 
   lastActivityTs = Date.now();
   expectingLongSpeech = !!data.expecting_long_speech;
+  if (expectingLongSpeech && promptMode === "idle") {{
+    fieldDictationDeadline = Date.now() + 35000;
+    fieldDictationLabel = (data.action === "await_field_search")
+      ? "What should I search?"
+      : ((data.action === "await_field_type") ? "What should I type?" : "Listening...");
+  }} else {{
+    fieldDictationDeadline = 0;
+    fieldDictationLabel = "";
+  }}
 
   // Quietly appended a prompt chunk -> reset 15s idle timer and keep listening without interrupting!
   if (data.action === "prompt_append") {{
@@ -1136,6 +1157,8 @@ function handleTurnResult(data, wasStandby) {{
       );
     }} else if (promptMode === "confirming") {{
       setVisualState("listening", "🎙️", "Anything else to add?", 'Say "No" to send, "Yes" to add, or "Cancel"');
+    }} else if (expectingLongSpeech) {{
+      setVisualState("listening", "🎙️", fieldDictationLabel || "Listening...", 'Speak now • or say "Cancel"');
     }} else {{
       sessionMode = "standby";
       setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
@@ -1159,6 +1182,18 @@ setInterval(() => {{
     }}
     document.getElementById("stateSub").textContent =
       "Say that's all to send now • auto-asking in " + remSec + "s";
+    return;
+  }}
+
+  if (promptMode === "idle" && expectingLongSpeech && fieldDictationDeadline > 0 && now >= fieldDictationDeadline) {{
+    expectingLongSpeech = false;
+    fieldDictationDeadline = 0;
+    fieldDictationLabel = "";
+    if (!activeTurnHeardSpeech) {{
+      stopCurrentRecorder(true);
+      setVisualState("standby", "🎙️", "Standby", "Listening only for exact commands");
+      scheduleListenLoop(140);
+    }}
     return;
   }}
 

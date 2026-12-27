@@ -23,6 +23,7 @@ from kaboom.remote.config import RemoteConfig, RemoteConfigError, load_remote_co
 from kaboom.remote.desktop_actions import (
     DesktopActionResult,
     ForegroundContext,
+    ScreenInputInspection,
     browser_incognito,
     browser_new_tab,
     close_current_tab,
@@ -32,11 +33,13 @@ from kaboom.remote.desktop_actions import (
     control_volume,
     control_window_state,
     get_foreground_hierarchy_context,
+    inspect_foreground_input_fields,
     list_available_project_folder_names,
     open_ai_chat_panel,
     open_application,
     open_project_folder,
     open_website,
+    search_in_search_bar,
     send_prompt_to_ai_chat,
     smart_close_active,
     spotify_play_liked_songs,
@@ -44,6 +47,7 @@ from kaboom.remote.desktop_actions import (
     switch_tab,
     switch_window,
     take_screenshot,
+    type_into_text_field,
 )
 from kaboom.remote.intents import IntentParser, RuleBasedIntentParser
 from kaboom.remote.screen import (
@@ -260,6 +264,9 @@ class KaboomRemoteController:
         switch_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
         close_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
         send_ai_prompt_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        inspect_fields_fn: Optional[Callable[[], ScreenInputInspection]] = None,
+        type_text_field_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        search_field_fn: Optional[Callable[..., DesktopActionResult]] = None,
         foreground_ctx_fn: Optional[Callable[[], ForegroundContext]] = None,
         enforce_hierarchy: Optional[bool] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
@@ -311,6 +318,11 @@ class KaboomRemoteController:
         self._switch_tab_fn: Callable[..., DesktopActionResult] = switch_tab_fn or switch_tab
         self._close_tab_fn: Callable[..., DesktopActionResult] = close_tab_fn or close_current_tab
         self._send_ai_prompt_fn: Callable[..., DesktopActionResult] = send_ai_prompt_fn or send_prompt_to_ai_chat
+        self._inspect_fields_fn: Callable[[], ScreenInputInspection] = (
+            inspect_fields_fn or inspect_foreground_input_fields
+        )
+        self._type_text_field_fn: Callable[..., DesktopActionResult] = type_text_field_fn or type_into_text_field
+        self._search_field_fn: Callable[..., DesktopActionResult] = search_field_fn or search_in_search_bar
         self._foreground_ctx_fn: Callable[[], ForegroundContext] = foreground_ctx_fn or get_foreground_hierarchy_context
         if enforce_hierarchy is not None:
             self._enforce_hierarchy = bool(enforce_hierarchy)
@@ -940,6 +952,30 @@ class KaboomRemoteController:
                 )
             return res
 
+        if action == "type_text_field":
+            text_val = str(params.get("text") or "").strip()
+            exp_hwnd = int(params.get("expected_hwnd") or 0)
+            res = self._type_text_field_fn(text_val, expected_hwnd=exp_hwnd)
+            self.logger.info(
+                "HUD desktop action type_text_field: ok=%s, detail=%s, summary=%s",
+                res.ok,
+                res.detail,
+                res.summary,
+            )
+            return res
+
+        if action == "search_field":
+            query_val = str(params.get("query") or "").strip()
+            exp_hwnd = int(params.get("expected_hwnd") or 0)
+            res = self._search_field_fn(query_val, expected_hwnd=exp_hwnd)
+            self.logger.info(
+                "HUD desktop action search_field: ok=%s, detail=%s, summary=%s",
+                res.ok,
+                res.detail,
+                res.summary,
+            )
+            return res
+
         return DesktopActionResult(ok=False, summary="Unsupported desktop action.")
 
     def _build_desktop_done_reply(
@@ -978,6 +1014,8 @@ class KaboomRemoteController:
             "control_brightness",
             "control_volume",
             "take_screenshot",
+            "type_text_field",
+            "search_field",
         ):
             return res.summary
         if action == "send_ai_prompt":
@@ -1092,6 +1130,8 @@ class KaboomRemoteController:
             "switch_tab",
             "close_tab",
             "send_ai_prompt",
+            "type_text_field",
+            "search_field",
         ):
             res = self._execute_desktop_assistant_action(action, params)
             done_spoken = self._build_desktop_done_reply(action, params, res)
@@ -1249,6 +1289,7 @@ class KaboomRemoteController:
             multi_chunk_prompt=multi_chunk_prompt,
             foreground_ctx=fg_ctx,
             confirm_action=confirm_action,
+            inspect_fields_fn=self._inspect_fields_fn,
         )
         action = turn.action
         spoken = turn.spoken_reply
@@ -1298,7 +1339,7 @@ class KaboomRemoteController:
                 "status": self.get_hud_status_dict(),
             }
 
-        # Pure conversation / greeting / prompt, folder & level collection / standby
+        # Pure conversation / greeting / prompt, folder, level & field dictation / standby
         if action in (
             "none",
             "stop_conversation",
@@ -1306,6 +1347,8 @@ class KaboomRemoteController:
             "await_folder",
             "await_brightness",
             "await_volume",
+            "await_field_type",
+            "await_field_search",
             "prompt_append",
             "prompt_confirm",
         ):
@@ -1331,6 +1374,8 @@ class KaboomRemoteController:
             "switch_tab",
             "close_tab",
             "send_ai_prompt",
+            "type_text_field",
+            "search_field",
         ):
             live_flag = True if self._should_show_live_for_action(turn.show_live) else turn.show_live
             if live_flag:
@@ -2681,6 +2726,7 @@ class KaboomRemoteController:
             busy_action=busy_action,
             foreground_ctx=fg_ctx,
             confirm_action=confirm_action,
+            inspect_fields_fn=self._inspect_fields_fn,
         )
         if turn.action in (
             "open_app",
@@ -2701,6 +2747,8 @@ class KaboomRemoteController:
             "switch_tab",
             "close_tab",
             "send_ai_prompt",
+            "type_text_field",
+            "search_field",
         ):
             res = self._execute_desktop_assistant_action(turn.action, turn.params)
             if self._should_show_live_for_action(turn.show_live):

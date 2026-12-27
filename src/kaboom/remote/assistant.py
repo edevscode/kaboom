@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 from kaboom.remote.config import DEFAULT_LLM_MODEL, redact_token
 from kaboom.remote.desktop_actions import (
     ForegroundContext,
+    ScreenInputInspection,
     find_installed_pc_app,
     find_project_folder,
     is_known_website_name,
@@ -63,6 +64,10 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "prompt_append",
         "prompt_confirm",
         "send_ai_prompt",
+        "await_field_type",
+        "await_field_search",
+        "type_text_field",
+        "search_field",
         "rest_well",
         "restart",
         "confirm",
@@ -116,6 +121,9 @@ class ConversationMemory:
     awaiting_folder_until: float = 0.0
     awaiting_level_kind: str = ""  # "" | "brightness" | "volume"
     awaiting_level_until: float = 0.0
+    awaiting_field_mode: str = ""  # "" | "type" | "search"
+    awaiting_field_until: float = 0.0
+    awaiting_field_hwnd: int = 0
     prompt_stage: str = "idle"  # "idle" | "collecting" | "confirming"
     prompt_chunks: list[str] = field(default_factory=list)
     turns: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=20))
@@ -181,6 +189,26 @@ _ASK_PROMPT_RE = re.compile(
     r"(?:(?:type|write|send|enter|put|input|give|lagay)[\s,]+"
     r"(?:(?:on|in|into|to|sa)[\s,]+(?:the[\s,]+)?(?:ai[\s,]*)?(?:chat(?:[\s,]*(?:panel|box))?)[\s,]+)?"
     r"(?:(?:this|a|the|my|ng)[\s,]+)?prompt(?:[\s,]+(?:on|in|into|to|sa)[\s,]+(?:the[\s,]*)?(?:ai[\s,]*)?(?:chat(?:[\s,]*(?:panel|box))?))?(?:[\s,]+(?:please|pls|na))?[\s,.!?]*)+$",
+    re.IGNORECASE,
+)
+
+# Universal active-screen Text Field ("type" / "please type") vs. Search Bar ("search" / "please search") triggers.
+# Strictly full-utterance anchored so conversational sentences in Standby never false-trigger,
+# and NEVER collides with "type this prompt", "search on google <q>", "search and play <song>", or "open search panel".
+_ASK_FIELD_TYPE_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|pls|paki|pakisuyo|mag)[\s,\-]+)?"
+    r"(?:i[\-\s]?)?type"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:here|now|sa\s+(?:text\s*)?field|(?:on|in|into)\s+(?:the\s+|this\s+)?(?:text\s*)?field))?"
+    r"(?:[\s,]+(?:please|pls|na|now))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_ASK_FIELD_SEARCH_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|pls|paki|pakisuyo|mag)[\s,\-]+)?"
+    r"(?:(?:i[\-\s]?)?(?:search|seach|serch)|hanapin|maghanap)"
+    r"(?:[\s,]+(?:mo|na|naman))?"
+    r"(?:[\s,]+(?:here|now|bar|sa\s+search\s*bar|(?:on|in|into)\s+(?:the\s+|this\s+)?search\s*bar))?"
+    r"(?:[\s,]+(?:please|pls|na|now))?[\s,.!?]*$",
     re.IGNORECASE,
 )
 
@@ -1222,6 +1250,7 @@ class DeeDeeAssistant:
         installed_app_exists_fn: Optional[Callable[[str], bool]] = None,
         foreground_ctx: Optional[ForegroundContext] = None,
         confirm_action: str = "rest_well",
+        inspect_fields_fn: Optional[Callable[[], ScreenInputInspection]] = None,
     ) -> AssistantTurnResult:
         """Interpret a user utterance and enforce generic-to-inner hierarchy branch rules."""
         res = self._respond_core(
@@ -1235,6 +1264,7 @@ class DeeDeeAssistant:
             installed_app_exists_fn=installed_app_exists_fn,
             foreground_ctx=foreground_ctx,
             confirm_action=confirm_action,
+            inspect_fields_fn=inspect_fields_fn,
         )
         return self._apply_hierarchy_guard(res, foreground_ctx=foreground_ctx, strict_keywords=strict_keywords)
 
@@ -1250,6 +1280,7 @@ class DeeDeeAssistant:
         installed_app_exists_fn: Optional[Callable[[str], bool]] = None,
         foreground_ctx: Optional[ForegroundContext] = None,
         confirm_action: str = "rest_well",
+        inspect_fields_fn: Optional[Callable[[], ScreenInputInspection]] = None,
     ) -> AssistantTurnResult:
         """Interpret a user utterance and return both a spoken reply and an allowlisted action.
 
@@ -1299,6 +1330,14 @@ class DeeDeeAssistant:
             if not awaiting_level_kind and self.memory.awaiting_level_until > 0.0:
                 self.memory.awaiting_level_kind = ""
                 self.memory.awaiting_level_until = 0.0
+            awaiting_field_mode = (
+                self.memory.awaiting_field_mode if self.memory.awaiting_field_until > now_mono else ""
+            )
+            awaiting_field_hwnd = self.memory.awaiting_field_hwnd if awaiting_field_mode else 0
+            if not awaiting_field_mode and self.memory.awaiting_field_until > 0.0:
+                self.memory.awaiting_field_mode = ""
+                self.memory.awaiting_field_until = 0.0
+                self.memory.awaiting_field_hwnd = 0
 
         # Guard against degenerate Whisper repetition-loop hallucinations (e.g. "Google, open Google, open Google...")
         if strict_keywords and p_stage == "idle":
@@ -1610,6 +1649,48 @@ class DeeDeeAssistant:
             # Unrelated chatter while waiting for level -> stay waiting quietly
             return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
 
+        # 0E. Active Two-Turn Universal Text Field ("type"/"please type") or Search Bar ("search"/"please search"):
+        #     Preserve `raw` verbatim (so greetings like "Hello..." or "Please..." are NOT stripped!).
+        if awaiting_field_mode and p_stage == "idle":
+            cancel_probe = (clean_body or raw).strip()
+            if _CANCEL_PROMPT_RE.match(cancel_probe):
+                with self._lock:
+                    self.memory.awaiting_field_mode = ""
+                    self.memory.awaiting_field_until = 0.0
+                    self.memory.awaiting_field_hwnd = 0
+                noun = "searching" if awaiting_field_mode == "search" else "typing"
+                reply = f"Okay{who}, cancelled {noun}."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            payload = _clean_prompt_value(raw)
+            if payload:
+                with self._lock:
+                    self.memory.awaiting_field_mode = ""
+                    self.memory.awaiting_field_until = 0.0
+                    self.memory.awaiting_field_hwnd = 0
+                if awaiting_field_mode == "search":
+                    reply = f"Okay{who}, searching for {payload} now."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="search_field",
+                        params={"query": payload, "expected_hwnd": awaiting_field_hwnd},
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+                reply = f"Okay{who}, typing that into the text field now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="type_text_field",
+                    params={"text": payload, "expected_hwnd": awaiting_field_hwnd},
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+            return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
+
         # In Standby require_wake_word mode (when NOT in strict_keywords universal-trigger mode),
         # ignore background chatter unless user calls DeeDee's name or urgent shutdown cancel/confirm.
         if require_wake_word and not addressed and not strict_keywords:
@@ -1638,6 +1719,9 @@ class DeeDeeAssistant:
             with self._lock:
                 self.memory.prompt_stage = "idle"
                 self.memory.prompt_chunks.clear()
+                self.memory.awaiting_field_mode = ""
+                self.memory.awaiting_field_until = 0.0
+                self.memory.awaiting_field_hwnd = 0
             reply = f"Alright{who}, going back to standby now. Just call my name whenever you need me!"
             self._remember(raw, reply)
             return AssistantTurnResult(
@@ -1765,6 +1849,76 @@ class DeeDeeAssistant:
                 params={"app": target_app},
                 show_live=visual_mod,
                 awake=not strict_keywords,
+            )
+
+        #    4c-0. Universal Active-Screen Text Field ("type" / "please type") vs. Search Bar ("search" / "please search"):
+        #          Runs AFTER "type this prompt" (4a/4b) so Antigravity's AI chat prompt workflow stays 100% intact!
+        if _ASK_FIELD_TYPE_RE.match(clean_body):
+            detected_hwnd = 0
+            if inspect_fields_fn is not None:
+                inspection = inspect_fields_fn()
+                detected_hwnd = int(inspection.hwnd or 0)
+                if not inspection.has_text_field:
+                    if inspection.has_search_bar:
+                        reply = (
+                            f"I only see a search bar here, not a text field{who}. "
+                            "Say search or please search if you want to search."
+                        )
+                    else:
+                        reply = f"I couldn't find a text field on the current screen{who}."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="none",
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+            with self._lock:
+                self.memory.awaiting_field_mode = "type"
+                self.memory.awaiting_field_until = time.monotonic() + 35.0
+                self.memory.awaiting_field_hwnd = detected_hwnd
+            reply = f"Okay{who}, what would you like me to type?"
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="await_field_type",
+                expecting_long_speech=True,
+                show_live=visual_mod,
+                awake=True,
+            )
+
+        if _ASK_FIELD_SEARCH_RE.match(clean_body):
+            detected_hwnd = 0
+            if inspect_fields_fn is not None:
+                inspection = inspect_fields_fn()
+                detected_hwnd = int(inspection.hwnd or 0)
+                if not inspection.has_search_bar:
+                    if inspection.has_text_field:
+                        reply = (
+                            f"I only see a text field here, not a search bar{who}. "
+                            "Say type or please type if you want to type there."
+                        )
+                    else:
+                        reply = f"I couldn't find a search bar on the current screen{who}."
+                    self._remember(raw, reply)
+                    return AssistantTurnResult(
+                        spoken_reply=reply,
+                        action="none",
+                        show_live=visual_mod,
+                        awake=not strict_keywords,
+                    )
+            with self._lock:
+                self.memory.awaiting_field_mode = "search"
+                self.memory.awaiting_field_until = time.monotonic() + 35.0
+                self.memory.awaiting_field_hwnd = detected_hwnd
+            reply = f"Okay{who}, what would you like me to search?"
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="await_field_search",
+                expecting_long_speech=True,
+                show_live=visual_mod,
+                awake=True,
             )
 
         #    4c-1. Custom Spotify Controls: Play ALL Liked Songs + Detailed `<Song> by <Artist>` Search & Play

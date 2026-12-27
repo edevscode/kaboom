@@ -2560,6 +2560,392 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
             self.assertEqual(len(uploaded_photos), 1)
             self.assertIn("Screenshot saved:", uploaded_photos[0]["caption"])
 
+    def test_universal_text_field_vs_search_bar_detection_and_two_turn_flow(self) -> None:
+        win_rc = (0, 0, 1280, 720)
+
+        # 1. Pure UIA classifier: strict distinction between Text Field, Search Bar, Omnibox, and Noise
+        # Browser Omnibox -> search_bar (is_omnibox=True), NEVER text_field!
+        self.assertEqual(
+            desk_mod.classify_uia_input_kind(
+                desk_mod._UIA_CTRL_EDIT,
+                name="Address and search bar",
+                automation_id="view_1012",
+                class_name="OmniboxViewViews",
+                help_text="Ask Google or type a URL",
+                process_name="chrome.exe",
+                rect=(150, 50, 1060, 76),
+                win_rect=win_rc,
+                is_read_only=False,
+            ),
+            ("search_bar", True),
+        )
+        # In-page / in-app Search Bars -> ("search_bar", False)
+        for nm, aid, cls, aria, pname in [
+            ("Search", "search-input", "", "searchbox", "chrome.exe"),
+            ("What do you want to play?", "", "", "combobox", "chrome.exe"),
+            ("Search Facebook", "", "", "", "chrome.exe"),
+            ("Search Box", "SearchEditBox", "", "", "explorer.exe"),
+            ("Find a setting", "TextBox", "", "", "systemsettings.exe"),
+            ("Search", "search-box", "", "", "antigravity.exe"),
+        ]:
+            self.assertEqual(
+                desk_mod.classify_uia_input_kind(
+                    desk_mod._UIA_CTRL_EDIT,
+                    name=nm,
+                    automation_id=aid,
+                    class_name=cls,
+                    aria_role=aria,
+                    process_name=pname,
+                    rect=(200, 100, 620, 136),
+                    win_rect=win_rc,
+                    is_read_only=False,
+                ),
+                ("search_bar", False),
+                f"Expected search_bar for {nm!r} ({pname})",
+            )
+
+        # Editable Text Fields -> ("text_field", False)
+        for ct, nm, cls, aria, pname, ro in [
+            (desk_mod._UIA_CTRL_COMBOBOX, "Message input", "max-h-[300px]", "combobox", "antigravity.exe", False),
+            (desk_mod._UIA_CTRL_DOCUMENT, "Text editor", "RichEditD2DPT", "", "notepad.exe", None),
+            (desk_mod._UIA_CTRL_DOCUMENT, "Page 1 content", "_WwG", "", "winword.exe", None),
+            (desk_mod._UIA_CTRL_EDIT, "Ask anything", "", "textbox", "chrome.exe", False),
+            (desk_mod._UIA_CTRL_EDIT, "Write a comment...", "", "textbox", "chrome.exe", False),
+            (desk_mod._UIA_CTRL_EDIT, "Email address", "input-email", "", "chrome.exe", False),
+        ]:
+            self.assertEqual(
+                desk_mod.classify_uia_input_kind(
+                    ct,
+                    name=nm,
+                    class_name=cls,
+                    aria_role=aria,
+                    process_name=pname,
+                    rect=(200, 260, 760, 320),
+                    win_rect=win_rc,
+                    is_read_only=ro,
+                ),
+                ("text_field", False),
+                f"Expected text_field for {nm!r} ({pname})",
+            )
+
+        # Rejected noise: Antigravity RootWebArea, 1px editor, Edge 0x0, read-only dropdown, Explorer Address bar
+        self.assertIsNone(
+            desk_mod.classify_uia_input_kind(
+                desk_mod._UIA_CTRL_DOCUMENT,
+                name="KABOOM - Antigravity IDE",
+                automation_id="RootWebArea",
+                process_name="antigravity.exe",
+                rect=(0, 0, 1280, 672),
+                win_rect=win_rc,
+                is_read_only=True,
+            )
+        )
+        self.assertIsNone(
+            desk_mod.classify_uia_input_kind(
+                desk_mod._UIA_CTRL_EDIT,
+                name="The editor is not accessible at this time.",
+                class_name="native-edit-context",
+                process_name="antigravity.exe",
+                rect=(100, 100, 571, 101),  # 1px height!
+                win_rect=win_rc,
+                is_read_only=False,
+            )
+        )
+        self.assertIsNone(
+            desk_mod.classify_uia_input_kind(
+                desk_mod._UIA_CTRL_COMBOBOX,
+                name="Sort by",
+                process_name="chrome.exe",
+                rect=(100, 100, 260, 130),
+                win_rect=win_rc,
+                is_read_only=None,
+            )
+        )
+        self.assertIsNone(
+            desk_mod.classify_uia_input_kind(
+                desk_mod._UIA_CTRL_EDIT,
+                name="Address: C:\\Projects",
+                automation_id="1001",
+                process_name="explorer.exe",
+                rect=(100, 50, 700, 78),
+                win_rect=win_rc,
+                is_read_only=False,
+            )
+        )
+
+        # 2. Effective Omnibox vs. In-Page Search Bar distinction
+        omnibox = desk_mod.DetectedInputField(
+            hwnd=901, kind="search_bar", name="Address and search bar",
+            class_name="OmniboxViewViews", rect=(150, 50, 1060, 76), is_omnibox=True,
+        )
+        yt_search = desk_mod.DetectedInputField(
+            hwnd=901, kind="search_bar", name="Search", aria_role="searchbox",
+            rect=(300, 110, 800, 146), is_omnibox=False,
+        )
+        chatgpt_box = desk_mod.DetectedInputField(
+            hwnd=901, kind="text_field", name="Ask anything", aria_role="textbox",
+            rect=(260, 520, 920, 590), is_omnibox=False,
+        )
+        # ChatGPT page: has in-page text field + unfocused omnibox -> ONLY text field (NO search bar!)
+        insp_chatgpt = desk_mod._build_screen_input_inspection(
+            desk_mod.ForegroundContext(
+                hwnd=901, proc_name="chrome.exe", app_canonical="chrome",
+                title="ChatGPT - Google Chrome", branch="browser", sub_branch="webpage",
+            ),
+            [omnibox, chatgpt_box],
+        )
+        self.assertTrue(insp_chatgpt.has_text_field)
+        self.assertFalse(insp_chatgpt.has_search_bar)
+
+        # YouTube page: in-page search + omnibox -> search bar prefers YouTube in-page search (not omnibox!)
+        insp_yt = desk_mod._build_screen_input_inspection(
+            desk_mod.ForegroundContext(
+                hwnd=901, proc_name="chrome.exe", app_canonical="chrome",
+                title="YouTube - Google Chrome", branch="browser", sub_branch="webpage",
+            ),
+            [omnibox, yt_search],
+        )
+        self.assertFalse(insp_yt.has_text_field)
+        self.assertTrue(insp_yt.has_search_bar)
+        self.assertEqual(len(insp_yt.search_bars), 1)
+        self.assertFalse(insp_yt.search_bars[0].is_omnibox)
+
+        # Chrome New Tab: omnibox IS the search bar, NO text field!
+        insp_newtab = desk_mod._build_screen_input_inspection(
+            desk_mod.ForegroundContext(
+                hwnd=901, proc_name="chrome.exe", app_canonical="chrome",
+                title="New Tab - Google Chrome", branch="browser", sub_branch="new_tab",
+            ),
+            [omnibox],
+        )
+        self.assertFalse(insp_newtab.has_text_field)
+        self.assertTrue(insp_newtab.has_search_bar)
+        self.assertTrue(insp_newtab.search_bars[0].is_omnibox)
+
+        # 3. Desktop actions: type_into_text_field vs. search_in_search_bar
+        notepad_field = desk_mod.DetectedInputField(
+            hwnd=701, kind="text_field", name="Text editor", class_name="RichEditD2DPT",
+            rect=(20, 80, 900, 620), has_focus=True, control_type=desk_mod._UIA_CTRL_DOCUMENT,
+        )
+        insp_notepad = desk_mod.ScreenInputInspection(
+            hwnd=701, app_canonical="notepad", process_name="notepad.exe",
+            title="Untitled - Notepad", branch="desktop", text_fields=(notepad_field,), search_bars=(),
+        )
+        pasted: list[str] = []
+        combos: list[list[int]] = []
+        r_type_ok = desk_mod.type_into_text_field(
+            "Hello team, please review this!",
+            expected_hwnd=701,
+            inspect_fn=lambda: insp_notepad,
+            focus_field_fn=lambda _f: True,
+            clipboard_fn=lambda s: (pasted.append(s) or True),
+            key_combo_fn=lambda seq: (combos.append(seq) or True),
+            sleep_fn=lambda _t: None,
+        )
+        self.assertTrue(r_type_ok.ok)
+        self.assertEqual(pasted[-1], "Hello team, please review this!")
+        # Text field typing pastes cleanly (Ctrl+V) WITHOUT Ctrl+A wipe or accidental Enter!
+        self.assertEqual(combos, [[desk_mod.VK_CONTROL, ord("V")]])
+
+        # Searching on Notepad (only text field, no search bar) MUST reject!
+        r_search_reject = desk_mod.search_in_search_bar(
+            "python docs",
+            expected_hwnd=701,
+            inspect_fn=lambda: insp_notepad,
+            focus_field_fn=lambda _f: True,
+            clipboard_fn=lambda _s: True,
+            key_combo_fn=lambda _seq: True,
+            sleep_fn=lambda _t: None,
+        )
+        self.assertFalse(r_search_reject.ok)
+        self.assertIn("only see a text field", r_search_reject.summary.lower())
+
+        # Searching on YouTube search bar runs Ctrl+A -> Ctrl+V -> Enter!
+        pasted.clear()
+        combos.clear()
+        r_search_ok = desk_mod.search_in_search_bar(
+            "lofi hip hop",
+            expected_hwnd=901,
+            inspect_fn=lambda: insp_yt,
+            focus_field_fn=lambda _f: True,
+            clipboard_fn=lambda s: (pasted.append(s) or True),
+            key_combo_fn=lambda seq: (combos.append(seq) or True),
+            sleep_fn=lambda _t: None,
+        )
+        self.assertTrue(r_search_ok.ok)
+        self.assertEqual(pasted[-1], "lofi hip hop")
+        self.assertEqual(
+            combos,
+            [
+                [desk_mod.VK_CONTROL, ord("A")],
+                [desk_mod.VK_CONTROL, ord("V")],
+                [desk_mod.VK_RETURN],
+            ],
+        )
+
+        # Typing on YouTube home (only search bar, no text field) MUST reject!
+        r_type_reject = desk_mod.type_into_text_field(
+            "some text",
+            expected_hwnd=901,
+            inspect_fn=lambda: insp_yt,
+            focus_field_fn=lambda _f: True,
+            clipboard_fn=lambda _s: True,
+            key_combo_fn=lambda _seq: True,
+            sleep_fn=lambda _t: None,
+        )
+        self.assertFalse(r_type_reject.ok)
+        self.assertIn("only see a search bar", r_type_reject.summary.lower())
+
+        # 4. Two-turn DeeDee Assistant + HUD Speak-First flow ("type"/"please type" vs "search"/"please search")
+        deedee = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Eron")
+
+        # 4a. On Notepad (text field only): "please type" asks -> Turn 2 preserves "Hello please..." verbatim!
+        t1 = deedee.respond("please type", strict_keywords=True, inspect_fields_fn=lambda: insp_notepad)
+        self.assertEqual(t1.action, "await_field_type")
+        self.assertTrue(t1.expecting_long_speech)
+        self.assertIn("what would you like me to type", t1.spoken_reply.lower())
+
+        t2 = deedee.respond("Hello Sir, please check my PR", strict_keywords=True, inspect_fields_fn=lambda: insp_notepad)
+        self.assertEqual(t2.action, "type_text_field")
+        self.assertEqual(t2.params["text"], "Hello Sir, please check my PR")
+        self.assertEqual(t2.params["expected_hwnd"], 701)
+
+        # Bare "type" works identically, and "cancel" aborts cleanly
+        t3 = deedee.respond("type", strict_keywords=True, inspect_fields_fn=lambda: insp_notepad)
+        self.assertEqual(t3.action, "await_field_type")
+        t4 = deedee.respond("cancel", strict_keywords=True, inspect_fields_fn=lambda: insp_notepad)
+        self.assertEqual(t4.action, "none")
+        self.assertIn("cancelled", t4.spoken_reply.lower())
+
+        # Saying "search" or "please search" on Notepad rejects & guides to "type" / "please type"!
+        t_no_sb = deedee.respond("please search", strict_keywords=True, inspect_fields_fn=lambda: insp_notepad)
+        self.assertEqual(t_no_sb.action, "none")
+        self.assertIn("only see a text field", t_no_sb.spoken_reply.lower())
+        self.assertIn("please type", t_no_sb.spoken_reply.lower())
+
+        # 4b. On YouTube (search bar only): "search" / "seach" / "please search" asks -> Turn 2 searches!
+        for trig in ("search", "please search", "seach"):
+            ts1 = deedee.respond(trig, strict_keywords=True, inspect_fields_fn=lambda: insp_yt)
+            self.assertEqual(ts1.action, "await_field_search", f"Trigger {trig!r} should arm search")
+            self.assertTrue(ts1.expecting_long_speech)
+            ts2 = deedee.respond("python asyncio tutorial", strict_keywords=True, inspect_fields_fn=lambda: insp_yt)
+            self.assertEqual(ts2.action, "search_field")
+            self.assertEqual(ts2.params["query"], "python asyncio tutorial")
+            self.assertEqual(ts2.params["expected_hwnd"], 901)
+
+        # Saying "type" / "please type" on YouTube home rejects & guides to "search" / "please search"!
+        t_no_tf = deedee.respond("type", strict_keywords=True, inspect_fields_fn=lambda: insp_yt)
+        self.assertEqual(t_no_tf.action, "none")
+        self.assertIn("only see a search bar", t_no_tf.spoken_reply.lower())
+        self.assertIn("please search", t_no_tf.spoken_reply.lower())
+
+        # 4c. ZERO regressions on Antigravity "type this prompt", Google search, Spotify search, and Standby chatter!
+        ag_ctx = desk_mod.ForegroundContext(
+            hwnd=801, proc_name="antigravity.exe", app_canonical="antigravity",
+            title="KABOOM - Antigravity IDE", branch="ide", sub_branch="workspace",
+        )
+        t_ag_prompt = deedee.respond(
+            "type this prompt",
+            strict_keywords=True,
+            multi_chunk_prompt=True,
+            foreground_ctx=ag_ctx,
+            inspect_fields_fn=lambda: insp_notepad,
+        )
+        self.assertEqual(t_ag_prompt.action, "await_prompt")
+        deedee.respond("cancel", strict_keywords=True, multi_chunk_prompt=True, foreground_ctx=ag_ctx)
+
+        self.assertEqual(
+            deedee.respond("search on google fastapi docs", strict_keywords=True).action,
+            "open_website",
+        )
+        self.assertEqual(
+            deedee.respond("search and play xxl by lany", strict_keywords=True).action,
+            "spotify_control",
+        )
+        self.assertEqual(
+            deedee.respond("open search panel", strict_keywords=True).action,
+            "open_app",
+        )
+        for bg_noise in (
+            "what type of food do you like",
+            "that is my type of music",
+            "we need to search for the keys later",
+        ):
+            self.assertTrue(
+                deedee.respond(bg_noise, strict_keywords=True, inspect_fields_fn=lambda: insp_notepad).ignored,
+                f"Background speech should be ignored in Standby: {bg_noise!r}",
+            )
+
+        # 4d. Full Controller HUD Speak-First roundtrip for both type_text_field and search_field
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg = cfg_mod.RemoteConfig(
+                bot_token="123456789:AAFakeTokenForFieldTest1234567890",
+                authorized_user_id=900001,
+                authorized_chat_id=900001,
+                voice_assistant_name="DeeDee",
+                owner_name="Eron",
+            )
+            logger = logging.getLogger("kaboom.test.fields")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            active_insp = [insp_notepad]
+            typed_calls: list[tuple[str, int]] = []
+            searched_calls: list[tuple[str, int]] = []
+
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                inspect_fields_fn=lambda: active_insp[0],
+                type_text_field_fn=lambda txt, expected_hwnd=0: (
+                    typed_calls.append((txt, expected_hwnd)),
+                    desk_mod.DesktopActionResult(ok=True, summary="Done! Typed it into the text field."),
+                )[1],
+                search_field_fn=lambda q, expected_hwnd=0: (
+                    searched_calls.append((q, expected_hwnd)),
+                    desk_mod.DesktopActionResult(ok=True, summary=f"Done! Searched for {q}."),
+                )[1],
+                foreground_ctx_fn=lambda: desk_mod.ForegroundContext(branch="desktop", sub_branch="none"),
+            )
+
+            # Text Field HUD roundtrip
+            h1 = ctrl.handle_hud_command("please type", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(h1["action"], "await_field_type")
+            self.assertTrue(h1["expecting_long_speech"])
+            self.assertEqual(h1["pending_action_id"], "")
+            h2 = ctrl.handle_hud_command("Good morning everyone", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(h2["action"], "type_text_field")
+            self.assertTrue(h2["pending_action_id"])
+            h2_done = ctrl.execute_pending_hud_action(h2["pending_action_id"])
+            self.assertTrue(h2_done["ok"])
+            self.assertEqual(typed_calls, [("Good morning everyone", 701)])
+
+            # Search Bar HUD roundtrip
+            active_insp[0] = insp_yt
+            s1 = ctrl.handle_hud_command("please search", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(s1["action"], "await_field_search")
+            self.assertTrue(s1["expecting_long_speech"])
+            s2 = ctrl.handle_hud_command("kaboom remote demo", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(s2["action"], "search_field")
+            self.assertTrue(s2["pending_action_id"])
+            s2_done = ctrl.execute_pending_hud_action(s2["pending_action_id"])
+            self.assertTrue(s2_done["ok"])
+            self.assertEqual(searched_calls, [("kaboom remote demo", 901)])
+
+        # Whisper prompt hint includes new phrases within budget
+        from kaboom.remote.intents import RuleBasedIntentParser
+
+        hint = RuleBasedIntentParser("DeeDee").build_whisper_prompt_hint(["TrackQA"])
+        self.assertIn("please type", hint)
+        self.assertIn("please search", hint)
+        self.assertLessEqual(len(hint), 500)
+
 
 if __name__ == "__main__":
     unittest.main()

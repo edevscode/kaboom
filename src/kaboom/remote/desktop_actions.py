@@ -1463,6 +1463,8 @@ _CLSID_CUIAutomation = _make_guid("ff48dba4-60ef-4201-aa87-54103eef594e")
 _IID_IUIAutomation = _make_guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee")
 _UIA_CONTROL_TYPE_PROPERTY_ID = 30003
 _UIA_NAME_PROPERTY_ID = 30005
+_UIA_VALUE_IS_READ_ONLY_PROPERTY_ID = 30046
+_UIA_ARIA_ROLE_PROPERTY_ID = 30101
 _UIA_TREESCOPE_DESCENDANTS = 4
 _UIA_INVOKE_PATTERN_ID = 10000
 _UIA_TOGGLE_PATTERN_ID = 10015
@@ -1475,6 +1477,7 @@ _UIA_CHAT_INPUT_CTRL_TYPES: frozenset[int] = frozenset({_UIA_CTRL_COMBOBOX, _UIA
 _UIA_PRIMARY_INPUT_CTRL_TYPES: frozenset[int] = frozenset({_UIA_CTRL_COMBOBOX, _UIA_CTRL_EDIT})
 _VT_I4 = 3
 _VT_BSTR = 8
+_VT_BOOL = 11
 
 _ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 _oleaut32 = ctypes.WinDLL("oleaut32", use_last_error=True)
@@ -1494,6 +1497,8 @@ _oleaut32.SysAllocString.argtypes = [wintypes.LPCWSTR]
 _oleaut32.SysAllocString.restype = ctypes.c_void_p
 _oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
 _oleaut32.SysFreeString.restype = None
+_oleaut32.VariantClear.argtypes = [ctypes.POINTER(_VARIANT)]
+_oleaut32.VariantClear.restype = ctypes.c_long
 
 
 def _uia_vt(obj: ctypes.c_void_p, idx: int, restype: object, *argtypes: object):
@@ -5306,4 +5311,884 @@ def take_screenshot(
             f"full={captured.is_full_screen} clip={captured.clipboard_copied}"
         ),
         resolved_path=str(out_path),
+    )
+
+
+# --- Universal Active-Screen Text Field vs. Search Bar Detection & Voice Typing ---
+
+@dataclass(frozen=True)
+class DetectedInputField:
+    """An accessible editable Text Field or Search Bar discovered on the active foreground screen."""
+
+    hwnd: int
+    kind: str  # "text_field" | "search_bar"
+    name: str
+    automation_id: str = ""
+    class_name: str = ""
+    help_text: str = ""
+    aria_role: str = ""
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+    has_focus: bool = False
+    control_type: int = 0
+    is_omnibox: bool = False
+
+
+@dataclass(frozen=True)
+class ScreenInputInspection:
+    """Snapshot of visible editable text fields vs. search bars in the current foreground window."""
+
+    hwnd: int = 0
+    app_canonical: str = ""
+    process_name: str = ""
+    title: str = ""
+    branch: str = "desktop"
+    sub_branch: str = ""
+    text_fields: tuple[DetectedInputField, ...] = ()
+    search_bars: tuple[DetectedInputField, ...] = ()
+    focused_field: Optional[DetectedInputField] = None
+
+    @property
+    def has_text_field(self) -> bool:
+        return bool(self.text_fields)
+
+    @property
+    def has_search_bar(self) -> bool:
+        return bool(self.search_bars)
+
+
+_DOCUMENT_EDITOR_PROCESSES: frozenset[str] = frozenset(
+    {
+        "notepad.exe",
+        "winword.exe",
+        "wordpad.exe",
+        "onenote.exe",
+        "soffice.bin",
+        "wps.exe",
+        "sublime_text.exe",
+        "notepad++.exe",
+    }
+)
+_RICH_TEXT_EDITOR_CLASSES: frozenset[str] = frozenset(
+    {
+        "richeditd2dpt",
+        "richedit50w",
+        "richedit20w",
+        "edit",
+        "_wwg",
+        "worddocument",
+        "scintilla",
+    }
+)
+_CHROMIUM_BROWSER_PROCESSES: frozenset[str] = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    }
+)
+
+_OMNIBOX_HINT_RE = re.compile(
+    r"(?:address\s+and\s+search\s+bar|search\s+google\s+or\s+type\s+a\s+url|"
+    r"ask\s+google\s+or\s+type\s+a\s+url|search\s+or\s+enter\s+web\s+address|"
+    r"search\s+with\s+google\s+or\s+enter\s+address|urlbar[\-_]input)",
+    re.IGNORECASE,
+)
+_SEARCH_BAR_SIGNAL_RE = re.compile(
+    r"(?:\b(?:search|find|filter|lookup|look\s+up|query|hanapin|maghanap)\b|"
+    r"what\s+do\s+you\s+want\s+to\s+play|type\s+here\s+to\s+search|"
+    r"search[\-_]?box|search[\-_]?bar|search[\-_]?input|search[\-_]?query|"
+    r"find[\-_]?box|quick[\-_]?search|global[\-_]?search)",
+    re.IGNORECASE,
+)
+_TEXT_FIELD_OVERRIDE_RE = re.compile(
+    r"(?:\b(?:message\s+input|chat\s+input|write\s+a\s+message|send\s+a\s+message|"
+    r"write\s+a\s+comment|add\s+a\s+comment|leave\s+a\s+comment|write\s+a\s+reply|"
+    r"ask\s+anything|enter\s+a\s+prompt|what'?s\s+on\s+your\s+mind|compose|text\s+editor)\b)",
+    re.IGNORECASE,
+)
+_TEXT_FIELD_PREFERRED_RE = re.compile(
+    r"(?:\b(?:message|chat|prompt|comment|reply|compose|post|body|note|notes|"
+    r"editor|document|text\s+editor|description|bio|email|username|password|"
+    r"name|title|subject|input|ask\s+anything|textbox)\b)",
+    re.IGNORECASE,
+)
+_SEARCH_ENGINE_TITLE_RE = re.compile(
+    r"(?:^\s*(?:google|bing|duckduckgo|yahoo|brave\s+search|new\s+tab|start\s+page)\s*(?:[-—–|]|$)|"
+    r"[-—–|]\s*google\s+search\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_uia_input_kind(
+    control_type: int,
+    name: str = "",
+    automation_id: str = "",
+    class_name: str = "",
+    help_text: str = "",
+    aria_role: str = "",
+    process_name: str = "",
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0),
+    win_rect: Optional[tuple[int, int, int, int]] = None,
+    is_read_only: Optional[bool] = None,
+    offscreen: bool = False,
+    is_enabled: bool = True,
+    kb_focusable: bool = True,
+    has_focus: bool = False,
+) -> Optional[tuple[str, bool]]:
+    """Classify a UIA control as `('search_bar', is_omnibox)`, `('text_field', False)`, or `None`.
+
+    Strictly distinguishes editable text fields from search bars & browser address bars,
+    while rejecting hidden/1px/offscreen/read-only container nodes (like Antigravity's
+    `RootWebArea` Documents or 1px `native-edit-context` placeholder).
+    """
+    if offscreen or not is_enabled:
+        return None
+    if not kb_focusable and not has_focus:
+        return None
+    if int(control_type) not in (_UIA_CTRL_EDIT, _UIA_CTRL_COMBOBOX, _UIA_CTRL_DOCUMENT):
+        return None
+    if is_read_only is True:
+        return None
+
+    left, top, right, bottom = rect
+    width = int(right) - int(left)
+    height = int(bottom) - int(top)
+    if width < 40 or height < 14:
+        return None
+    if win_rect is not None:
+        w_left, w_top, w_right, w_bottom = win_rect
+        if (
+            left < w_left - 24
+            or top < w_top - 24
+            or right > w_right + 24
+            or bottom > w_bottom + 24
+        ):
+            return None
+
+    nm = (name or "").strip()
+    aid = (automation_id or "").strip()
+    cls = (class_name or "").strip()
+    ht = (help_text or "").strip()
+    aria = (aria_role or "").strip().lower()
+    pname = (process_name or "").strip().lower()
+    nm_l = nm.lower()
+    aid_l = aid.lower()
+    cls_l = cls.lower()
+    combined = " ".join(part for part in (nm, aid, ht) if part)
+
+    # Reject non-editable container Documents (web RootWebArea, Electron frames, read-only views)
+    if int(control_type) == _UIA_CTRL_DOCUMENT:
+        if aid_l in ("rootwebarea", "active-frame") or cls_l == "vscode-dark":
+            return None
+        is_known_doc_editor = (
+            is_read_only is False
+            or aria in ("textbox", "searchbox")
+            or pname in _DOCUMENT_EDITOR_PROCESSES
+            or cls_l in _RICH_TEXT_EDITOR_CLASSES
+        )
+        if not is_known_doc_editor:
+            return None
+
+    # Browser address / omnibox bar -> ALWAYS classified as search_bar with is_omnibox=True (NEVER text_field!)
+    if (
+        cls_l == "omniboxviewviews"
+        or aid_l in ("addresseditbox", "urlbar-input")
+        or bool(_OMNIBOX_HINT_RE.search(combined))
+    ):
+        return ("search_bar", True)
+
+    # Ignore File Explorer's path/address bar (Explorer has a dedicated Search Box instead)
+    if pname == "explorer.exe" and (
+        nm_l.startswith("address:")
+        or nm_l == "address"
+        or "breadcrumb" in cls_l
+        or aid_l in ("addressbandroot", "1001")
+    ):
+        return None
+
+    # Reject non-editable dropdown ComboBoxes (<select>, sort/language pickers)
+    if int(control_type) == _UIA_CTRL_COMBOBOX:
+        is_editable_combo = (
+            is_read_only is False
+            or aria in ("searchbox", "textbox")
+            or has_focus
+            or bool(_SEARCH_BAR_SIGNAL_RE.search(combined))
+            or bool(_TEXT_FIELD_OVERRIDE_RE.search(combined))
+        )
+        if not is_editable_combo:
+            return None
+
+    # Explicit HTML ARIA searchbox ALWAYS classifies as in-page/in-app search_bar
+    if aria == "searchbox":
+        return ("search_bar", False)
+
+    # Explicit text/chat/comment/prompt boxes win over incidental words in help text
+    if _TEXT_FIELD_OVERRIDE_RE.search(nm) or _TEXT_FIELD_OVERRIDE_RE.search(ht):
+        return ("text_field", False)
+
+    # In-page / in-app Search Bar signals (YouTube, Spotify, GitHub, Facebook, Explorer, Settings, etc.)
+    if _SEARCH_BAR_SIGNAL_RE.search(combined) or "search" in cls_l:
+        return ("search_bar", False)
+
+    return ("text_field", False)
+
+
+def _uia_read_aria_role(elem: ctypes.c_void_p) -> str:
+    var = _VARIANT()
+    hr = int(
+        _uia_vt(elem, 10, ctypes.c_long, ctypes.c_int, ctypes.POINTER(_VARIANT))(
+            elem, _UIA_ARIA_ROLE_PROPERTY_ID, ctypes.byref(var)
+        )
+    )
+    try:
+        if hr >= 0 and var.vt == _VT_BSTR and var.val.ptr_val:
+            return ctypes.wstring_at(var.val.ptr_val).strip().lower()
+        return ""
+    finally:
+        try:
+            _oleaut32.VariantClear(ctypes.byref(var))
+        except Exception:
+            pass
+
+
+def _uia_read_is_read_only(elem: ctypes.c_void_p) -> Optional[bool]:
+    var = _VARIANT()
+    hr = int(
+        _uia_vt(elem, 10, ctypes.c_long, ctypes.c_int, ctypes.POINTER(_VARIANT))(
+            elem, _UIA_VALUE_IS_READ_ONLY_PROPERTY_ID, ctypes.byref(var)
+        )
+    )
+    try:
+        if hr >= 0 and var.vt == _VT_BOOL:
+            return bool((int(var.val.i4_val) & 0xFFFF) != 0)
+        return None
+    finally:
+        try:
+            _oleaut32.VariantClear(ctypes.byref(var))
+        except Exception:
+            pass
+
+
+def _extract_detected_input_field(
+    elem: ctypes.c_void_p,
+    hwnd: int,
+    process_name: str,
+    win_rect: Optional[tuple[int, int, int, int]],
+    force_focused: bool = False,
+) -> Optional[DetectedInputField]:
+    """Read UIA properties from `elem` and classify it as a Text Field or Search Bar."""
+    offscreen = wintypes.BOOL(0)
+    _uia_vt(elem, 38, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(elem, ctypes.byref(offscreen))
+    if offscreen.value:
+        return None
+
+    enabled = wintypes.BOOL(1)
+    _uia_vt(elem, 28, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(elem, ctypes.byref(enabled))
+    if not enabled.value:
+        return None
+
+    ctrl_type = ctypes.c_int(0)
+    _uia_vt(elem, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(elem, ctypes.byref(ctrl_type))
+    ct_val = int(ctrl_type.value)
+    if ct_val not in (_UIA_CTRL_EDIT, _UIA_CTRL_COMBOBOX, _UIA_CTRL_DOCUMENT):
+        return None
+
+    kb_focusable = wintypes.BOOL(0)
+    _uia_vt(elem, 27, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(elem, ctypes.byref(kb_focusable))
+    has_focus = wintypes.BOOL(0)
+    _uia_vt(elem, 26, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(elem, ctypes.byref(has_focus))
+    focused_bool = bool(force_focused or has_focus.value)
+
+    rect = wintypes.RECT()
+    hr_r = int(_uia_vt(elem, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(elem, ctypes.byref(rect)))
+    if hr_r < 0:
+        return None
+    rc = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+    nm = _uia_read_bstr_prop(elem, 23)
+    aid = _uia_read_bstr_prop(elem, 29)
+    cls = _uia_read_bstr_prop(elem, 30)
+    ht = _uia_read_bstr_prop(elem, 31)
+    aria = _uia_read_aria_role(elem)
+    is_ro = _uia_read_is_read_only(elem)
+
+    classified = classify_uia_input_kind(
+        control_type=ct_val,
+        name=nm,
+        automation_id=aid,
+        class_name=cls,
+        help_text=ht,
+        aria_role=aria,
+        process_name=process_name,
+        rect=rc,
+        win_rect=win_rect,
+        is_read_only=is_ro,
+        offscreen=bool(offscreen.value),
+        is_enabled=bool(enabled.value),
+        kb_focusable=bool(kb_focusable.value),
+        has_focus=focused_bool,
+    )
+    if classified is None:
+        return None
+    kind, is_omnibox = classified
+    return DetectedInputField(
+        hwnd=int(hwnd),
+        kind=kind,
+        name=nm,
+        automation_id=aid,
+        class_name=cls,
+        help_text=ht,
+        aria_role=aria,
+        rect=rc,
+        has_focus=focused_bool,
+        control_type=ct_val,
+        is_omnibox=is_omnibox,
+    )
+
+
+def _uia_root_has_web_document(uia: ctypes.c_void_p, root: ctypes.c_void_p) -> bool:
+    """Return True if a Chromium browser UIA root already exposes a web Document (`RootWebArea`)."""
+    cond = ctypes.c_void_p()
+    found = ctypes.c_void_p()
+    try:
+        hr_c = int(
+            _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                uia,
+                _UIA_CONTROL_TYPE_PROPERTY_ID,
+                _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=_UIA_CTRL_DOCUMENT)),
+                ctypes.byref(cond),
+            )
+        )
+        if hr_c < 0 or not cond.value:
+            return False
+        hr_f = int(
+            _uia_vt(root, 5, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(found)
+            )
+        )
+        return bool(hr_f >= 0 and found.value)
+    finally:
+        _uia_release(found)
+        _uia_release(cond)
+
+
+def _wake_chromium_web_accessibility(
+    uia: ctypes.c_void_p,
+    root: ctypes.c_void_p,
+    hwnd: int,
+    win_rect: Optional[tuple[int, int, int, int]],
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Gently wake Chromium's lazy renderer web-DOM UIA tree when a browser is in the foreground."""
+    if _uia_root_has_web_document(uia, root):
+        return
+
+    # 1. Probe UIA ElementFromPoint inside the visible foreground browser viewport
+    if win_rect is not None:
+        left, top, right, bottom = win_rect
+        w = right - left
+        h = bottom - top
+        if w > 240 and h > 220:
+            probe_pts = (
+                (left + w // 2, top + min(180, h // 3)),
+                (left + w // 2, top + h // 2),
+                (left + w // 3, top + min(150, h // 3)),
+            )
+            for px, py in probe_pts:
+                if not _point_hits_window(px, py, hwnd):
+                    continue
+                pt_el = ctypes.c_void_p()
+                try:
+                    _uia_vt(uia, 7, ctypes.c_long, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(
+                        uia, wintypes.POINT(int(px), int(py)), ctypes.byref(pt_el)
+                    )
+                finally:
+                    _uia_release(pt_el)
+
+    # 2. Send non-blocking WM_GETOBJECT(UiaRootObjectId=-25) to RenderWidgetHostHWND children
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    renders: list[int] = []
+
+    def _child_cb(ch: int, _lp: int) -> bool:
+        buf = ctypes.create_unicode_buffer(64)
+        _user32.GetClassNameW(ch, buf, 64)
+        if "RenderWidget" in buf.value:
+            renders.append(int(ch))
+        return True
+
+    try:
+        _user32.EnumChildWindows(hwnd, enum_proc(_child_cb), 0)
+        for ch in renders[:6]:
+            out = ctypes.c_size_t(0)
+            _user32.SendMessageTimeoutW(
+                wintypes.HWND(ch), 0x003D, 0, ctypes.c_long(-25), 0x0002, 250, ctypes.byref(out)
+            )
+    except Exception:
+        pass
+
+    for delay in (0.14, 0.22):
+        sleep_fn(delay)
+        if _uia_root_has_web_document(uia, root):
+            return
+
+
+def _build_screen_input_inspection(
+    ctx: ForegroundContext,
+    raw_fields: list[DetectedInputField],
+    focused_field: Optional[DetectedInputField] = None,
+) -> ScreenInputInspection:
+    """Deduplicate raw detected fields and apply strict in-page vs. browser-omnibox rules."""
+    seen_keys: set[tuple[str, tuple[int, int, int, int], str]] = set()
+    text_fields: list[DetectedInputField] = []
+    in_app_search: list[DetectedInputField] = []
+    omniboxes: list[DetectedInputField] = []
+
+    def _add(item: DetectedInputField) -> None:
+        key = (item.kind, item.rect, item.name.lower())
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        if item.kind == "text_field":
+            text_fields.append(item)
+        elif item.is_omnibox:
+            omniboxes.append(item)
+        else:
+            in_app_search.append(item)
+
+    if focused_field is not None:
+        _add(focused_field)
+    for field in raw_fields:
+        _add(field)
+
+    effective_search: list[DetectedInputField] = list(in_app_search)
+    is_search_home = ctx.sub_branch == "new_tab" or bool(_SEARCH_ENGINE_TITLE_RE.search(ctx.title or ""))
+    omnibox_focused = any(f.has_focus for f in omniboxes)
+    # Include browser Omnibox as an effective search bar ONLY when:
+    #   (1) user explicitly focused it, OR
+    #   (2) tab is a New Tab / Search Engine homepage, OR
+    #   (3) no in-page text fields or in-page search bars exist on the current page.
+    # This preserves the strict Text Field vs. Search Bar distinction on pages like ChatGPT / forms!
+    if omniboxes and (omnibox_focused or is_search_home or (not text_fields and not in_app_search)):
+        for ob in omniboxes:
+            if ob not in effective_search:
+                effective_search.append(ob)
+
+    return ScreenInputInspection(
+        hwnd=ctx.hwnd,
+        app_canonical=ctx.app_canonical,
+        process_name=ctx.proc_name,
+        title=ctx.title,
+        branch=ctx.branch,
+        sub_branch=ctx.sub_branch,
+        text_fields=tuple(text_fields),
+        search_bars=tuple(effective_search),
+        focused_field=focused_field,
+    )
+
+
+def inspect_foreground_input_fields(
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> ScreenInputInspection:
+    """Inspect the active foreground window via Windows UIA for Text Fields vs. Search Bars."""
+    ctx = get_foreground_hierarchy_context(foreground_fn=foreground_fn, proc_name_fn=proc_name_fn)
+    if not ctx.hwnd:
+        return ScreenInputInspection()
+
+    win_rect_obj = wintypes.RECT()
+    win_rect: Optional[tuple[int, int, int, int]] = None
+    if _user32.GetWindowRect(ctx.hwnd, ctypes.byref(win_rect_obj)):
+        win_rect = (
+            int(win_rect_obj.left),
+            int(win_rect_obj.top),
+            int(win_rect_obj.right),
+            int(win_rect_obj.bottom),
+        )
+
+    pid_val = wintypes.DWORD(0)
+    _user32.GetWindowThreadProcessId(ctx.hwnd, ctypes.byref(pid_val))
+    target_pid = int(pid_val.value or 0)
+
+    raw_fields: list[DetectedInputField] = []
+    focused_field: Optional[DetectedInputField] = None
+
+    with _uia_session() as uia:
+        if uia is None:
+            return ScreenInputInspection(
+                hwnd=ctx.hwnd,
+                app_canonical=ctx.app_canonical,
+                process_name=ctx.proc_name,
+                title=ctx.title,
+                branch=ctx.branch,
+                sub_branch=ctx.sub_branch,
+            )
+
+        root = ctypes.c_void_p()
+        hr_root = int(
+            _uia_vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(
+                uia, ctx.hwnd, ctypes.byref(root)
+            )
+        )
+        if hr_root < 0 or not root.value:
+            return ScreenInputInspection(
+                hwnd=ctx.hwnd,
+                app_canonical=ctx.app_canonical,
+                process_name=ctx.proc_name,
+                title=ctx.title,
+                branch=ctx.branch,
+                sub_branch=ctx.sub_branch,
+            )
+
+        try:
+            # Wake lazy Chromium renderer accessibility if a browser is in the foreground
+            if ctx.proc_name in _CHROMIUM_BROWSER_PROCESSES:
+                _wake_chromium_web_accessibility(uia, root, ctx.hwnd, win_rect, sleep_fn=sleep_fn)
+
+            # 1. Inspect currently focused UIA element FIRST (instant + highest priority!)
+            foc_el = ctypes.c_void_p()
+            hr_foc = int(_uia_vt(uia, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(uia, ctypes.byref(foc_el)))
+            if hr_foc >= 0 and foc_el.value:
+                try:
+                    f_pid = ctypes.c_int(0)
+                    _uia_vt(foc_el, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(foc_el, ctypes.byref(f_pid))
+                    if not target_pid or int(f_pid.value) == target_pid:
+                        focused_field = _extract_detected_input_field(
+                            foc_el, ctx.hwnd, ctx.proc_name, win_rect, force_focused=True
+                        )
+                finally:
+                    _uia_release(foc_el)
+
+            # 2. Scan visible Edit, ComboBox, and Document descendants inside the foreground window
+            for target_ct in (_UIA_CTRL_EDIT, _UIA_CTRL_COMBOBOX, _UIA_CTRL_DOCUMENT):
+                cond = ctypes.c_void_p()
+                arr = ctypes.c_void_p()
+                try:
+                    hr_c = int(
+                        _uia_vt(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))(
+                            uia,
+                            _UIA_CONTROL_TYPE_PROPERTY_ID,
+                            _VARIANT(vt=_VT_I4, val=_VARIANT_VAL(i4_val=target_ct)),
+                            ctypes.byref(cond),
+                        )
+                    )
+                    if hr_c < 0 or not cond.value:
+                        continue
+                    hr_a = int(
+                        _uia_vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                            root, _UIA_TREESCOPE_DESCENDANTS, cond, ctypes.byref(arr)
+                        )
+                    )
+                    if hr_a < 0 or not arr.value:
+                        continue
+                    length = ctypes.c_int(0)
+                    _uia_vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length))
+                    for idx in range(min(180, max(0, int(length.value)))):
+                        item = ctypes.c_void_p()
+                        _uia_vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                            arr, idx, ctypes.byref(item)
+                        )
+                        if not item.value:
+                            continue
+                        try:
+                            det = _extract_detected_input_field(item, ctx.hwnd, ctx.proc_name, win_rect)
+                            if det is not None:
+                                raw_fields.append(det)
+                                if det.has_focus and focused_field is None:
+                                    focused_field = det
+                        finally:
+                            _uia_release(item)
+                finally:
+                    _uia_release(arr)
+                    _uia_release(cond)
+        finally:
+            _uia_release(root)
+
+    return _build_screen_input_inspection(ctx, raw_fields, focused_field=focused_field)
+
+
+def _pick_best_input_field(fields: tuple[DetectedInputField, ...], kind: str) -> DetectedInputField:
+    """Select the single best candidate field (focused first, then semantic/layout priority)."""
+
+    def _rank(f: DetectedInputField) -> tuple[int, int, int, int]:
+        w = max(1, int(f.rect[2]) - int(f.rect[0]))
+        h = max(1, int(f.rect[3]) - int(f.rect[1]))
+        area = w * h
+        focus_rank = 0 if f.has_focus else 1
+        if kind == "search_bar":
+            omni_rank = 1 if f.is_omnibox else 0
+            aria_rank = 0 if f.aria_role == "searchbox" else 1
+            # Prefer wider search bars nearer the top of the screen
+            return (focus_rank, omni_rank, aria_rank, int(f.rect[1]) - min(800, w))
+        # Text field: prefer focused -> named message/chat/editor/comment field -> larger area
+        label_blob = f"{f.name} {f.help_text} {f.automation_id}"
+        named_rank = 0 if _TEXT_FIELD_PREFERRED_RE.search(label_blob) else 1
+        ctrl_rank = 0 if f.control_type in (_UIA_CTRL_EDIT, _UIA_CTRL_COMBOBOX) else 1
+        return (focus_rank, named_rank, ctrl_rank, -min(400000, area))
+
+    return min(fields, key=_rank)
+
+
+def _focus_detected_input_field(
+    field: DetectedInputField,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Safely focus `field` inside its foreground window without clicking through another window."""
+    fg = foreground_fn()
+    if fg is None or int(fg.hwnd) != int(field.hwnd):
+        return False
+    if field.has_focus:
+        return True
+    if field.is_omnibox:
+        if not key_combo_fn([VK_CONTROL, ord("L")]):
+            return False
+        sleep_fn(0.08)
+        fg2 = foreground_fn()
+        return bool(fg2 is not None and int(fg2.hwnd) == int(field.hwnd))
+
+    left, top, right, bottom = field.rect
+    width = max(1, right - left)
+    height = max(1, bottom - top)
+    click_y = top + min(height // 2, 48)
+    candidate_xs = (
+        left + min(max(18, width // 3), 160),
+        left + max(18, width // 2),
+        left + max(18, width // 4),
+    )
+
+    chosen_pt: Optional[tuple[int, int]] = None
+    for cx in candidate_xs:
+        if _point_hits_window(cx, click_y, field.hwnd):
+            chosen_pt = (cx, click_y)
+            break
+    if chosen_pt is None:
+        return False
+
+    # Best-effort UIA SetFocus on the element at the target point before clicking
+    with _uia_session() as uia:
+        if uia is not None:
+            pt_el = ctypes.c_void_p()
+            try:
+                hr = int(
+                    _uia_vt(uia, 7, ctypes.c_long, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p))(
+                        uia, wintypes.POINT(chosen_pt[0], chosen_pt[1]), ctypes.byref(pt_el)
+                    )
+                )
+                if hr >= 0 and pt_el.value:
+                    _uia_vt(pt_el, 3, ctypes.c_long)(pt_el)
+            except Exception:
+                pass
+            finally:
+                _uia_release(pt_el)
+
+    if not _click_screen_point_and_restore(chosen_pt[0], chosen_pt[1], sleep_fn=sleep_fn):
+        return False
+    sleep_fn(0.11)
+    fg_after = foreground_fn()
+    return bool(fg_after is not None and int(fg_after.hwnd) == int(field.hwnd))
+
+
+def type_into_text_field(
+    text: str,
+    expected_hwnd: int = 0,
+    press_enter: bool = False,
+    inspect_fn: Callable[[], ScreenInputInspection] = inspect_foreground_input_fields,
+    focus_field_fn: Optional[Callable[[DetectedInputField], bool]] = None,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    clipboard_fn: Callable[[str], bool] = _set_clipboard_unicode_text,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DesktopActionResult:
+    """Detect and type `text` strictly into an editable Text Field (never a Search Bar)."""
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return DesktopActionResult(
+            ok=False,
+            summary="Please tell me what you would like me to type.",
+            detail="empty_text",
+        )
+
+    inspection = inspect_fn()
+    if not inspection.hwnd:
+        return DesktopActionResult(
+            ok=False,
+            summary="I couldn't detect an active window on your PC right now.",
+            detail="no_foreground_window",
+        )
+    if expected_hwnd and int(inspection.hwnd) != int(expected_hwnd):
+        return DesktopActionResult(
+            ok=False,
+            summary="Your active window changed before I could type. Focus that window and say please type again.",
+            detail=f"window_changed expected={expected_hwnd} got={inspection.hwnd}",
+            app_canonical=inspection.app_canonical,
+        )
+    if not inspection.has_text_field:
+        if inspection.has_search_bar:
+            return DesktopActionResult(
+                ok=False,
+                summary="I only see a search bar here, not a text field. Say search or please search instead.",
+                detail=f"only_search_bar hwnd={inspection.hwnd}",
+                app_canonical=inspection.app_canonical,
+            )
+        return DesktopActionResult(
+            ok=False,
+            summary="I couldn't find any text field on the current screen.",
+            detail=f"no_text_field hwnd={inspection.hwnd}",
+            app_canonical=inspection.app_canonical,
+        )
+
+    target = _pick_best_input_field(inspection.text_fields, kind="text_field")
+    focuser = focus_field_fn or (
+        lambda fld: _focus_detected_input_field(
+            fld, foreground_fn=foreground_fn, key_combo_fn=key_combo_fn, sleep_fn=sleep_fn
+        )
+    )
+    if not focuser(target):
+        return DesktopActionResult(
+            ok=False,
+            summary="I found the text field, but couldn't safely focus it on your screen.",
+            detail=f"text_field_focus_failed hwnd={target.hwnd} name={target.name!r}",
+            app_canonical=inspection.app_canonical,
+        )
+
+    fg_now = foreground_fn()
+    if focus_field_fn is None and (fg_now is None or int(fg_now.hwnd) != int(target.hwnd)):
+        return DesktopActionResult(
+            ok=False,
+            summary="Focus moved away before typing, so I cancelled safely.",
+            detail=f"focus_lost_before_paste hwnd={target.hwnd}",
+            app_canonical=inspection.app_canonical,
+        )
+
+    if not clipboard_fn(clean_text):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't prepare your text on the clipboard.",
+            detail="clipboard_failed",
+            app_canonical=inspection.app_canonical,
+        )
+    if not key_combo_fn([VK_CONTROL, ord("V")]):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't type into the text field right now (is the PC locked?).",
+            detail="ctrl_v_failed",
+            app_canonical=inspection.app_canonical,
+        )
+    if press_enter:
+        sleep_fn(0.08)
+        key_combo_fn([VK_RETURN])
+
+    return DesktopActionResult(
+        ok=True,
+        summary="Done! Typed it into the text field.",
+        detail=f"type_text_field hwnd={target.hwnd} name={target.name!r} len={len(clean_text)}",
+        app_canonical=inspection.app_canonical,
+    )
+
+
+def search_in_search_bar(
+    query: str,
+    expected_hwnd: int = 0,
+    inspect_fn: Callable[[], ScreenInputInspection] = inspect_foreground_input_fields,
+    focus_field_fn: Optional[Callable[[DetectedInputField], bool]] = None,
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    clipboard_fn: Callable[[str], bool] = _set_clipboard_unicode_text,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DesktopActionResult:
+    """Detect a Search Bar on the active screen, replace its query, and press Enter to search."""
+    clean_query = (query or "").strip()
+    if not clean_query:
+        return DesktopActionResult(
+            ok=False,
+            summary="Please tell me what you would like me to search.",
+            detail="empty_search_query",
+        )
+
+    inspection = inspect_fn()
+    if not inspection.hwnd:
+        return DesktopActionResult(
+            ok=False,
+            summary="I couldn't detect an active window on your PC right now.",
+            detail="no_foreground_window",
+        )
+    if expected_hwnd and int(inspection.hwnd) != int(expected_hwnd):
+        return DesktopActionResult(
+            ok=False,
+            summary="Your active window changed before I could search. Focus that window and say please search again.",
+            detail=f"window_changed expected={expected_hwnd} got={inspection.hwnd}",
+            app_canonical=inspection.app_canonical,
+        )
+    if not inspection.has_search_bar:
+        if inspection.has_text_field:
+            return DesktopActionResult(
+                ok=False,
+                summary="I only see a text field here, not a search bar. Say type or please type instead.",
+                detail=f"only_text_field hwnd={inspection.hwnd}",
+                app_canonical=inspection.app_canonical,
+            )
+        return DesktopActionResult(
+            ok=False,
+            summary="I couldn't find a search bar on the current screen.",
+            detail=f"no_search_bar hwnd={inspection.hwnd}",
+            app_canonical=inspection.app_canonical,
+        )
+
+    target = _pick_best_input_field(inspection.search_bars, kind="search_bar")
+    focuser = focus_field_fn or (
+        lambda fld: _focus_detected_input_field(
+            fld, foreground_fn=foreground_fn, key_combo_fn=key_combo_fn, sleep_fn=sleep_fn
+        )
+    )
+    if not focuser(target):
+        return DesktopActionResult(
+            ok=False,
+            summary="I found the search bar, but couldn't safely focus it on your screen.",
+            detail=f"search_bar_focus_failed hwnd={target.hwnd} name={target.name!r}",
+            app_canonical=inspection.app_canonical,
+        )
+
+    fg_now = foreground_fn()
+    if focus_field_fn is None and (fg_now is None or int(fg_now.hwnd) != int(target.hwnd)):
+        return DesktopActionResult(
+            ok=False,
+            summary="Focus moved away before searching, so I cancelled safely.",
+            detail=f"focus_lost_before_search hwnd={target.hwnd}",
+            app_canonical=inspection.app_canonical,
+        )
+
+    if not clipboard_fn(clean_query):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't prepare your search query on the clipboard.",
+            detail="clipboard_failed",
+            app_canonical=inspection.app_canonical,
+        )
+    key_combo_fn([VK_CONTROL, ord("A")])
+    sleep_fn(0.04)
+    if not key_combo_fn([VK_CONTROL, ord("V")]):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't type into the search bar right now (is the PC locked?).",
+            detail="ctrl_v_failed",
+            app_canonical=inspection.app_canonical,
+        )
+    sleep_fn(0.08)
+    if not key_combo_fn([VK_RETURN]):
+        return DesktopActionResult(
+            ok=False,
+            summary="I typed your query into the search bar, but couldn't submit it.",
+            detail="enter_failed",
+            app_canonical=inspection.app_canonical,
+        )
+
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Searched for {clean_query}.",
+        detail=f"search_field hwnd={target.hwnd} omnibox={target.is_omnibox} name={target.name!r} len={len(clean_query)}",
+        app_canonical=inspection.app_canonical,
     )
