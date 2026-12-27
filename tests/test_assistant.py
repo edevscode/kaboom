@@ -2944,7 +2944,117 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
         hint = RuleBasedIntentParser("DeeDee").build_whisper_prompt_hint(["TrackQA"])
         self.assertIn("please type", hint)
         self.assertIn("please search", hint)
+        self.assertIn("press enter", hint)
         self.assertLessEqual(len(hint), 500)
+
+        # 5. Universal "enter" / "press enter" / "submit" command
+        w_chrome = desk_mod.winapi.WindowInfo(
+            hwnd=901, pid=5001, title="ChatGPT - Google Chrome",
+            class_name="Chrome_WidgetWin_1", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_search_host = desk_mod.winapi.WindowInfo(
+            hwnd=902, pid=5002, title="Search",
+            class_name="Windows.UI.Core.CoreWindow", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        w_desktop = desk_mod.winapi.WindowInfo(
+            hwnd=903, pid=5003, title="Program Manager",
+            class_name="Progman", is_visible=True, is_enabled=True,
+            owner_hwnd=0, is_cloaked=False, ex_style=0,
+        )
+        ent_keys: list[list[int]] = []
+        r_ent_ok = desk_mod.press_enter_active(
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda _p: "chrome.exe",
+            key_combo_fn=lambda seq: (ent_keys.append(seq) or True),
+        )
+        self.assertTrue(r_ent_ok.ok)
+        self.assertEqual(ent_keys, [[desk_mod.VK_RETURN]])
+
+        # Windows Start Search Panel (`SearchHost.exe`) is ALLOWED for Enter!
+        r_ent_search = desk_mod.press_enter_active(
+            foreground_fn=lambda: w_search_host,
+            proc_name_fn=lambda _p: "searchhost.exe",
+            key_combo_fn=lambda seq: (ent_keys.append(seq) or True),
+        )
+        self.assertTrue(r_ent_search.ok)
+        self.assertEqual(len(ent_keys), 2)
+
+        # Bare Desktop wallpaper (`Progman`) is PROTECTED from stray Enter!
+        r_ent_desk = desk_mod.press_enter_active(
+            foreground_fn=lambda: w_desktop,
+            proc_name_fn=lambda _p: "explorer.exe",
+            key_combo_fn=lambda seq: (ent_keys.append(seq) or True),
+        )
+        self.assertFalse(r_ent_desk.ok)
+        self.assertEqual(len(ent_keys), 2)
+
+        for phrase in (
+            "enter",
+            "Enter.",
+            "please enter",
+            "enter please",
+            "press enter",
+            "hit enter",
+            "paki enter",
+            "enter na",
+            "submit",
+            "please submit",
+            "submit it",
+            "paki submit",
+        ):
+            te = deedee.respond(phrase, strict_keywords=True)
+            self.assertEqual(te.action, "press_enter", f"Expected press_enter for {phrase!r}")
+
+        for noise in (
+            "enter the room quietly",
+            "please enter your password",
+            "submit the report tomorrow",
+        ):
+            self.assertTrue(deedee.respond(noise, strict_keywords=True).ignored, f"Should ignore: {noise!r}")
+
+        # Saying "enter" while dictating text into a field types "enter" literally instead of triggering press_enter!
+        t_lit_1 = deedee.respond("please type", strict_keywords=True, inspect_fields_fn=lambda: insp_notepad)
+        self.assertEqual(t_lit_1.action, "await_field_type")
+        t_lit_2 = deedee.respond("enter your name here", strict_keywords=True, inspect_fields_fn=lambda: insp_notepad)
+        self.assertEqual(t_lit_2.action, "type_text_field")
+        self.assertEqual(t_lit_2.params["text"], "enter your name here")
+
+        # Full HUD Speak-First roundtrip for "enter"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg = cfg_mod.RemoteConfig(
+                bot_token="123456789:AAFakeTokenForEnterTest1234567890",
+                authorized_user_id=900001,
+                authorized_chat_id=900001,
+                voice_assistant_name="DeeDee",
+                owner_name="Eron",
+            )
+            logger = logging.getLogger("kaboom.test.enter")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+            enter_called: list[bool] = []
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_DummyTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                press_enter_fn=lambda: (
+                    enter_called.append(True),
+                    desk_mod.DesktopActionResult(ok=True, summary="Done! Submitted."),
+                )[1],
+                foreground_ctx_fn=lambda: desk_mod.ForegroundContext(branch="browser", sub_branch="webpage"),
+            )
+            he = ctrl.handle_hud_command("enter", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(he["action"], "press_enter")
+            self.assertTrue(he["pending_action_id"])
+            he_done = ctrl.execute_pending_hud_action(he["pending_action_id"])
+            self.assertTrue(he_done["ok"])
+            self.assertEqual(enter_called, [True])
 
 
 if __name__ == "__main__":

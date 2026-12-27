@@ -68,6 +68,7 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "await_field_search",
         "type_text_field",
         "search_field",
+        "press_enter",
         "rest_well",
         "restart",
         "confirm",
@@ -209,6 +210,18 @@ _ASK_FIELD_SEARCH_RE = re.compile(
     r"(?:[\s,]+(?:mo|na|naman))?"
     r"(?:[\s,]+(?:here|now|bar|sa\s+search\s*bar|(?:on|in|into)\s+(?:the\s+|this\s+)?search\s*bar))?"
     r"(?:[\s,]+(?:please|pls|na|now))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+# Universal submit / press Enter command ("enter", "please enter", "press enter", "hit enter", "submit", "paki enter")
+# Strictly full-utterance anchored so conversational sentences in Standby never false-trigger!
+_PRESS_ENTER_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|pls|paki|pakisuyo)[\s,\-]+)?"
+    r"(?:"
+    r"(?:(?:press|hit|tap|click|push|i[\-\s]?)[\s,]+(?:the[\s,]+)?)?enter(?:[\s,]+key)?"
+    r"|(?:i[\-\s]?)?submit(?:[\s,]+(?:it|this|that|now|mo|na))?"
+    r")"
+    r"(?:[\s,]+(?:mo|na|naman|now|please|pls))?[\s,.!?]*$",
     re.IGNORECASE,
 )
 
@@ -781,6 +794,9 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("open folder", "await_folder", {}),
     ("open project folder", "await_folder", {}),
     ("type this prompt", "await_prompt", {}),
+    ("press enter", "press_enter", {}),
+    ("hit enter", "press_enter", {}),
+    ("submit it", "press_enter", {}),
     ("wake up", "wake_up", {}),
     ("status", "status", {}),
     ("live screen", "live_screen", {}),
@@ -1921,6 +1937,18 @@ class DeeDeeAssistant:
                 awake=True,
             )
 
+        #    4c-0b. Universal Enter / Submit command ("enter", "press enter", "please enter", "submit")
+        if _PRESS_ENTER_RE.match(clean_body):
+            reply = f"Okay{who}, pressing enter now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="press_enter",
+                params={},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
         #    4c-1. Custom Spotify Controls: Play ALL Liked Songs + Detailed `<Song> by <Artist>` Search & Play
         m_liked = _SPOTIFY_LIKED_SONGS_RE.match(clean_body)
         if m_liked:
@@ -2623,6 +2651,8 @@ class DeeDeeAssistant:
                     reply = f"Okay{who}, turning the volume {'down' if vm == 'down' else 'up'} now."
             elif f_act == "take_screenshot":
                 reply = f"Okay{who}, taking a screenshot of the current window now."
+            elif f_act == "press_enter":
+                reply = f"Okay{who}, pressing enter now."
             elif f_act == "wake_up":
                 reply = f"Okay{who}, waking up your workspace and restoring your apps now!"
             elif f_act == "status":

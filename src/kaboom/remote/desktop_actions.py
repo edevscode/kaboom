@@ -6192,3 +6192,47 @@ def search_in_search_bar(
         detail=f"search_field hwnd={target.hwnd} omnibox={target.is_omnibox} name={target.name!r} len={len(clean_query)}",
         app_canonical=inspection.app_canonical,
     )
+
+
+_ENTER_BLOCKED_DESKTOP_CLASSES: frozenset[str] = frozenset(
+    {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+)
+
+
+def press_enter_active(
+    foreground_fn: Callable[[], Optional[winapi.WindowInfo]] = _get_foreground_window_info,
+    proc_name_fn: Callable[[int], str] = _default_proc_name_for_pid,
+    key_combo_fn: Callable[[list[int]], bool] = _send_key_combo,
+) -> DesktopActionResult:
+    """Press Enter (VK_RETURN) on the active foreground window to submit typed text or a search query."""
+    fg = foreground_fn()
+    if fg is None or not fg.hwnd or fg.pid == os.getpid():
+        return DesktopActionResult(
+            ok=False,
+            summary="There is no active window open to submit right now.",
+            detail="no_foreground_window",
+        )
+
+    pname = proc_name_fn(fg.pid)
+    cls = fg.class_name or ""
+    if cls in _ENTER_BLOCKED_DESKTOP_CLASSES:
+        return DesktopActionResult(
+            ok=False,
+            summary="Focus a window with a text field or search bar first before pressing Enter.",
+            detail=f"protected_desktop_shell hwnd={fg.hwnd} cls={cls}",
+        )
+
+    canon = _canonical_app_for_process_name(pname)
+    if not key_combo_fn([VK_RETURN]):
+        return DesktopActionResult(
+            ok=False,
+            summary="Couldn't press Enter right now (is the PC locked?).",
+            detail="sendinput_enter_failed",
+            app_canonical=canon,
+        )
+    return DesktopActionResult(
+        ok=True,
+        summary="Done! Submitted.",
+        detail=f"press_enter hwnd={fg.hwnd} proc={pname}",
+        app_canonical=canon,
+    )

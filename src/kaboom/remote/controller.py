@@ -39,6 +39,7 @@ from kaboom.remote.desktop_actions import (
     open_application,
     open_project_folder,
     open_website,
+    press_enter_active,
     search_in_search_bar,
     send_prompt_to_ai_chat,
     smart_close_active,
@@ -267,6 +268,7 @@ class KaboomRemoteController:
         inspect_fields_fn: Optional[Callable[[], ScreenInputInspection]] = None,
         type_text_field_fn: Optional[Callable[..., DesktopActionResult]] = None,
         search_field_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        press_enter_fn: Optional[Callable[..., DesktopActionResult]] = None,
         foreground_ctx_fn: Optional[Callable[[], ForegroundContext]] = None,
         enforce_hierarchy: Optional[bool] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
@@ -323,6 +325,7 @@ class KaboomRemoteController:
         )
         self._type_text_field_fn: Callable[..., DesktopActionResult] = type_text_field_fn or type_into_text_field
         self._search_field_fn: Callable[..., DesktopActionResult] = search_field_fn or search_in_search_bar
+        self._press_enter_fn: Callable[..., DesktopActionResult] = press_enter_fn or press_enter_active
         self._foreground_ctx_fn: Callable[[], ForegroundContext] = foreground_ctx_fn or get_foreground_hierarchy_context
         if enforce_hierarchy is not None:
             self._enforce_hierarchy = bool(enforce_hierarchy)
@@ -976,6 +979,16 @@ class KaboomRemoteController:
             )
             return res
 
+        if action == "press_enter":
+            res = self._press_enter_fn()
+            self.logger.info(
+                "HUD desktop action press_enter: ok=%s, detail=%s, summary=%s",
+                res.ok,
+                res.detail,
+                res.summary,
+            )
+            return res
+
         return DesktopActionResult(ok=False, summary="Unsupported desktop action.")
 
     def _build_desktop_done_reply(
@@ -1016,6 +1029,7 @@ class KaboomRemoteController:
             "take_screenshot",
             "type_text_field",
             "search_field",
+            "press_enter",
         ):
             return res.summary
         if action == "send_ai_prompt":
@@ -1132,6 +1146,7 @@ class KaboomRemoteController:
             "send_ai_prompt",
             "type_text_field",
             "search_field",
+            "press_enter",
         ):
             res = self._execute_desktop_assistant_action(action, params)
             done_spoken = self._build_desktop_done_reply(action, params, res)
@@ -1376,6 +1391,7 @@ class KaboomRemoteController:
             "send_ai_prompt",
             "type_text_field",
             "search_field",
+            "press_enter",
         ):
             live_flag = True if self._should_show_live_for_action(turn.show_live) else turn.show_live
             if live_flag:
@@ -2749,6 +2765,7 @@ class KaboomRemoteController:
             "send_ai_prompt",
             "type_text_field",
             "search_field",
+            "press_enter",
         ):
             res = self._execute_desktop_assistant_action(turn.action, turn.params)
             if self._should_show_live_for_action(turn.show_live):
