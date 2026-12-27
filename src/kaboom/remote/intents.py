@@ -299,12 +299,13 @@ class RuleBasedIntentParser:
         """Compact, non-repetitive Whisper hint (avoids repeating verbs so silence never parrots commands)."""
         base = (
             f"{self.assistant_name}, Antigravity, Chrome, VS Code, UiPath, Workbench, Notepad, Word, "
-            "Settings, YouTube, Spotify, LANY, NIKI, new tab, incognito, open folder, chat panel, "
-            "type this prompt, maximize, minimize, close, play, pause, liked songs, Wake Up, Rest Well, Restart"
+            "Settings, YouTube, Spotify, LANY, NIKI, new tab, switch tab, next tab, previous tab, "
+            "switch window, incognito, open folder, chat panel, type this prompt, maximize, minimize, "
+            "close, play, pause, liked songs, Wake Up, Rest Well, Restart"
         )
         if extra_folder_names:
             extras: list[str] = []
-            budget = 270 - len(base)
+            budget = 360 - len(base)
             for name in extra_folder_names:
                 clean = (name or "").strip()
                 if not clean or clean.lower() in ("app", "apps", "open", "new"):

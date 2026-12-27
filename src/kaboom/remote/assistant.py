@@ -293,9 +293,22 @@ _SWITCH_TAB_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 _SWITCH_TAB_DIR_RE = re.compile(
-    r"\b(previous|prev|last|back)[\s,]+(?:tab|tabs|tap)\b"
-    r"|\b(next|switch(?:ed)?|sweet|swish|swit|change|lipat)[\s,]+(?:to[\s,]+)?(?:the[\s,]+)?(?:(previous|prev|next)[\s,]+)?(?:tab|tabs|tap|time|tam)\b"
-    r"|\bswitcht(?:ab|am|ap)\b",
+    r"\b(previous|prev|last|back)[\s,]+(?:tab|tabs|tap|top|tub)\b"
+    r"|\b(next|switch(?:ed)?|sweet|swish|swit|twitch|witch|which|change|lipat|palit)[\s,]+(?:(?:to|ng|sa|the|a)[\s,]+)*(?:(previous|prev|next|other|kabilang|sunod(?:\s+na)?)[\s,]+)?(?:tab|tabs|tap|top|tub|time|tam)\b"
+    r"|\b(?:sunod(?:\s+na)?|kabilang)[\s,]+(?:tab|tabs|tap)\b"
+    r"|\bswitch[\-\s]?t(?:ab|am|ap|op|ub)\b",
+    re.IGNORECASE,
+)
+
+# Standalone phonetic recovery for Whisper's common mishearings of "switch tab"
+# (e.g. "Switched up.", "Switched down!", "Switch top", "Switch tub", "Sleep, stuff.")
+# Anchored to full utterance so conversational sentences like "I switched off the light" never trigger.
+_SWITCH_TAB_PHONETIC_RE = re.compile(
+    r"^(?:(?:can\s+you|please|pls|paki)[\s,]+)?"
+    r"(?:switch(?:ed)?|sweet|swish|swit|twitch|witch|which|sleep|slip|sweep)[\s,\-]+"
+    r"(?:(?:the|a|to)[\s,]+)?"
+    r"(?:up|down|out|off|at|top|tap|tub|dab|dev|stab|stub|staff|stuff|step|stop|cap|cab|tab|tabs|tam|time)"
+    r"(?:[\s,]+(?:please|pls|na|now))?[\s,.!?]*$",
     re.IGNORECASE,
 )
 
@@ -529,9 +542,10 @@ def _match_fuzzy_safe_command(clean_body: str) -> Optional[tuple[str, dict[str, 
         p_words = phrase.split()
         if abs(len(words) - len(p_words)) > 2:
             continue
-        # Prevent shared verb prefix ("open ", "switch to ", "play ", "pause ") from inflating short filler words like "open up"
-        if words[0] == p_words[0] and words[0] in ("open", "play", "pause", "close") and len(words) >= 2 and len(p_words) >= 2:
-            if words[1] in _NON_WEBSITE_OPEN_WORDS:
+        # Prevent shared verb prefix ("open ", "switch ", "play ", "pause ") from inflating unrelated 2-word utterances
+        w0_norm = "switch" if words[0] == "switched" else words[0]
+        if w0_norm == p_words[0] and w0_norm in ("open", "play", "pause", "close", "switch") and len(words) >= 2 and len(p_words) >= 2:
+            if w0_norm != "switch" and words[1] in _NON_WEBSITE_OPEN_WORDS:
                 continue
             tail_ratio = SequenceMatcher(None, " ".join(words[1:]), " ".join(p_words[1:])).ratio()
             if tail_ratio < 0.72:
@@ -1747,6 +1761,17 @@ class DeeDeeAssistant:
                 spoken_reply=reply,
                 action="switch_tab",
                 params={"direction": direction},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        if _SWITCH_TAB_PHONETIC_RE.match(clean_body):
+            reply = f"Okay{who}, switching to the next tab now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="switch_tab",
+                params={"direction": "next"},
                 show_live=visual_mod,
                 awake=not strict_keywords,
             )

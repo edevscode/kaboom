@@ -659,6 +659,7 @@ GMEM_MOVEABLE = 0x0002
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 _MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -671,6 +672,7 @@ _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
 
+VK_TAB = 0x09
 VK_RETURN = 0x0D
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
@@ -678,6 +680,7 @@ VK_MENU = 0x12  # Alt
 VK_PRIOR = 0x21  # PageUp
 VK_NEXT = 0x22   # PageDown
 VK_LWIN = 0x5B
+_EXTENDED_VKS: frozenset[int] = frozenset({VK_PRIOR, VK_NEXT, VK_LWIN})
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_STOP = 0xB2
@@ -800,12 +803,14 @@ def _send_key_combo(vks: list[int]) -> bool:
         return False
     events: list[_INPUT] = []
     for vk in vks:
+        ext = KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0
         inp = _INPUT(type=INPUT_KEYBOARD)
-        inp.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        inp.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=ext, time=0, dwExtraInfo=0)
         events.append(inp)
     for vk in reversed(vks):
+        ext = KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0
         inp = _INPUT(type=INPUT_KEYBOARD)
-        inp.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        inp.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP | ext, time=0, dwExtraInfo=0)
         events.append(inp)
     arr = (_INPUT * len(events))(*events)
     sent = _user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
@@ -1266,7 +1271,12 @@ def switch_tab(
         )
 
     is_prev = (direction or "next").lower() == "previous"
-    combo = [VK_CONTROL, VK_PRIOR if is_prev else VK_NEXT]
+    # Browsers use universal Ctrl+Tab / Ctrl+Shift+Tab (works even on web apps like Spotify/Docs/YouTube
+    # that capture PageDown/PageUp!); IDEs (Antigravity/VS Code) use Ctrl+PgDn / Ctrl+PgUp.
+    if target_pname in _BROWSER_PROCESS_NAMES:
+        combo = [VK_CONTROL, VK_SHIFT, VK_TAB] if is_prev else [VK_CONTROL, VK_TAB]
+    else:
+        combo = [VK_CONTROL, VK_PRIOR if is_prev else VK_NEXT]
     if not key_combo_fn(combo):
         return DesktopActionResult(
             ok=False,

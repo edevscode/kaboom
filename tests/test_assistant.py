@@ -959,6 +959,25 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
         self.assertTrue(r_tprev.ok)
         self.assertEqual(combos[-1], [desk_mod.VK_CONTROL, desk_mod.VK_PRIOR])
 
+        # In Chrome/browsers, switch_tab uses universal Ctrl+Tab / Ctrl+Shift+Tab
+        r_cnext = desk_mod.switch_tab(
+            direction="next",
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda p: proc_map[p],
+            key_combo_fn=lambda vks: (combos.append(vks), True)[1],
+        )
+        self.assertTrue(r_cnext.ok)
+        self.assertEqual(combos[-1], [desk_mod.VK_CONTROL, desk_mod.VK_TAB])
+
+        r_cprev = desk_mod.switch_tab(
+            direction="previous",
+            foreground_fn=lambda: w_chrome,
+            proc_name_fn=lambda p: proc_map[p],
+            key_combo_fn=lambda vks: (combos.append(vks), True)[1],
+        )
+        self.assertTrue(r_cprev.ok)
+        self.assertEqual(combos[-1], [desk_mod.VK_CONTROL, desk_mod.VK_SHIFT, desk_mod.VK_TAB])
+
         # Tab number in Antigravity IDE uses Alt+2; in Chrome uses Ctrl+2
         desk_mod.switch_tab(
             tab_number=2,
@@ -1093,6 +1112,29 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 d_fuzzy.respond("Switchtam, Switchtam.", strict_keywords=True).action,
                 "switch_tab",
             )
+            # Real Whisper mishearings of bare "switch tab" from live remote.log + Taglish phrasings
+            for tab_phrase in [
+                "Switch tab",
+                "Switched up.",
+                "Switched down!",
+                "Sleep, stuff.",
+                "Switch top",
+                "Switch tub",
+                "Switched off.",
+                "lipat tab",
+                "palit ng tab",
+                "kabilang tab",
+            ]:
+                res_tab = d_fuzzy.respond(tab_phrase, strict_keywords=True)
+                self.assertEqual(res_tab.action, "switch_tab", f"Expected switch_tab for {tab_phrase!r}")
+                self.assertEqual(res_tab.params.get("direction"), "next")
+            # Conversational sentence mentioning "switched off" must stay ignored in strict standby
+            self.assertTrue(
+                d_fuzzy.respond("I switched off the lights in the room.", strict_keywords=True).ignored
+            )
+            # Whisper prompt hint includes "switch tab" directly
+            from kaboom.remote.intents import RuleBasedIntentParser as _RBIP
+            self.assertIn("switch tab", _RBIP("DeeDee").build_whisper_prompt_hint().lower())
             r_tab2 = d_fuzzy.respond("Switch the tab to.", strict_keywords=True)
             self.assertEqual(r_tab2.action, "switch_tab")
             self.assertEqual(r_tab2.params.get("tab_number"), 2)
