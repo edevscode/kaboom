@@ -73,6 +73,7 @@ from kaboom.shared.snapshot import (
     SnapshotValidationError,
     build_snapshot_from_targets,
     enrich_snapshot_with_browser_sessions,
+    get_existing_non_empty_snapshot,
     load_snapshot,
     save_snapshot_atomic,
     update_snapshot_with_closure_report,
@@ -2013,18 +2014,33 @@ class KaboomRemoteController:
             discovered = discover_user_applications(logger=self.logger)
             targets, initial_skipped, _ = discovered
             snapshot = build_snapshot_from_targets(targets, initial_skipped=initial_skipped)
+            has_open_apps = len(snapshot.applications) > 0
+            prev_non_empty = (
+                get_existing_non_empty_snapshot(snapshot_path=self.snapshot_path)
+                if not has_open_apps
+                else None
+            )
+            preserve_existing_snapshot = prev_non_empty is not None
 
             pre_close_saved = False
-            try:
-                save_snapshot_atomic(
-                    snapshot,
-                    snapshot_path=self.snapshot_path,
-                    logger=self.logger,
-                    preserve_backup=True,
+            if preserve_existing_snapshot:
+                assert prev_non_empty is not None
+                self.logger.info(
+                    "Remote %s: 0 open apps — preserving existing workspace snapshot (%d app(s)) for Wake Up.",
+                    title,
+                    len(prev_non_empty.applications),
                 )
-                pre_close_saved = True
-            except Exception as exc:
-                self.logger.error("Remote %s: failed pre-close snapshot save: %s", title, exc)
+            else:
+                try:
+                    save_snapshot_atomic(
+                        snapshot,
+                        snapshot_path=self.snapshot_path,
+                        logger=self.logger,
+                        preserve_backup=True,
+                    )
+                    pre_close_saved = True
+                except Exception as exc:
+                    self.logger.error("Remote %s: failed pre-close snapshot save: %s", title, exc)
 
             close_started_ts = time.time()
             app_report = close_user_applications(
@@ -2036,22 +2052,23 @@ class KaboomRemoteController:
                 defer_multi_window_ides=True,
             )
 
-            try:
-                update_snapshot_with_closure_report(snapshot, app_report, logger=self.logger)
-                enrich_snapshot_with_browser_sessions(
-                    snapshot,
-                    targets=targets,
-                    shutdown_started_ts=close_started_ts,
-                    logger=self.logger,
-                )
-                save_snapshot_atomic(
-                    snapshot,
-                    snapshot_path=self.snapshot_path,
-                    logger=self.logger,
-                    preserve_backup=(not pre_close_saved),
-                )
-            except Exception as exc:
-                self.logger.error("Remote %s: failed post-close snapshot update: %s", title, exc)
+            if not preserve_existing_snapshot:
+                try:
+                    update_snapshot_with_closure_report(snapshot, app_report, logger=self.logger)
+                    enrich_snapshot_with_browser_sessions(
+                        snapshot,
+                        targets=targets,
+                        shutdown_started_ts=close_started_ts,
+                        logger=self.logger,
+                    )
+                    save_snapshot_atomic(
+                        snapshot,
+                        snapshot_path=self.snapshot_path,
+                        logger=self.logger,
+                        preserve_backup=(not pre_close_saved),
+                    )
+                except Exception as exc:
+                    self.logger.error("Remote %s: failed post-close snapshot update: %s", title, exc)
 
             temp_report = clean_temp_directories(
                 logger=self.logger,
@@ -2069,6 +2086,10 @@ class KaboomRemoteController:
                 f"• Closed: {len(app_report.closed)} | Skipped/Preserved: {len(app_report.skipped)}",
                 f"• Temp freed: {format_bytes(temp_report.total_bytes_freed)}",
             ]
+            if preserve_existing_snapshot and prev_non_empty is not None:
+                summary_lines.append(
+                    f"• Saved snapshot preserved ({len(prev_non_empty.applications)} app(s) ready for Wake Up)"
+                )
             if total_tabs:
                 summary_lines.append(f"• Browser tabs captured: {total_tabs}")
             if app_report.unsaved_skipped:
@@ -2115,7 +2136,7 @@ class KaboomRemoteController:
                 return
 
             recovery_armed = False
-            if is_restart:
+            if is_restart and has_open_apps:
                 try:
                     arm_fn = self._arm_recovery_fn or arm_post_restart_recovery
                     arm_fn(
@@ -2129,13 +2150,22 @@ class KaboomRemoteController:
                     recovery_armed = True
                 except Exception as arm_exc:
                     self.logger.error("Remote Restart: failed arming post-restart auto-recovery: %s", arm_exc)
+            elif is_restart and not has_open_apps:
+                self.logger.info("Remote Restart: 0 open apps — skipping post-reboot auto-recovery.")
 
             self.stop_live_screen(wait=False)
             if is_restart:
-                action_txt = (
-                    f"🔄 Restarting {self.hostname} now… Your workspace will auto-recover after login!\n"
-                    + "\n".join(summary_lines)
-                )
+                if has_open_apps:
+                    action_txt = (
+                        f"🔄 Restarting {self.hostname} now… Your workspace will auto-recover after login!\n"
+                        + "\n".join(summary_lines)
+                    )
+                else:
+                    action_txt = (
+                        f"🔄 Restarting {self.hostname} now… (0 open apps — no auto-recovery popup on boot; "
+                        "run Wake Up anytime to recover your saved workspace!)\n"
+                        + "\n".join(summary_lines)
+                    )
             else:
                 action_txt = f"🔴 Shutting down {self.hostname} now… Rest well!\n" + "\n".join(summary_lines)
             self._set_hud_reply(action_txt)

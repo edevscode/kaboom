@@ -959,6 +959,21 @@ def _is_valid_snapshot_file(path: Path) -> bool:
         return False
 
 
+def get_existing_non_empty_snapshot(
+    snapshot_path: Optional[Path] = None,
+) -> Optional[WorkspaceSnapshot]:
+    """Return the existing valid snapshot at `snapshot_path` if it has >= 1 app, else None.
+
+    Used by Rest Well and Restart so a 0-app run never wipes out a user's previously
+    captured workspace needed for manual `KABOOM - Wake Up`.
+    """
+    try:
+        existing, _ = load_snapshot(snapshot_path=snapshot_path)
+    except (FileNotFoundError, SnapshotValidationError, OSError):
+        return None
+    return existing if existing.applications else None
+
+
 def save_snapshot_atomic(
     snapshot: WorkspaceSnapshot,
     snapshot_path: Optional[Path] = None,

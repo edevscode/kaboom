@@ -17,8 +17,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from kaboom import app_manager, shutdown, winapi  # noqa: E402
-from kaboom.app_manager import AppCleanupReport  # noqa: E402
+from kaboom import app_manager, main as rest_well_main, shutdown, winapi  # noqa: E402
+from kaboom.app_manager import AppCleanupReport, AppTarget  # noqa: E402
 from kaboom.remote import (  # noqa: E402
     assistant as asst_mod,
     config as cfg_mod,
@@ -54,6 +54,27 @@ class _FakeTelegramClient:
     def answer_callback_query(self, callback_query_id: str, text: str = "", show_alert: bool = False) -> bool:
         self.answered.append({"id": callback_query_id, "text": text, "show_alert": show_alert})
         return True
+
+
+def _make_open_app_target(name: str = "notepad.exe", pid: int = 4321) -> AppTarget:
+    win = winapi.WindowInfo(
+        hwnd=0x1234,
+        pid=pid,
+        title="Notes - Notepad",
+        class_name="Notepad",
+        is_visible=True,
+        is_enabled=True,
+        owner_hwnd=0,
+        is_cloaked=False,
+        ex_style=0,
+    )
+    return AppTarget(
+        pid=pid,
+        name=name,
+        exe_path=r"C:\Windows\System32\notepad.exe",
+        windows=[win],
+        cmdline=[r"C:\Windows\System32\notepad.exe"],
+    )
 
 
 def _make_cb(data: str, update_id: int = 1, msg_id: int = 10) -> dict:
@@ -300,7 +321,9 @@ class TestRestartCLIAndWakeUpRecovery(unittest.TestCase):
 
     def test_restart_cli_live_arms_recovery_and_disarms_on_failure(self) -> None:
         with (
-            mock.patch.object(restart_main, "discover_user_applications", return_value=([], [], 0)),
+            mock.patch.object(
+                restart_main, "discover_user_applications", return_value=([_make_open_app_target()], [], 0)
+            ),
             mock.patch.object(restart_main, "close_user_applications", return_value=AppCleanupReport()),
             mock.patch.object(restart_main, "clean_temp_directories", return_value=TempCleanupReport()),
             mock.patch.object(
@@ -318,6 +341,74 @@ class TestRestartCLIAndWakeUpRecovery(unittest.TestCase):
         self.assertEqual(rc, 1)
         mock_arm.assert_called_once()
         mock_disarm.assert_called_once()
+
+    def test_zero_open_apps_restart_and_rest_well_preserve_previous_snapshot_and_skip_auto_recovery(self) -> None:
+        # Seed a real non-empty snapshot saved from a previous Rest Well session
+        prior = snap_mod.WorkspaceSnapshot(
+            created_at="2026-12-26T22:00:00+08:00",
+            snapshot_id="keep-me-for-wakeup",
+            applications=[
+                snap_mod.AppSnapshotEntry(
+                    name="chrome.exe",
+                    exe_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    is_browser=True,
+                    restorable=True,
+                ),
+                snap_mod.AppSnapshotEntry(
+                    name="notepad.exe",
+                    exe_path=r"C:\Windows\System32\notepad.exe",
+                    restorable=True,
+                ),
+            ],
+        )
+        snap_mod.save_snapshot_atomic(prior, snapshot_path=self.snap_path)
+
+        # 1) KABOOM - Restart with 0 open apps:
+        #    - Preserves `keep-me-for-wakeup` intact for manual Wake Up
+        #    - Does NOT arm post-reboot RunOnce auto-recovery
+        #    - Still executes restart cleanly
+        with (
+            mock.patch.object(restart_main, "discover_user_applications", return_value=([], [], 0)),
+            mock.patch.object(restart_main, "close_user_applications", return_value=AppCleanupReport()),
+            mock.patch.object(restart_main, "clean_temp_directories", return_value=TempCleanupReport()),
+            mock.patch.object(
+                restart_main,
+                "run_countdown",
+                return_value=shutdown.CountdownResult(cancelled=False, reason="done"),
+            ),
+            mock.patch.object(restart_main, "arm_post_restart_recovery") as mock_arm,
+            mock.patch.object(restart_main, "execute_restart", return_value=(True, "mock reboot")) as mock_exec,
+        ):
+            rc = restart_main.main(
+                ["--snapshot", str(self.snap_path), "--log-dir", str(self.log_dir), "--countdown", "0", "--no-pause"]
+            )
+        self.assertEqual(rc, 0)
+        mock_arm.assert_not_called()
+        mock_exec.assert_called_once()
+
+        loaded_after_restart, _ = snap_mod.load_snapshot(snapshot_path=self.snap_path)
+        self.assertEqual(loaded_after_restart.snapshot_id, "keep-me-for-wakeup")
+        self.assertEqual(len(loaded_after_restart.applications), 2)
+
+        # 2) KABOOM - Rest Well with 0 open apps also preserves the previous non-empty snapshot
+        with (
+            mock.patch.object(rest_well_main, "discover_user_applications", return_value=([], [], 0)),
+            mock.patch.object(rest_well_main, "close_user_applications", return_value=AppCleanupReport()),
+            mock.patch.object(rest_well_main, "clean_temp_directories", return_value=TempCleanupReport()),
+            mock.patch.object(
+                rest_well_main,
+                "run_countdown",
+                return_value=shutdown.CountdownResult(cancelled=False, reason="done"),
+            ),
+            mock.patch.object(rest_well_main, "execute_shutdown", return_value=(True, "mock shutdown")),
+        ):
+            rc_rw = rest_well_main.main(
+                ["--snapshot", str(self.snap_path), "--log-dir", str(self.log_dir), "--countdown", "0", "--no-pause"]
+            )
+        self.assertEqual(rc_rw, 0)
+        loaded_after_rw, _ = snap_mod.load_snapshot(snapshot_path=self.snap_path)
+        self.assertEqual(loaded_after_rw.snapshot_id, "keep-me-for-wakeup")
+        self.assertEqual(len(loaded_after_rw.applications), 2)
 
     def test_wakeup_from_restart_claims_restores_and_writes_result(self) -> None:
         snap = snap_mod.WorkspaceSnapshot(
@@ -475,7 +566,9 @@ class TestRemoteAndDeeDeeRestartIntegration(unittest.TestCase):
         ctrl.handle_update(_make_cb("prompt_restart", update_id=3))
         confirm_cb2 = client.edited[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         with (
-            mock.patch.object(ctrl_mod, "discover_user_applications", return_value=([], [], 0)),
+            mock.patch.object(
+                ctrl_mod, "discover_user_applications", return_value=([_make_open_app_target()], [], 0)
+            ),
             mock.patch.object(ctrl_mod, "close_user_applications", return_value=AppCleanupReport()),
             mock.patch.object(ctrl_mod, "clean_temp_directories", return_value=TempCleanupReport()),
         ):
@@ -485,6 +578,51 @@ class TestRemoteAndDeeDeeRestartIntegration(unittest.TestCase):
         arm_mock.assert_called_once()
         restart_mock.assert_called_once()
         disarm_mock.assert_not_called()
+
+    def test_remote_zero_open_apps_restart_preserves_snapshot_and_skips_auto_recovery(self) -> None:
+        prior = snap_mod.WorkspaceSnapshot(
+            created_at="2026-12-26T22:00:00+08:00",
+            snapshot_id="saved-night-session",
+            applications=[
+                snap_mod.AppSnapshotEntry(
+                    name="notepad.exe",
+                    exe_path=r"C:\Windows\System32\notepad.exe",
+                    restorable=True,
+                )
+            ],
+        )
+        snap_mod.save_snapshot_atomic(prior, snapshot_path=self.snap_path)
+
+        client = _FakeTelegramClient()
+        restart_mock = mock.Mock(return_value=(True, "mock reboot"))
+        arm_mock = mock.Mock()
+        ctrl = ctrl_mod.KaboomRemoteController(
+            config=self.cfg,
+            client=client,  # type: ignore[arg-type]
+            logger=self.logger,
+            snapshot_path=self.snap_path,
+            log_dir=self.tmp_dir,
+            restart_fn=restart_mock,
+            arm_recovery_fn=arm_mock,
+            use_global_escape=False,
+            hostname="TEST-PC",
+        )
+        ctrl.handle_update(_make_cb("prompt_restart", update_id=10))
+        confirm_cb = client.edited[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        with (
+            mock.patch.object(ctrl_mod, "discover_user_applications", return_value=([], [], 0)),
+            mock.patch.object(ctrl_mod, "close_user_applications", return_value=AppCleanupReport()),
+            mock.patch.object(ctrl_mod, "clean_temp_directories", return_value=TempCleanupReport()),
+        ):
+            ctrl.handle_update(_make_cb(confirm_cb, update_id=11))
+            ctrl.wait_for_worker(timeout=3.0)
+
+        arm_mock.assert_not_called()
+        restart_mock.assert_called_once()
+        loaded, _ = snap_mod.load_snapshot(snapshot_path=self.snap_path)
+        self.assertEqual(loaded.snapshot_id, "saved-night-session")
+        self.assertEqual(len(loaded.applications), 1)
+        self.assertIn("preserved", client.edited[-1]["text"].lower())
 
     def test_hud_voice_restart_and_confirm_and_startup_recovery_report(self) -> None:
         client = _FakeTelegramClient()
@@ -514,7 +652,9 @@ class TestRemoteAndDeeDeeRestartIntegration(unittest.TestCase):
         self.assertTrue(r2["pending_action_id"])
 
         with (
-            mock.patch.object(ctrl_mod, "discover_user_applications", return_value=([], [], 0)),
+            mock.patch.object(
+                ctrl_mod, "discover_user_applications", return_value=([_make_open_app_target()], [], 0)
+            ),
             mock.patch.object(ctrl_mod, "close_user_applications", return_value=AppCleanupReport()),
             mock.patch.object(ctrl_mod, "clean_temp_directories", return_value=TempCleanupReport()),
         ):

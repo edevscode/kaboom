@@ -20,6 +20,7 @@ from kaboom.shared.snapshot import (
     WorkspaceSnapshot,
     build_snapshot_from_targets,
     enrich_snapshot_with_browser_sessions,
+    get_existing_non_empty_snapshot,
     save_snapshot_atomic,
     update_snapshot_with_closure_report,
 )
@@ -128,36 +129,65 @@ def main(argv: Optional[list[str]] = None) -> int:
             logger.info("Workspace snapshot skipped (--no-snapshot).")
             print("  Skipped (--no-snapshot).\n")
         else:
-            snapshot = build_snapshot_from_targets(targets, initial_skipped=initial_skipped)
-            restorable_count = sum(1 for a in snapshot.applications if a.restorable)
-            browser_count = sum(1 for a in snapshot.applications if a.is_browser)
+            candidate = build_snapshot_from_targets(targets, initial_skipped=initial_skipped)
+            restorable_count = sum(1 for a in candidate.applications if a.restorable)
+            browser_count = sum(1 for a in candidate.applications if a.is_browser)
             if args.dry_run:
-                logger.info(
-                    "DRY-RUN snapshot prepared (not written): %d app(s) (%d restorable, %d browser(s)).",
-                    len(snapshot.applications),
-                    restorable_count,
-                    browser_count,
+                snapshot = candidate
+                prev_existing = (
+                    get_existing_non_empty_snapshot(snapshot_path=snapshot_path)
+                    if not candidate.applications
+                    else None
                 )
-                print(
-                    f"  {c.green}Simulated:{c.reset} {len(snapshot.applications)} app(s) captured "
-                    f"({restorable_count} restorable, {browser_count} browser(s)) -> {snapshot_path}\n"
-                )
-            else:
-                try:
-                    saved_to = save_snapshot_atomic(
-                        snapshot,
-                        snapshot_path=snapshot_path,
-                        logger=logger,
-                        preserve_backup=True,
-                    )
-                    pre_close_saved = True
+                if prev_existing is not None:
                     print(
-                        f"  {c.green}Saved:{c.reset} {len(snapshot.applications)} app(s) "
-                        f"({restorable_count} restorable, {browser_count} browser(s)) -> {saved_to}\n"
+                        f"  {c.green}Simulated:{c.reset} 0 open apps — would preserve existing "
+                        f"workspace snapshot ({len(prev_existing.applications)} app(s)) for future Wake Up.\n"
                     )
-                except Exception as snap_exc:
-                    logger.error("Failed to save pre-close workspace snapshot: %s", snap_exc)
-                    print(f"  {c.yellow}Warning: Could not save snapshot ({snap_exc}); continuing safely.{c.reset}\n")
+                else:
+                    logger.info(
+                        "DRY-RUN snapshot prepared (not written): %d app(s) (%d restorable, %d browser(s)).",
+                        len(snapshot.applications),
+                        restorable_count,
+                        browser_count,
+                    )
+                    print(
+                        f"  {c.green}Simulated:{c.reset} {len(snapshot.applications)} app(s) captured "
+                        f"({restorable_count} restorable, {browser_count} browser(s)) -> {snapshot_path}\n"
+                    )
+            else:
+                prev_existing = (
+                    get_existing_non_empty_snapshot(snapshot_path=snapshot_path)
+                    if not candidate.applications
+                    else None
+                )
+                if prev_existing is not None:
+                    logger.info(
+                        "0 open apps at shutdown — preserving existing workspace snapshot (%d app(s)) at %s.",
+                        len(prev_existing.applications),
+                        snapshot_path,
+                    )
+                    print(
+                        f"  {c.green}Preserved:{c.reset} 0 open apps right now — keeping your previous "
+                        f"saved snapshot ({len(prev_existing.applications)} app(s)) intact for Wake Up.\n"
+                    )
+                else:
+                    snapshot = candidate
+                    try:
+                        saved_to = save_snapshot_atomic(
+                            snapshot,
+                            snapshot_path=snapshot_path,
+                            logger=logger,
+                            preserve_backup=True,
+                        )
+                        pre_close_saved = True
+                        print(
+                            f"  {c.green}Saved:{c.reset} {len(snapshot.applications)} app(s) "
+                            f"({restorable_count} restorable, {browser_count} browser(s)) -> {saved_to}\n"
+                        )
+                    except Exception as snap_exc:
+                        logger.error("Failed to save pre-close workspace snapshot: %s", snap_exc)
+                        print(f"  {c.yellow}Warning: Could not save snapshot ({snap_exc}); continuing safely.{c.reset}\n")
 
         # --- Phase 2: Application Management ---
         print(f"{c.bold}[2/4] Closing user applications...{c.reset}")
