@@ -22,6 +22,7 @@ import contextlib
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from datetime import datetime
 from difflib import SequenceMatcher
 import ipaddress
 import os
@@ -33,7 +34,7 @@ import string
 import subprocess
 import threading
 import time
-from typing import Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import quote, quote_plus
 import urllib.request
 import json
@@ -4922,4 +4923,387 @@ def browser_incognito(
         summary=f"Done! Opened a new {label}.",
         detail=f"browser_incognito hwnd={ctx.hwnd}",
         app_canonical=ctx.app_canonical,
+    )
+
+
+# --- PC Hardware Controls: Brightness (WMI), Master Volume (Core Audio COM), & Take SS ---
+
+def _default_windows_brightness_backend(
+    mode: str,
+    target_level: Optional[int],
+    delta: int,
+) -> tuple[bool, Optional[int], str]:
+    """Read or set laptop display brightness (0-100) via native Windows WMI (`root/WMI`)."""
+    mode_l = (mode or "set").strip().lower()
+    lvl_arg = -1 if target_level is None else max(0, min(100, int(target_level)))
+    delta_arg = max(1, min(100, int(delta)))
+
+    ps_script = (
+        "$ErrorActionPreference='Stop'; "
+        "$b = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1; "
+        "if (-not $b) { Write-Output 'NO_WMI'; exit 0 }; "
+        "$cur = [int]$b.CurrentBrightness; "
+        f"$mode = '{mode_l}'; $lvl = {lvl_arg}; $delta = {delta_arg}; "
+        "if ($mode -eq 'get') { Write-Output \"OK:$cur\"; exit 0 }; "
+        "if ($mode -eq 'up') { $new = [Math]::Min(100, $cur + $delta) } "
+        "elseif ($mode -eq 'down') { $new = [Math]::Max(0, $cur - $delta) } "
+        "else { $new = [Math]::Max(0, [Math]::Min(100, $lvl)) }; "
+        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; "
+        "if (-not $m) { Write-Output 'NO_WMI'; exit 0 }; "
+        "$null = Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{ Brightness = [byte]$new; Timeout = [uint32]1 }; "
+        "Write-Output \"OK:$new\""
+    )
+    ps_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        cp = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+            creationflags=creation_flags,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, None, f"wmi brightness error: {exc}"
+
+    out = (cp.stdout or "").strip()
+    if out.startswith("OK:"):
+        try:
+            val = int(out.split(":", 1)[1].strip())
+            return True, max(0, min(100, val)), f"wmi_brightness={val}"
+        except ValueError:
+            pass
+    if "NO_WMI" in out:
+        return False, None, "no_wmi_display"
+    err = (cp.stderr or out or f"rc={cp.returncode}").strip()[:140]
+    return False, None, f"wmi_failed: {err}"
+
+
+def control_brightness(
+    mode: str = "set",
+    level: Optional[int] = None,
+    delta: int = 15,
+    brightness_backend_fn: Optional[
+        Callable[[str, Optional[int], int], tuple[bool, Optional[int], str]]
+    ] = None,
+) -> DesktopActionResult:
+    """Adjust or inspect Windows laptop display brightness (0-100%)."""
+    m = (mode or "set").strip().lower()
+    if m not in ("set", "up", "down", "get"):
+        m = "set"
+    if m == "set":
+        if level is None:
+            return DesktopActionResult(
+                ok=False,
+                summary="Please tell me a brightness level from 0 to 100.",
+                detail="missing_brightness_level",
+            )
+        level = max(0, min(100, int(level)))
+
+    backend = brightness_backend_fn or _default_windows_brightness_backend
+    ok, final_lvl, detail = backend(m, level, max(1, min(100, int(delta))))
+    if not ok or final_lvl is None:
+        if "no_wmi" in detail:
+            return DesktopActionResult(
+                ok=False,
+                summary="This monitor doesn't expose Windows brightness control (works on laptop screens).",
+                detail=detail,
+            )
+        return DesktopActionResult(
+            ok=False,
+            summary="Sorry, I couldn't adjust screen brightness right now.",
+            detail=detail,
+        )
+
+    if m == "get":
+        summary = f"Screen brightness is currently at {final_lvl} percent."
+    elif m == "up":
+        summary = f"Done! Increased brightness to {final_lvl} percent."
+    elif m == "down":
+        summary = f"Done! Lowered brightness to {final_lvl} percent."
+    else:
+        summary = f"Done! Screen brightness is now at {final_lvl} percent."
+    return DesktopActionResult(ok=True, summary=summary, detail=detail)
+
+
+def _release_com_ptr(ptr: ctypes.c_void_p) -> None:
+    if not ptr or not ptr.value:
+        return
+    try:
+        vtbl = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtbl[2])(ptr)
+    except Exception:
+        pass
+
+
+def _default_windows_volume_backend(
+    mode: str,
+    target_level: Optional[int],
+    delta: int,
+) -> tuple[bool, Optional[int], Optional[bool], str]:
+    """Pure-ctypes Windows Core Audio COM (`IAudioEndpointVolume`) master volume control (~2ms)."""
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    coinit_hr = int(ole32.CoInitializeEx(None, 0x2))  # COINIT_APARTMENTTHREADED
+    need_uninit = coinit_hr in (0, 1)  # S_OK or S_FALSE
+
+    enum_ptr = ctypes.c_void_p()
+    dev_ptr = ctypes.c_void_p()
+    vol_ptr = ctypes.c_void_p()
+    try:
+        clsid_enum = (ctypes.c_byte * 16).from_buffer_copy(
+            uuid.UUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}").bytes_le
+        )
+        iid_enum = (ctypes.c_byte * 16).from_buffer_copy(
+            uuid.UUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}").bytes_le
+        )
+        iid_vol = (ctypes.c_byte * 16).from_buffer_copy(
+            uuid.UUID("{5CDF2C82-841E-4546-9722-0CF74078229A}").bytes_le
+        )
+        hr = int(
+            ole32.CoCreateInstance(
+                ctypes.byref(clsid_enum),
+                None,
+                23,  # CLSCTX_ALL
+                ctypes.byref(iid_enum),
+                ctypes.byref(enum_ptr),
+            )
+        )
+        if hr < 0 or not enum_ptr.value:
+            return False, None, None, f"CoCreateInstance failed hr=0x{hr & 0xFFFFFFFF:08x}"
+
+        vt_enum = ctypes.cast(ctypes.cast(enum_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        get_default = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+        )(vt_enum[4])
+        hr = int(get_default(enum_ptr, 0, 1, ctypes.byref(dev_ptr)))  # eRender=0, eMultimedia=1
+        if hr < 0 or not dev_ptr.value:
+            return False, None, None, f"GetDefaultAudioEndpoint failed hr=0x{hr & 0xFFFFFFFF:08x}"
+
+        vt_dev = ctypes.cast(ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        activate = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )(vt_dev[3])
+        hr = int(activate(dev_ptr, ctypes.byref(iid_vol), 23, None, ctypes.byref(vol_ptr)))
+        if hr < 0 or not vol_ptr.value:
+            return False, None, None, f"Activate IAudioEndpointVolume failed hr=0x{hr & 0xFFFFFFFF:08x}"
+
+        vt_vol = ctypes.cast(ctypes.cast(vol_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        set_scalar = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p)(vt_vol[7])
+        get_scalar = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float))(vt_vol[9])
+        set_mute = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)(vt_vol[14])
+        get_mute = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(vt_vol[15])
+
+        cur_f = ctypes.c_float(0.0)
+        cur_m = ctypes.c_int(0)
+        get_scalar(vol_ptr, ctypes.byref(cur_f))
+        get_mute(vol_ptr, ctypes.byref(cur_m))
+        cur_pct = max(0, min(100, int(round(cur_f.value * 100.0))))
+        muted_bool = bool(cur_m.value)
+
+        mode_l = (mode or "set").strip().lower()
+        if mode_l == "get":
+            return True, cur_pct, muted_bool, f"coreaudio_vol={cur_pct} muted={muted_bool}"
+
+        if mode_l == "mute":
+            hr = int(set_mute(vol_ptr, 1, None))
+            if hr < 0:
+                return False, None, None, f"SetMute(1) failed hr=0x{hr & 0xFFFFFFFF:08x}"
+            return True, cur_pct, True, f"coreaudio_muted vol={cur_pct}"
+
+        if mode_l == "unmute":
+            hr = int(set_mute(vol_ptr, 0, None))
+            if hr < 0:
+                return False, None, None, f"SetMute(0) failed hr=0x{hr & 0xFFFFFFFF:08x}"
+            return True, cur_pct, False, f"coreaudio_unmuted vol={cur_pct}"
+
+        if mode_l == "up":
+            new_pct = min(100, cur_pct + max(1, int(delta)))
+        elif mode_l == "down":
+            new_pct = max(0, cur_pct - max(1, int(delta)))
+        else:
+            new_pct = max(0, min(100, int(target_level if target_level is not None else cur_pct)))
+
+        hr = int(set_scalar(vol_ptr, ctypes.c_float(new_pct / 100.0), None))
+        if hr < 0:
+            return False, None, None, f"SetMasterVolumeLevelScalar failed hr=0x{hr & 0xFFFFFFFF:08x}"
+        if new_pct > 0 and muted_bool:
+            set_mute(vol_ptr, 0, None)
+            muted_bool = False
+        return True, new_pct, muted_bool, f"coreaudio_vol={new_pct} muted={muted_bool}"
+    except Exception as exc:
+        return False, None, None, f"coreaudio_error: {exc}"
+    finally:
+        _release_com_ptr(vol_ptr)
+        _release_com_ptr(dev_ptr)
+        _release_com_ptr(enum_ptr)
+        if need_uninit:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def control_volume(
+    mode: str = "set",
+    level: Optional[int] = None,
+    delta: int = 10,
+    volume_backend_fn: Optional[
+        Callable[[str, Optional[int], int], tuple[bool, Optional[int], Optional[bool], str]]
+    ] = None,
+) -> DesktopActionResult:
+    """Adjust, mute/unmute, or inspect Windows system master volume (0-100%)."""
+    m = (mode or "set").strip().lower()
+    if m not in ("set", "up", "down", "mute", "unmute", "get"):
+        m = "set"
+    if m == "set":
+        if level is None:
+            return DesktopActionResult(
+                ok=False,
+                summary="Please tell me a volume level from 0 to 100.",
+                detail="missing_volume_level",
+            )
+        level = max(0, min(100, int(level)))
+
+    backend = volume_backend_fn or _default_windows_volume_backend
+    ok, final_lvl, is_muted, detail = backend(m, level, max(1, min(100, int(delta))))
+    if not ok:
+        return DesktopActionResult(
+            ok=False,
+            summary="Sorry, I couldn't adjust system volume right now.",
+            detail=detail,
+        )
+
+    pct = 0 if final_lvl is None else final_lvl
+    if m == "mute":
+        summary = "Done! Volume is muted."
+    elif m == "unmute":
+        summary = f"Done! Volume is unmuted at {pct} percent."
+    elif m == "get":
+        summary = f"Volume is muted (level {pct} percent)." if is_muted else f"Volume is currently at {pct} percent."
+    elif m == "up":
+        summary = f"Done! Increased volume to {pct} percent."
+    elif m == "down":
+        summary = f"Done! Lowered volume to {pct} percent."
+    else:
+        summary = f"Done! Volume is now at {pct} percent."
+    return DesktopActionResult(ok=True, summary=summary, detail=detail)
+
+
+def get_default_screenshots_dir() -> Path:
+    """Resolve Windows's native Screenshots folder (e.g., OneDrive\\Pictures\\Screenshots or Pictures\\Screenshots)."""
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+
+    for guid_str, append_sub in (
+        ("{B7BEDE81-DF94-4682-A7D8-57A52620B86F}", False),  # FOLDERID_Screenshots
+        ("{33E28130-4E1E-4676-835A-98395C3BC3BB}", True),   # FOLDERID_Pictures
+    ):
+        try:
+            gb = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(guid_str).bytes_le)
+            out_p = wintypes.LPWSTR()
+            hr = int(shell32.SHGetKnownFolderPath(ctypes.byref(gb), 0, 0, ctypes.byref(out_p)))
+            if hr == 0 and out_p.value:
+                path_str = out_p.value
+                ole32.CoTaskMemFree(out_p)
+                base_p = Path(path_str)
+                return (base_p / "Screenshots") if append_sub else base_p
+        except Exception:
+            continue
+    return Path.home() / "Pictures" / "Screenshots"
+
+
+def _sanitize_screenshot_label(title: str) -> str:
+    """Derive a compact, filename-safe label from the focused window title."""
+    raw = (title or "").strip()
+    if not raw:
+        return ""
+    # Prefer the short trailing app segment (e.g., "Page - Google Chrome" -> "Google Chrome")
+    parts = [p.strip() for p in re.split(r"\s+[-—–|]\s+", raw) if p.strip()]
+    pick = parts[-1] if parts else raw
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", pick)
+    safe = re.sub(r"\s+", " ", safe).strip(" .")
+    return safe[:28].strip()
+
+
+def take_screenshot(
+    save_dir: Optional[Path] = None,
+    copy_to_clipboard: bool = True,
+    capture_fn: Optional[Callable[[], Any]] = None,
+) -> DesktopActionResult:
+    """Capture the currently focused open window (or full screen), save PNG to Screenshots, and copy to clipboard."""
+    from kaboom.remote import screen as screen_mod
+
+    cap_caller = capture_fn or (
+        lambda: screen_mod.capture_active_window_png(copy_to_clipboard=copy_to_clipboard)
+    )
+    try:
+        captured = cap_caller()
+    except screen_mod.ScreenLockedError:
+        return DesktopActionResult(
+            ok=False,
+            summary="I couldn't take a screenshot because your PC screen appears locked or asleep.",
+            detail="screen_locked",
+        )
+    except Exception as exc:
+        return DesktopActionResult(
+            ok=False,
+            summary="Sorry, I couldn't capture a screenshot right now.",
+            detail=f"capture_failed: {exc}",
+        )
+
+    out_dir = Path(save_dir) if save_dir is not None else get_default_screenshots_dir()
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H%M%S")
+        label = "" if captured.is_full_screen else _sanitize_screenshot_label(captured.window_title)
+        base_name = f"Screenshot {stamp} - {label}" if label else f"Screenshot {stamp}"
+        out_path = out_dir / f"{base_name}.png"
+        idx = 1
+        while out_path.exists():
+            out_path = out_dir / f"{base_name} ({idx}).png"
+            idx += 1
+
+        tmp_path = out_dir / f".{out_path.name}.{os.getpid()}.tmp"
+        try:
+            tmp_path.write_bytes(captured.frame.png_bytes)
+            os.replace(tmp_path, out_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    except OSError as exc:
+        return DesktopActionResult(
+            ok=False,
+            summary="I captured the screenshot, but couldn't save it to the Screenshots folder.",
+            detail=f"save_failed: {exc}",
+        )
+
+    target_desc = "your screen" if captured.is_full_screen else (label or "the current window")
+    clip_note = " and copied to clipboard" if captured.clipboard_copied else ""
+    return DesktopActionResult(
+        ok=True,
+        summary=f"Done! Screenshot of {target_desc} saved to Screenshots{clip_note}.",
+        detail=(
+            f"take_screenshot {captured.frame.width}x{captured.frame.height} "
+            f"full={captured.is_full_screen} clip={captured.clipboard_copied}"
+        ),
+        resolved_path=str(out_path),
     )

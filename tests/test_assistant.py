@@ -2362,6 +2362,177 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
                 r = ctrl.handle_hud_command(blocked, from_voice=True, defer_execution=True, strict_keywords=True)
                 self.assertEqual(r["action"], "none", f"Must reject IDE inner {blocked!r} inside Chrome")
 
+    def test_pc_controls_brightness_volume_and_take_ss(self) -> None:
+        from kaboom.remote import screen as screen_mod
+
+        deedee = asst_mod.DeeDeeAssistant(assistant_name="DeeDee", owner_name="Eron")
+
+        # 1. Brightness voice & Taglish parsing (exact, spoken words, relative, max/min)
+        for phrase, exp_mode, exp_val in [
+            ("adjust brightness to 50", "set", 50),
+            ("set brightness to 80%", "set", 80),
+            ("brightness fifty", "set", 50),
+            ("i-adjust yung brightness sa 35", "set", 35),
+            ("max brightness", "set", 100),
+            ("min brightness", "set", 10),
+            ("increase brightness", "up", 15),
+            ("increase brightness by 20", "up", 20),
+            ("brightness down", "down", 15),
+            ("dim screen", "down", 15),
+            ("brighter", "up", 15),
+        ]:
+            t = deedee.respond(phrase, strict_keywords=True)
+            self.assertEqual(t.action, "control_brightness", f"Expected brightness for {phrase!r}")
+            self.assertEqual(t.params.get("mode"), exp_mode)
+            if exp_mode == "set":
+                self.assertEqual(t.params.get("level"), exp_val)
+            else:
+                self.assertEqual(t.params.get("delta"), exp_val)
+
+        # 2. Volume voice & Taglish parsing (exact, spoken words, relative, mute/unmute)
+        for phrase, exp_mode, exp_val in [
+            ("adjust volume to 50", "set", 50),
+            ("set volume to 30%", "set", 30),
+            ("volume twenty five", "set", 25),
+            ("volume 0", "set", 0),
+            ("max volume", "set", 100),
+            ("increase volume", "up", 10),
+            ("volume down by 15", "down", 15),
+            ("louder", "up", 10),
+            ("hinaan ang volume", "down", 10),
+            ("mute", "mute", None),
+            ("mute volume", "mute", None),
+            ("unmute", "unmute", None),
+        ]:
+            t = deedee.respond(phrase, strict_keywords=True)
+            self.assertEqual(t.action, "control_volume", f"Expected volume for {phrase!r}")
+            self.assertEqual(t.params.get("mode"), exp_mode)
+            if exp_mode == "set":
+                self.assertEqual(t.params.get("level"), exp_val)
+            elif exp_mode in ("up", "down"):
+                self.assertEqual(t.params.get("delta"), exp_val)
+
+        # "mute mic" MUST remain farewell/stop_conversation (never hijacked by volume mute!)
+        self.assertEqual(deedee.respond("mute mic", strict_keywords=True).action, "stop_conversation")
+
+        # 3. Take SS parsing (including Whisper phonetic twins of "take ss" + Taglish)
+        for ss_phrase in [
+            "take ss",
+            "take a ss",
+            "take s s",
+            "take s.s.",
+            "take excess",
+            "take ass",
+            "take screenshot",
+            "take a screenshot",
+            "screenshot this",
+            "pa-ss",
+            "mag ss",
+            "ss",
+        ]:
+            t = deedee.respond(ss_phrase, strict_keywords=True)
+            self.assertEqual(t.action, "take_screenshot", f"Expected take_screenshot for {ss_phrase!r}")
+
+        # 4. Desktop action execution (100% mocked/offline, never modifies real hardware!)
+        b_res = desk_mod.control_brightness(
+            mode="set",
+            level=50,
+            brightness_backend_fn=lambda m, lvl, d: (True, lvl, f"mock_b={lvl}"),
+        )
+        self.assertTrue(b_res.ok)
+        self.assertIn("50 percent", b_res.summary)
+
+        v_res = desk_mod.control_volume(
+            mode="set",
+            level=45,
+            volume_backend_fn=lambda m, lvl, d: (True, lvl, False, f"mock_v={lvl}"),
+        )
+        self.assertTrue(v_res.ok)
+        self.assertIn("45 percent", v_res.summary)
+
+        v_mute = desk_mod.control_volume(
+            mode="mute",
+            volume_backend_fn=lambda m, lvl, d: (True, 45, True, "mock_muted"),
+        )
+        self.assertTrue(v_mute.ok)
+        self.assertIn("muted", v_mute.summary.lower())
+
+        # 5. take_screenshot saves real PNG to temp dir + controller uploads photo to Telegram!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake_png = screen_mod.encode_bgra_to_png(bytes([40, 80, 120, 255] * 4), width=2, height=2)
+            fake_cap = screen_mod.ActiveWindowCapture(
+                frame=screen_mod.CapturedFrame(png_bytes=fake_png, width=2, height=2, source_width=2, source_height=2),
+                window_title="KABOOM - Antigravity IDE",
+                is_full_screen=False,
+                clipboard_copied=True,
+            )
+            ss_res = desk_mod.take_screenshot(
+                save_dir=tmp_dir,
+                copy_to_clipboard=False,
+                capture_fn=lambda: fake_cap,
+            )
+            self.assertTrue(ss_res.ok)
+            saved_file = Path(ss_res.resolved_path)
+            self.assertTrue(saved_file.is_file())
+            self.assertTrue(saved_file.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertIn("Antigravity IDE", saved_file.name)
+            self.assertIn("copied to clipboard", ss_res.summary.lower())
+
+            # Full controller HUD speak-first roundtrip for brightness, volume, and take ss
+            uploaded_photos: list[dict[str, Any]] = []
+
+            class _PhotoTg(_DummyTg):
+                def send_photo(self, chat_id: int, photo_bytes: bytes, caption: str = "", reply_markup: Any = None) -> int:
+                    uploaded_photos.append({"chat_id": chat_id, "bytes": photo_bytes, "caption": caption})
+                    return 99
+
+            cfg = cfg_mod.RemoteConfig(
+                bot_token="123456789:AAFakeTokenForPCControlTest123456",
+                authorized_user_id=900001,
+                authorized_chat_id=900001,
+                voice_assistant_name="DeeDee",
+                owner_name="Eron",
+            )
+            logger = logging.getLogger("kaboom.test.pccontrol")
+            logger.handlers.clear()
+            logger.addHandler(logging.NullHandler())
+
+            b_calls: list[dict[str, Any]] = []
+            v_calls: list[dict[str, Any]] = []
+            ctrl = ctrl_mod.KaboomRemoteController(
+                config=cfg,
+                client=_PhotoTg(),  # type: ignore[arg-type]
+                logger=logger,
+                snapshot_path=tmp_dir / "snap.json",
+                log_dir=tmp_dir,
+                use_global_escape=False,
+                hostname="TEST-PC",
+                control_brightness_fn=lambda **kw: (b_calls.append(kw), desk_mod.DesktopActionResult(ok=True, summary="Done! Screen brightness is now at 50 percent."))[1],
+                control_volume_fn=lambda **kw: (v_calls.append(kw), desk_mod.DesktopActionResult(ok=True, summary="Done! Volume is now at 40 percent."))[1],
+                take_screenshot_fn=lambda: ss_res,
+                foreground_ctx_fn=lambda: desk_mod.ForegroundContext(branch="desktop", sub_branch="none"),
+            )
+
+            rb = ctrl.handle_hud_command("adjust brightness to 50", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(rb["action"], "control_brightness")
+            rb_done = ctrl.execute_pending_hud_action(rb["pending_action_id"])
+            self.assertTrue(rb_done["ok"])
+            self.assertEqual(b_calls[-1]["level"], 50)
+
+            rv = ctrl.handle_hud_command("adjust volume to 40", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(rv["action"], "control_volume")
+            rv_done = ctrl.execute_pending_hud_action(rv["pending_action_id"])
+            self.assertTrue(rv_done["ok"])
+            self.assertEqual(v_calls[-1]["level"], 40)
+
+            rs = ctrl.handle_hud_command("take ss", from_voice=True, defer_execution=True, strict_keywords=True)
+            self.assertEqual(rs["action"], "take_screenshot")
+            rs_done = ctrl.execute_pending_hud_action(rs["pending_action_id"])
+            self.assertTrue(rs_done["ok"])
+            self.assertEqual(len(uploaded_photos), 1)
+            self.assertIn("Screenshot saved:", uploaded_photos[0]["caption"])
+
 
 if __name__ == "__main__":
     unittest.main()

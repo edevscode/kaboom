@@ -45,6 +45,9 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "browser_incognito",
         "media_control",
         "spotify_control",
+        "control_brightness",
+        "control_volume",
+        "take_screenshot",
         "smart_close",
         "window_state",
         "open_project",
@@ -355,6 +358,193 @@ _SPOTIFY_PLAY_SONG_BY_ARTIST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# PC Hardware Controls: Brightness, Volume, and Take SS (current open window screenshot)
+_PERCENT_WORD_UNITS: dict[str, int] = {
+    "zero": 0, "oh": 0,
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "sampu": 10, "dalawampu": 20, "tatlumpu": 30, "apatnapu": 40,
+    "limampu": 50, "animnapu": 60, "pitumpu": 70, "walumpu": 80, "siyamnapu": 90,
+}
+_PERCENT_WORD_TENS: dict[str, int] = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fourty": 40,
+    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+
+def _parse_percent_number(text: str) -> Optional[int]:
+    """Extract an integer percentage (0-100) from digits or spoken English/Tagalog words."""
+    s = (text or "").lower().strip()
+    if not s:
+        return None
+    m_dig = re.search(r"\b(\d{1,3})\s*(?:%|percent)?\b", s)
+    if m_dig:
+        val = int(m_dig.group(1))
+        if 0 <= val <= 100:
+            return val
+    if re.search(r"\b(?:one\s+hundred|a\s+hundred|hundred|isang\s+daan)\b", s):
+        return 100
+    if re.search(r"\bhalf\b", s):
+        return 50
+    toks = re.findall(r"[a-z]+", s)
+    for idx, tok in enumerate(toks):
+        if tok in _PERCENT_WORD_TENS:
+            base = _PERCENT_WORD_TENS[tok]
+            if idx + 1 < len(toks) and toks[idx + 1] in _PERCENT_WORD_UNITS and 1 <= _PERCENT_WORD_UNITS[toks[idx + 1]] <= 9:
+                return min(100, base + _PERCENT_WORD_UNITS[toks[idx + 1]])
+            return base
+        if tok in _PERCENT_WORD_UNITS:
+            return _PERCENT_WORD_UNITS[tok]
+    return None
+
+
+def _extract_relative_delta(text: str, default_delta: int) -> int:
+    m_by = re.search(r"\bby\s+([a-z0-9%\-\s]{1,20})", text, re.IGNORECASE)
+    if m_by:
+        val = _parse_percent_number(m_by.group(1))
+        if val is not None and 1 <= val <= 100:
+            return val
+    return default_delta
+
+
+_BRIGHTER_STANDALONE_RE = re.compile(
+    r"^(?:(?:can\s+you|please|paki)[\s,]+)?(?:make\s+(?:the\s+|my\s+)?(?:screen|display|it)\s+)?brighter(?:[\s,]+by\s+\d+%?)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_DIMMER_STANDALONE_RE = re.compile(
+    r"^(?:(?:can\s+you|please|paki)[\s,]+)?(?:(?:make\s+(?:the\s+|my\s+)?(?:screen|display|it)\s+)?dimmer|dim\s+(?:the\s+|my\s+)?(?:screen|display))(?:[\s,]+by\s+\d+%?)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_BRIGHTNESS_WORD_RE = re.compile(
+    r"\bbright(?:ness|nes)\b|\b(?:adjust|set|change|make|lower|raise|increase|decrease)\b.*\bbrightest\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_brightness_command(clean_body: str) -> Optional[dict[str, Any]]:
+    """Parse English/Taglish brightness commands into `{mode, level?, delta?}`."""
+    s = (clean_body or "").strip()
+    if not s:
+        return None
+    if _BRIGHTER_STANDALONE_RE.match(s):
+        return {"mode": "up", "delta": _extract_relative_delta(s, 15)}
+    if _DIMMER_STANDALONE_RE.match(s):
+        return {"mode": "down", "delta": _extract_relative_delta(s, 15)}
+    if not _BRIGHTNESS_WORD_RE.search(s):
+        return None
+
+    low = s.lower()
+    if re.search(r"\b(?:max|maximum|full|highest)\b", low):
+        return {"mode": "set", "level": 100}
+    if re.search(r"\b(?:min|minimum|lowest)\b", low):
+        return {"mode": "set", "level": 10}
+    if re.search(r"\b(?:increase|raise|turn\s+up|up|higher|brighter|lakasan|taasan|dagdag)\b", low):
+        if re.search(r"\b(?:to|sa)\s+(?:\d{1,3}|[a-z]+)\b", low) and not re.search(r"\bby\b", low):
+            lvl = _parse_percent_number(re.sub(r"^.*\b(?:to|sa)\b", "", low))
+            if lvl is not None:
+                return {"mode": "set", "level": lvl}
+        return {"mode": "up", "delta": _extract_relative_delta(low, 15)}
+    if re.search(r"\b(?:decrease|lower|turn\s+down|down|dim|dimmer|hinaan|babaan|bawas)\b", low):
+        if re.search(r"\b(?:to|sa)\s+(?:\d{1,3}|[a-z]+)\b", low) and not re.search(r"\bby\b", low):
+            lvl = _parse_percent_number(re.sub(r"^.*\b(?:to|sa)\b", "", low))
+            if lvl is not None:
+                return {"mode": "set", "level": lvl}
+        return {"mode": "down", "delta": _extract_relative_delta(low, 15)}
+    lvl = _parse_percent_number(low)
+    if lvl is not None:
+        return {"mode": "set", "level": lvl}
+    if re.search(r"\b(?:what(?:'s|\s+is)|check|current|ano)\b", low):
+        return {"mode": "get"}
+    return None
+
+
+_MUTE_STANDALONE_RE = re.compile(
+    r"^(?:(?:can\s+you|please|pls|paki)[\s,]+)?(?:i[\-\s]?)?mute"
+    r"(?:[\s,]+(?:the|my|yung|ang))?"
+    r"(?:[\s,]+(?:volume|audio|sound|pc|laptop|computer|speaker|speakers|system))?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_UNMUTE_STANDALONE_RE = re.compile(
+    r"^(?:(?:can\s+you|please|pls|paki)[\s,]+)?(?:i[\-\s]?)?un[\-\s]?mute"
+    r"(?:[\s,]+(?:the|my|yung|ang))?"
+    r"(?:[\s,]+(?:volume|audio|sound|pc|laptop|computer|speaker|speakers|system))?"
+    r"(?:[\s,]+(?:now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_LOUDER_STANDALONE_RE = re.compile(
+    r"^(?:(?:can\s+you|please|paki)[\s,]+)?(?:(?:make\s+it|turn\s+it)\s+)?(?:louder|turn\s+it\s+up)(?:[\s,]+by\s+\d+%?)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_QUIETER_STANDALONE_RE = re.compile(
+    r"^(?:(?:can\s+you|please|paki)[\s,]+)?(?:(?:make\s+it|turn\s+it)\s+)?(?:quieter|softer|turn\s+it\s+down)(?:[\s,]+by\s+\d+%?)?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+_VOLUME_WORD_RE = re.compile(
+    r"\b(?:volume|vol|audio|sound|speaker|speakers)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_volume_command(clean_body: str) -> Optional[dict[str, Any]]:
+    """Parse English/Taglish volume & mute commands into `{mode, level?, delta?}`."""
+    s = (clean_body or "").strip()
+    if not s:
+        return None
+    if _UNMUTE_STANDALONE_RE.match(s):
+        return {"mode": "unmute"}
+    if _MUTE_STANDALONE_RE.match(s):
+        return {"mode": "mute"}
+    if _LOUDER_STANDALONE_RE.match(s):
+        return {"mode": "up", "delta": _extract_relative_delta(s, 10)}
+    if _QUIETER_STANDALONE_RE.match(s):
+        return {"mode": "down", "delta": _extract_relative_delta(s, 10)}
+    if not _VOLUME_WORD_RE.search(s):
+        return None
+
+    low = s.lower()
+    if re.search(r"\bun[\-\s]?mute\b", low):
+        return {"mode": "unmute"}
+    if re.search(r"\bmute\b", low):
+        return {"mode": "mute"}
+    if re.search(r"\b(?:max|maximum|full|highest)\b", low):
+        return {"mode": "set", "level": 100}
+    if re.search(r"\b(?:min|minimum|lowest)\b", low):
+        return {"mode": "set", "level": 0}
+    if re.search(r"\b(?:increase|raise|turn\s+up|up|higher|louder|lakasan|taasan|dagdag)\b", low):
+        if re.search(r"\b(?:to|sa)\s+(?:\d{1,3}|[a-z]+)\b", low) and not re.search(r"\bby\b", low):
+            lvl = _parse_percent_number(re.sub(r"^.*\b(?:to|sa)\b", "", low))
+            if lvl is not None:
+                return {"mode": "set", "level": lvl}
+        return {"mode": "up", "delta": _extract_relative_delta(low, 10)}
+    if re.search(r"\b(?:decrease|lower|turn\s+down|down|quieter|softer|hinaan|babaan|bawas)\b", low):
+        if re.search(r"\b(?:to|sa)\s+(?:\d{1,3}|[a-z]+)\b", low) and not re.search(r"\bby\b", low):
+            lvl = _parse_percent_number(re.sub(r"^.*\b(?:to|sa)\b", "", low))
+            if lvl is not None:
+                return {"mode": "set", "level": lvl}
+        return {"mode": "down", "delta": _extract_relative_delta(low, 10)}
+    lvl = _parse_percent_number(low)
+    if lvl is not None:
+        return {"mode": "set", "level": lvl}
+    if re.search(r"\b(?:what(?:'s|\s+is)|check|current|ano)\b", low):
+        return {"mode": "get"}
+    return None
+
+
+_TAKE_SS_RE = re.compile(
+    r"^(?:(?:can\s+you|could\s+you|please|pls|paki|pakisuyo)[\s,]+)?"
+    r"(?:"
+    r"(?:take|takes|grab|capture|get|do|kumuha\s+ng|kuha\s+ng)[\s,]+(?:a[\s,]+|an[\s,]+|the[\s,]+|this[\s,]+)?"
+    r"(?:ss|s[\s.,\-]+s|s\.s\.?|screenshot|screen[\s\-]+shot|excess|asset|ass|ess)"
+    r"|(?:pa[\s\-]?|mag[\s\-]?)?(?:ss|screenshot|screen[\s\-]+shot)(?:[\s,]+(?:this|window|current[\s,]+window|the[\s,]+window|the[\s,]+screen|ito|na|mo|please|pls))?"
+    r"|(?:capture|snap)[\s,]+(?:this|the|current|active)[\s,]+(?:window|app)"
+    r")(?:[\s,]+(?:of[\s,]+(?:this|the|current|active)[\s,]+(?:window|screen|app)|now|please|pls|na))?[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+
 # Two-turn interactive folder request inside Antigravity ("open folder" -> "What is the name of the folder?")
 _ASK_FOLDER_RE = re.compile(
     r"^(?:(?:can\s+you|could\s+you|please|paki)[\s,]+)?"
@@ -478,6 +668,18 @@ _FUZZY_SAFE_COMMANDS: tuple[tuple[str, str, dict[str, Any]], ...] = (
     ("close current window", "close_window", {"app": ""}),
     ("maximize window", "window_state", {"state": "maximize", "target": ""}),
     ("minimize window", "window_state", {"state": "minimize", "target": ""}),
+    ("take screenshot", "take_screenshot", {}),
+    ("take a screenshot", "take_screenshot", {}),
+    ("increase brightness", "control_brightness", {"mode": "up", "delta": 15}),
+    ("decrease brightness", "control_brightness", {"mode": "down", "delta": 15}),
+    ("brightness up", "control_brightness", {"mode": "up", "delta": 15}),
+    ("brightness down", "control_brightness", {"mode": "down", "delta": 15}),
+    ("increase volume", "control_volume", {"mode": "up", "delta": 10}),
+    ("decrease volume", "control_volume", {"mode": "down", "delta": 10}),
+    ("volume up", "control_volume", {"mode": "up", "delta": 10}),
+    ("volume down", "control_volume", {"mode": "down", "delta": 10}),
+    ("mute volume", "control_volume", {"mode": "mute"}),
+    ("unmute volume", "control_volume", {"mode": "unmute"}),
     ("open antigravity", "open_app", {"app": "antigravity", "new_window": True}),
     ("open chrome", "open_app", {"app": "chrome", "new_window": True}),
     ("open edge", "open_app", {"app": "edge", "new_window": True}),
@@ -1554,6 +1756,62 @@ class DeeDeeAssistant:
                 awake=not strict_keywords,
             )
 
+        #    4c-1b. PC Hardware Controls: Brightness, Volume, and Take SS (current open window screenshot)
+        if _TAKE_SS_RE.match(clean_body):
+            reply = f"Okay{who}, taking a screenshot of the current window now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="take_screenshot",
+                params={},
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        bright_cmd = _parse_brightness_command(clean_body)
+        if bright_cmd is not None:
+            b_mode = bright_cmd.get("mode", "set")
+            if b_mode == "set":
+                reply = f"Okay{who}, setting brightness to {bright_cmd['level']} percent now."
+            elif b_mode == "up":
+                reply = f"Okay{who}, increasing screen brightness now."
+            elif b_mode == "down":
+                reply = f"Okay{who}, lowering screen brightness now."
+            else:
+                reply = f"Okay{who}, checking screen brightness now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="control_brightness",
+                params=bright_cmd,
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
+        vol_cmd = _parse_volume_command(clean_body)
+        if vol_cmd is not None:
+            v_mode = vol_cmd.get("mode", "set")
+            if v_mode == "set":
+                reply = f"Okay{who}, setting volume to {vol_cmd['level']} percent now."
+            elif v_mode == "up":
+                reply = f"Okay{who}, turning the volume up now."
+            elif v_mode == "down":
+                reply = f"Okay{who}, turning the volume down now."
+            elif v_mode == "mute":
+                reply = f"Okay{who}, muting the volume now."
+            elif v_mode == "unmute":
+                reply = f"Okay{who}, unmuting the volume now."
+            else:
+                reply = f"Okay{who}, checking the volume level now."
+            self._remember(raw, reply)
+            return AssistantTurnResult(
+                spoken_reply=reply,
+                action="control_volume",
+                params=vol_cmd,
+                show_live=visual_mod,
+                awake=not strict_keywords,
+            )
+
         #    4c-2a. Browser inner commands ("new tab", "open new tab", "open incognito")
         if _BROWSER_NEW_TAB_RE.match(clean_body):
             reply = f"Okay{who}, opening a new tab now."
@@ -2079,6 +2337,18 @@ class DeeDeeAssistant:
                     reply = f"Okay{who}, going back to the previous track now."
                 else:
                     reply = f"Okay{who}, playing now."
+            elif f_act == "control_brightness":
+                reply = f"Okay{who}, {'lowering' if f_params.get('mode') == 'down' else 'increasing'} screen brightness now."
+            elif f_act == "control_volume":
+                vm = str(f_params.get("mode") or "up")
+                if vm == "mute":
+                    reply = f"Okay{who}, muting the volume now."
+                elif vm == "unmute":
+                    reply = f"Okay{who}, unmuting the volume now."
+                else:
+                    reply = f"Okay{who}, turning the volume {'down' if vm == 'down' else 'up'} now."
+            elif f_act == "take_screenshot":
+                reply = f"Okay{who}, taking a screenshot of the current window now."
             elif f_act == "wake_up":
                 reply = f"Okay{who}, waking up your workspace and restoring your apps now!"
             elif f_act == "status":
@@ -2173,7 +2443,7 @@ class DeeDeeAssistant:
             f"confirm_pending={confirm_pending}, busy_action={busy_action or 'none'}. "
             "Respond ONLY with a valid JSON object matching this exact schema:\n"
             '{"spoken_reply": "short natural 1-2 sentence spoken response without markdown or emojis", '
-            '"action": "none|open_app|open_website|browser_new_tab|browser_incognito|media_control|spotify_control|smart_close|window_state|open_project|send_ai_prompt|rest_well|restart|confirm|cancel|wake_up|'
+            '"action": "none|open_app|open_website|browser_new_tab|browser_incognito|media_control|spotify_control|control_brightness|control_volume|take_screenshot|smart_close|window_state|open_project|send_ai_prompt|rest_well|restart|confirm|cancel|wake_up|'
             'dry_run_rest_well|dry_run_restart|dry_run_wake_up|status|live_screen|screenshot|visual_monitor_on|'
             'visual_monitor_off|stop_conversation", '
             '"params": {"app": "", "project": "", "prompt": "", "query": "", "action": "", "new_window": true}, '

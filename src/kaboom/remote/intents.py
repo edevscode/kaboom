@@ -271,7 +271,8 @@ _LIVE_SCREEN_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _SCREENSHOT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(screen\s*shot|snap\s*screen|capture\s+screen)\b"),
+    re.compile(r"\b(?:snap\s*screen|capture\s+screen)\b"),
+    re.compile(r"^(?:screen\s*shot)$"),
     re.compile(r"\b(show|check|see|view)\b.*\b(screen|desktop|monitor)\b"),
     re.compile(r"\b(patingin|silip|silipin|pakita|ipakita|tingin)\b.*\b(screen|desktop|monitor)\b"),
     re.compile(r"\b(what'?s\s+on\s+(?:my\s+)?screen|ano(?:ng)?\s+nasa\s+screen|patingin\s+nga)\b"),
@@ -301,11 +302,12 @@ class RuleBasedIntentParser:
             f"{self.assistant_name}, Antigravity, Chrome, VS Code, UiPath, Workbench, Notepad, Word, "
             "Settings, YouTube, Spotify, LANY, NIKI, new tab, switch tab, next tab, previous tab, "
             "switch window, incognito, open folder, chat panel, type this prompt, maximize, minimize, "
-            "close, play, pause, liked songs, Wake Up, Rest Well, Restart"
+            "close, play, pause, liked songs, adjust brightness, adjust volume, mute, unmute, "
+            "take SS, take screenshot, Wake Up, Rest Well, Restart"
         )
         if extra_folder_names:
             extras: list[str] = []
-            budget = 360 - len(base)
+            budget = 430 - len(base)
             for name in extra_folder_names:
                 clean = (name or "").strip()
                 if not clean or clean.lower() in ("app", "apps", "open", "new"):

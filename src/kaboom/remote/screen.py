@@ -577,3 +577,290 @@ def capture_screen_jpeg(
         if mem_dc:
             _gdi32.DeleteDC(mem_dc)
         _user32.ReleaseDC(0, screen_dc)
+
+
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_CF_DIB = 8
+_GMEM_MOVEABLE = 0x0002
+_SHELL_DESKTOP_CLASSES = frozenset(
+    {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+)
+
+
+@dataclass(frozen=True)
+class ActiveWindowCapture:
+    """Native-resolution capture of the currently focused window (or full screen fallback)."""
+
+    frame: CapturedFrame
+    window_title: str = ""
+    is_full_screen: bool = False
+    clipboard_copied: bool = False
+
+
+def copy_bgra_to_clipboard(bgra_bytes: bytes, width: int, height: int) -> bool:
+    """Copy a top-down 32-bit BGRA image to the Windows Clipboard as standard bottom-up CF_DIB."""
+    if width <= 0 or height <= 0:
+        return False
+    expected = width * height * 4
+    if len(bgra_bytes) < expected:
+        return False
+
+    # Flip rows to bottom-up DIB so every Windows app pastes right-side-up cleanly
+    row_bytes = width * 4
+    flipped = bytearray(expected)
+    src_mv = memoryview(bgra_bytes)[:expected]
+    dst_mv = memoryview(flipped)
+    for y in range(height):
+        src_row = (height - 1 - y) * row_bytes
+        dst_row = y * row_bytes
+        dst_mv[dst_row : dst_row + row_bytes] = src_mv[src_row : src_row + row_bytes]
+
+    hdr = BITMAPINFOHEADER()
+    hdr.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    hdr.biWidth = width
+    hdr.biHeight = height  # Positive = standard bottom-up DIB for clipboard
+    hdr.biPlanes = 1
+    hdr.biBitCount = 32
+    hdr.biCompression = BI_RGB
+    hdr.biSizeImage = expected
+
+    dib_payload = bytes(hdr) + bytes(flipped)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+    _user32.OpenClipboard.argtypes = [wintypes.HWND]
+    _user32.OpenClipboard.restype = wintypes.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = wintypes.BOOL
+    _user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    _user32.SetClipboardData.restype = wintypes.HANDLE
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wintypes.BOOL
+
+    opened = False
+    for _ in range(5):
+        if _user32.OpenClipboard(0):
+            opened = True
+            break
+        threading.Event().wait(0.03)
+    if not opened:
+        return False
+
+    hmem = 0
+    try:
+        _user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(dib_payload))
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, dib_payload, len(dib_payload))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not _user32.SetClipboardData(_CF_DIB, hmem):
+            return False
+        # Clipboard now owns hmem; do NOT free it
+        hmem = 0
+        return True
+    except Exception:
+        return False
+    finally:
+        if hmem:
+            kernel32.GlobalFree(hmem)
+        _user32.CloseClipboard()
+
+
+def _get_foreground_window_rect_and_title() -> tuple[Optional[tuple[int, int, int, int]], str]:
+    """Return `(left, top, right, bottom), title` for the active user window, or `(None, '')`."""
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = wintypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = wintypes.c_int
+
+    hwnd = int(_user32.GetForegroundWindow() or 0)
+    if not hwnd or not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
+        return None, ""
+
+    cls_buf = ctypes.create_unicode_buffer(256)
+    cls_len = _user32.GetClassNameW(hwnd, cls_buf, 256)
+    cls_name = cls_buf.value[:cls_len] if cls_len > 0 else ""
+    if cls_name in _SHELL_DESKTOP_CLASSES:
+        return None, ""
+
+    title = ""
+    tlen = _user32.GetWindowTextLengthW(hwnd)
+    if tlen > 0:
+        tbuf = ctypes.create_unicode_buffer(tlen + 1)
+        _user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+        title = tbuf.value.strip()
+
+    rect = wintypes.RECT()
+    got_rect = False
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        hr = dwmapi.DwmGetWindowAttribute(
+            hwnd,
+            _DWMWA_EXTENDED_FRAME_BOUNDS,
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        got_rect = hr == 0
+    except Exception:
+        got_rect = False
+
+    if not got_rect:
+        got_rect = bool(_user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+
+    if not got_rect or rect.right <= rect.left or rect.bottom <= rect.top:
+        return None, title
+    return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)), title
+
+
+def capture_active_window_png(
+    copy_to_clipboard: bool = True,
+    compression_level: int = 6,
+) -> ActiveWindowCapture:
+    """Capture the currently focused open window (clamped cleanly to screen) as sharp PNG.
+
+    Falls back cleanly to full primary desktop when Desktop/Taskbar is focused.
+    """
+    _ensure_dpi_aware()
+    screen_dc = _user32.GetDC(0)
+    if not screen_dc:
+        raise ScreenCaptureError("Could not acquire Windows screen DC.")
+
+    mem_dc: Optional[int] = None
+    hbitmap: Optional[int] = None
+    old_obj: Optional[int] = None
+    try:
+        phys_w = int(_gdi32.GetDeviceCaps(screen_dc, DESKTOPHORZRES))
+        phys_h = int(_gdi32.GetDeviceCaps(screen_dc, DESKTOPVERTRES))
+        virt_x = int(_user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+        virt_y = int(_user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+        virt_w = max(phys_w, int(_user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)))
+        virt_h = max(phys_h, int(_user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)))
+        if virt_w <= 0 or virt_h <= 0:
+            raise ScreenCaptureError("Desktop reported zero dimensions.")
+
+        win_rect, win_title = _get_foreground_window_rect_and_title()
+        is_full_screen = False
+        if win_rect is not None:
+            left = max(virt_x, win_rect[0])
+            top = max(virt_y, win_rect[1])
+            right = min(virt_x + virt_w, win_rect[2])
+            bottom = min(virt_y + virt_h, win_rect[3])
+            cap_w = right - left
+            cap_h = bottom - top
+            if cap_w < 64 or cap_h < 64:
+                win_rect = None
+        if win_rect is None:
+            left, top = 0, 0
+            cap_w = max(phys_w, int(_user32.GetSystemMetrics(SM_CXSCREEN)))
+            cap_h = max(phys_h, int(_user32.GetSystemMetrics(SM_CYSCREEN)))
+            is_full_screen = True
+
+        mem_dc = _gdi32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            raise ScreenCaptureError("CreateCompatibleDC failed.")
+        hbitmap = _gdi32.CreateCompatibleBitmap(screen_dc, cap_w, cap_h)
+        if not hbitmap:
+            raise ScreenCaptureError("CreateCompatibleBitmap failed.")
+        old_obj = _gdi32.SelectObject(mem_dc, hbitmap)
+        if not old_obj:
+            raise ScreenCaptureError("SelectObject failed.")
+
+        ok = _gdi32.StretchBlt(
+            mem_dc,
+            0,
+            0,
+            cap_w,
+            cap_h,
+            screen_dc,
+            left,
+            top,
+            cap_w,
+            cap_h,
+            SRCCOPY | CAPTUREBLT,
+        )
+        if not ok:
+            raise ScreenLockedError("Screen capture blocked (Windows may be locked or on a secure desktop).")
+
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = cap_w
+        bmi.bmiHeader.biHeight = -cap_h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = BI_RGB
+
+        buf_size = cap_w * cap_h * 4
+        pixel_buf = (ctypes.c_ubyte * buf_size)()
+        lines = _gdi32.GetDIBits(
+            mem_dc,
+            hbitmap,
+            0,
+            cap_h,
+            ctypes.byref(pixel_buf),
+            ctypes.byref(bmi),
+            DIB_RGB_COLORS,
+        )
+        if lines <= 0:
+            raise ScreenCaptureError("GetDIBits failed to read window pixels.")
+
+        raw_bgra = bytes(pixel_buf)
+        if _is_frame_all_black(raw_bgra):
+            raise ScreenLockedError("Screen appears locked or asleep (captured frame is blank).")
+
+        copied = copy_bgra_to_clipboard(raw_bgra, cap_w, cap_h) if copy_to_clipboard else False
+        png_bytes = encode_bgra_to_png(raw_bgra, width=cap_w, height=cap_h, compression_level=compression_level)
+        return ActiveWindowCapture(
+            frame=CapturedFrame(
+                png_bytes=png_bytes,
+                width=cap_w,
+                height=cap_h,
+                source_width=cap_w,
+                source_height=cap_h,
+                content_type="image/png",
+            ),
+            window_title=win_title,
+            is_full_screen=is_full_screen,
+            clipboard_copied=copied,
+        )
+    finally:
+        if mem_dc and old_obj:
+            _gdi32.SelectObject(mem_dc, old_obj)
+        if hbitmap:
+            _gdi32.DeleteObject(hbitmap)
+        if mem_dc:
+            _gdi32.DeleteDC(mem_dc)
+        _user32.ReleaseDC(0, screen_dc)

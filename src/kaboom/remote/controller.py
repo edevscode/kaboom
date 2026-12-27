@@ -27,7 +27,9 @@ from kaboom.remote.desktop_actions import (
     browser_new_tab,
     close_current_tab,
     close_current_window,
+    control_brightness,
     control_media,
+    control_volume,
     control_window_state,
     get_foreground_hierarchy_context,
     list_available_project_folder_names,
@@ -41,6 +43,7 @@ from kaboom.remote.desktop_actions import (
     spotify_play_song_by_artist,
     switch_tab,
     switch_window,
+    take_screenshot,
 )
 from kaboom.remote.intents import IntentParser, RuleBasedIntentParser
 from kaboom.remote.screen import (
@@ -243,6 +246,9 @@ class KaboomRemoteController:
         browser_new_tab_fn: Optional[Callable[..., DesktopActionResult]] = None,
         browser_incognito_fn: Optional[Callable[..., DesktopActionResult]] = None,
         control_media_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        control_brightness_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        control_volume_fn: Optional[Callable[..., DesktopActionResult]] = None,
+        take_screenshot_fn: Optional[Callable[..., DesktopActionResult]] = None,
         spotify_liked_fn: Optional[Callable[..., DesktopActionResult]] = None,
         spotify_song_fn: Optional[Callable[..., DesktopActionResult]] = None,
         smart_close_fn: Optional[Callable[..., DesktopActionResult]] = None,
@@ -291,6 +297,9 @@ class KaboomRemoteController:
         self._browser_new_tab_fn: Callable[..., DesktopActionResult] = browser_new_tab_fn or browser_new_tab
         self._browser_incognito_fn: Callable[..., DesktopActionResult] = browser_incognito_fn or browser_incognito
         self._control_media_fn: Callable[..., DesktopActionResult] = control_media_fn or control_media
+        self._control_brightness_fn: Callable[..., DesktopActionResult] = control_brightness_fn or control_brightness
+        self._control_volume_fn: Callable[..., DesktopActionResult] = control_volume_fn or control_volume
+        self._take_screenshot_fn: Callable[..., DesktopActionResult] = take_screenshot_fn or take_screenshot
         self._spotify_liked_fn: Callable[..., DesktopActionResult] = spotify_liked_fn or spotify_play_liked_songs
         self._spotify_song_fn: Callable[..., DesktopActionResult] = spotify_song_fn or spotify_play_song_by_artist
         self._smart_close_fn: Callable[..., DesktopActionResult] = smart_close_fn or smart_close_active
@@ -816,6 +825,59 @@ class KaboomRemoteController:
             )
             return res
 
+        if action == "control_brightness":
+            b_mode = str(params.get("mode") or "set").strip().lower()
+            b_level = params.get("level")
+            b_delta = int(params.get("delta") or 15)
+            res = self._control_brightness_fn(mode=b_mode, level=b_level, delta=b_delta)
+            self.logger.info(
+                "HUD desktop action control_brightness: ok=%s, mode=%s, level=%s, detail=%s, summary=%s",
+                res.ok,
+                b_mode,
+                b_level,
+                res.detail,
+                res.summary,
+            )
+            return res
+
+        if action == "control_volume":
+            v_mode = str(params.get("mode") or "set").strip().lower()
+            v_level = params.get("level")
+            v_delta = int(params.get("delta") or 10)
+            res = self._control_volume_fn(mode=v_mode, level=v_level, delta=v_delta)
+            self.logger.info(
+                "HUD desktop action control_volume: ok=%s, mode=%s, level=%s, detail=%s, summary=%s",
+                res.ok,
+                v_mode,
+                v_level,
+                res.detail,
+                res.summary,
+            )
+            return res
+
+        if action == "take_screenshot":
+            res = self._take_screenshot_fn()
+            self.logger.info(
+                "HUD desktop action take_screenshot: ok=%s, path=%s, detail=%s, summary=%s",
+                res.ok,
+                res.resolved_path,
+                res.detail,
+                res.summary,
+            )
+            if res.ok and res.resolved_path:
+                try:
+                    ss_path = Path(res.resolved_path)
+                    if ss_path.is_file() and hasattr(self.client, "send_photo"):
+                        self.client.send_photo(
+                            chat_id=self.config.authorized_chat_id,
+                            photo_bytes=ss_path.read_bytes(),
+                            caption=f"📸 Screenshot saved: {ss_path.name}",
+                            reply_markup=self._main_keyboard(),
+                        )
+                except Exception as exc:
+                    self.logger.debug("Optional Telegram screenshot upload skipped: %s", exc)
+            return res
+
         if action == "smart_close":
             res = self._smart_close_fn()
             self.logger.info(
@@ -912,6 +974,9 @@ class KaboomRemoteController:
             "browser_incognito",
             "media_control",
             "spotify_control",
+            "control_brightness",
+            "control_volume",
+            "take_screenshot",
         ):
             return res.summary
         if action == "send_ai_prompt":
@@ -1014,6 +1079,9 @@ class KaboomRemoteController:
             "browser_incognito",
             "media_control",
             "spotify_control",
+            "control_brightness",
+            "control_volume",
+            "take_screenshot",
             "smart_close",
             "window_state",
             "open_project",
@@ -1241,6 +1309,9 @@ class KaboomRemoteController:
             "browser_incognito",
             "media_control",
             "spotify_control",
+            "control_brightness",
+            "control_volume",
+            "take_screenshot",
             "smart_close",
             "window_state",
             "open_project",
@@ -2608,6 +2679,9 @@ class KaboomRemoteController:
             "browser_incognito",
             "media_control",
             "spotify_control",
+            "control_brightness",
+            "control_volume",
+            "take_screenshot",
             "smart_close",
             "window_state",
             "open_project",
