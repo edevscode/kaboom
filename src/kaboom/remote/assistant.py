@@ -47,6 +47,8 @@ ALLOWED_ASSISTANT_ACTIONS: frozenset[str] = frozenset(
         "spotify_control",
         "control_brightness",
         "control_volume",
+        "await_brightness",
+        "await_volume",
         "take_screenshot",
         "smart_close",
         "window_state",
@@ -112,6 +114,8 @@ class ConversationMemory:
     last_project_path: str = ""
     chat_panel_open: bool = False
     awaiting_folder_until: float = 0.0
+    awaiting_level_kind: str = ""  # "" | "brightness" | "volume"
+    awaiting_level_until: float = 0.0
     prompt_stage: str = "idle"  # "idle" | "collecting" | "confirming"
     prompt_chunks: list[str] = field(default_factory=list)
     turns: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=20))
@@ -361,7 +365,7 @@ _SPOTIFY_PLAY_SONG_BY_ARTIST_RE = re.compile(
 # PC Hardware Controls: Brightness, Volume, and Take SS (current open window screenshot)
 _PERCENT_WORD_UNITS: dict[str, int] = {
     "zero": 0, "oh": 0,
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "one": 1, "two": 2, "three": 3, "four": 4, "por": 4, "five": 5, "fibe": 5, "pibe": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
     "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
     "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
@@ -369,13 +373,27 @@ _PERCENT_WORD_UNITS: dict[str, int] = {
     "limampu": 50, "animnapu": 60, "pitumpu": 70, "walumpu": 80, "siyamnapu": 90,
 }
 _PERCENT_WORD_TENS: dict[str, int] = {
-    "twenty": 20, "thirty": 30, "forty": 40, "fourty": 40,
-    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+    "twenty": 20, "twenti": 20,
+    "thirty": 30, "terty": 30, "tirty": 30,
+    "forty": 40, "fourty": 40, "porty": 40, "porti": 40,
+    "fifty": 50, "fifti": 50, "pipty": 50, "pipti": 50, "pepti": 50, "pipt": 50, "pept": 50,
+    "sixty": 60, "siksti": 60,
+    "seventy": 70, "sebenti": 70, "sibenti": 70,
+    "eighty": 80, "eyti": 80,
+    "ninety": 90, "naynti": 90,
 }
+_PERCENT_PHONETIC_PHRASES: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"\b(?:pip[\s\-]+t|pip[\s\-]+ti|pip[\s\-]+tea|fifth[\s\-]+t|pep[\s\-]+t|fip[\s\-]+t)\b", re.IGNORECASE), 50),
+    (re.compile(r"\b(?:for[\s\-]+tea|four[\s\-]+tea|our[\s\-]+team|for[\s\-]+team|four[\s\-]+team|por[\s\-]+ti)\b", re.IGNORECASE), 40),
+    (re.compile(r"\b(?:eight[\s\-]+tea|ate[\s\-]+tea)\b", re.IGNORECASE), 80),
+    (re.compile(r"\b(?:nine[\s\-]+tea)\b", re.IGNORECASE), 90),
+    (re.compile(r"\b(?:six[\s\-]+tea)\b", re.IGNORECASE), 60),
+    (re.compile(r"\b(?:seven[\s\-]+tea)\b", re.IGNORECASE), 70),
+)
 
 
 def _parse_percent_number(text: str) -> Optional[int]:
-    """Extract an integer percentage (0-100) from digits or spoken English/Tagalog words."""
+    """Extract an integer percentage (0-100) from digits or spoken English/Tagalog/Whisper words."""
     s = (text or "").lower().strip()
     if not s:
         return None
@@ -388,6 +406,9 @@ def _parse_percent_number(text: str) -> Optional[int]:
         return 100
     if re.search(r"\bhalf\b", s):
         return 50
+    for pat, num in _PERCENT_PHONETIC_PHRASES:
+        if pat.search(s):
+            return num
     toks = re.findall(r"[a-z]+", s)
     for idx, tok in enumerate(toks):
         if tok in _PERCENT_WORD_TENS:
@@ -457,6 +478,9 @@ def _parse_brightness_command(clean_body: str) -> Optional[dict[str, Any]]:
         return {"mode": "set", "level": lvl}
     if re.search(r"\b(?:what(?:'s|\s+is)|check|current|ano)\b", low):
         return {"mode": "get"}
+    # User said "adjust brightness" / "and just the brightness" / "set brightness" without a number -> ask cleanly!
+    if re.search(r"\b(?:adjust|just|set|change|i[\-\s]?adjust)\b", low):
+        return {"mode": "ask"}
     return None
 
 
@@ -483,9 +507,11 @@ _QUIETER_STANDALONE_RE = re.compile(
     re.IGNORECASE,
 )
 _VOLUME_WORD_RE = re.compile(
-    r"\b(?:volume|vol)\b"
+    r"\b(?:volume|vol|bolyum)\b"
     r"|\b(?:adjust|set|change|increase|decrease|raise|lower|turn\s+(?:up|down)|mute|un[\-\s]?mute|max|min|lakasan|hinaan|taasan|babaan)\b[\s,]+(?:the[\s,]+|my[\s,]+|ang[\s,]+|yung[\s,]+)?(?:audio|sound|speaker|speakers)\b"
-    r"|\b(?:audio|sound)\b[\s,]+(?:up|down|level|to\s+\d|\d{1,3}\b)",
+    r"|\b(?:audio|sound)\b[\s,]+(?:up|down|level|to\s+\d|\d{1,3}\b)"
+    # Real Whisper mishearings of "adjust the volume to <N>" / "turn volume" from live logs ("just in the bottom to pip-t", "turn body")
+    r"|^(?:(?:and[\s,]+)?(?:a[\s,]*)?just|adjust|set|turn)(?:[\s,]+(?:in|the|my|up|down))*\s+(?:bottom|body|ballroom|value)\b",
     re.IGNORECASE,
 )
 
@@ -532,6 +558,9 @@ def _parse_volume_command(clean_body: str) -> Optional[dict[str, Any]]:
         return {"mode": "set", "level": lvl}
     if re.search(r"\b(?:what(?:'s|\s+is)|check|current|ano)\b", low):
         return {"mode": "get"}
+    # User said "adjust volume" / "set volume" / "turn body" without a number -> ask cleanly!
+    if re.search(r"\b(?:adjust|just|set|change|turn|i[\-\s]?adjust)\b", low):
+        return {"mode": "ask"}
     return None
 
 
@@ -1264,6 +1293,12 @@ class DeeDeeAssistant:
             awaiting_folder = self.memory.awaiting_folder_until > now_mono
             if not awaiting_folder and self.memory.awaiting_folder_until > 0.0:
                 self.memory.awaiting_folder_until = 0.0
+            awaiting_level_kind = (
+                self.memory.awaiting_level_kind if self.memory.awaiting_level_until > now_mono else ""
+            )
+            if not awaiting_level_kind and self.memory.awaiting_level_until > 0.0:
+                self.memory.awaiting_level_kind = ""
+                self.memory.awaiting_level_until = 0.0
 
         # Guard against degenerate Whisper repetition-loop hallucinations (e.g. "Google, open Google, open Google...")
         if strict_keywords and p_stage == "idle":
@@ -1514,6 +1549,65 @@ class DeeDeeAssistant:
                 return AssistantTurnResult(spoken_reply=reply, action="await_folder", awake=True)
 
             # Unrelated chatter while awaiting folder name -> stay waiting quietly
+            return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
+
+        # 0D. Active Two-Turn Brightness / Volume Level Prompt ("adjust brightness" -> "What level from 0 to 100?"):
+        if awaiting_level_kind and p_stage == "idle":
+            lvl_txt = (clean_body or raw).strip()
+            if _CANCEL_PROMPT_RE.match(lvl_txt):
+                with self._lock:
+                    self.memory.awaiting_level_kind = ""
+                    self.memory.awaiting_level_until = 0.0
+                reply = f"Okay{who}, cancelled adjusting {awaiting_level_kind}."
+                self._remember(raw, reply)
+                return AssistantTurnResult(spoken_reply=reply, action="none", awake=not strict_keywords)
+
+            low_lvl = lvl_txt.lower()
+            is_vol = awaiting_level_kind == "volume"
+            act_name = "control_volume" if is_vol else "control_brightness"
+            parsed_params: Optional[dict[str, Any]] = None
+            if is_vol and re.search(r"\bun[\-\s]?mute\b", low_lvl):
+                parsed_params = {"mode": "unmute"}
+            elif is_vol and re.search(r"\bmute\b", low_lvl):
+                parsed_params = {"mode": "mute"}
+            elif re.search(r"\b(?:max|maximum|full|highest)\b", low_lvl):
+                parsed_params = {"mode": "set", "level": 100}
+            elif re.search(r"\b(?:min|minimum|lowest)\b", low_lvl):
+                parsed_params = {"mode": "set", "level": 0 if is_vol else 10}
+            elif re.search(r"\b(?:up|higher|increase|raise|louder|brighter|lakasan|taasan)\b", low_lvl):
+                parsed_params = {"mode": "up", "delta": 10 if is_vol else 15}
+            elif re.search(r"\b(?:down|lower|decrease|quieter|dimmer|hinaan|babaan)\b", low_lvl):
+                parsed_params = {"mode": "down", "delta": 10 if is_vol else 15}
+            else:
+                num_val = _parse_percent_number(low_lvl)
+                if num_val is not None:
+                    parsed_params = {"mode": "set", "level": num_val}
+
+            if parsed_params is not None:
+                with self._lock:
+                    self.memory.awaiting_level_kind = ""
+                    self.memory.awaiting_level_until = 0.0
+                pm = parsed_params["mode"]
+                if pm == "set":
+                    reply = f"Okay{who}, setting {awaiting_level_kind} to {parsed_params['level']} percent now."
+                elif pm == "mute":
+                    reply = f"Okay{who}, muting the volume now."
+                elif pm == "unmute":
+                    reply = f"Okay{who}, unmuting the volume now."
+                elif pm == "up":
+                    reply = f"Okay{who}, increasing {awaiting_level_kind} now."
+                else:
+                    reply = f"Okay{who}, lowering {awaiting_level_kind} now."
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action=act_name,
+                    params=parsed_params,
+                    show_live=visual_mod,
+                    awake=not strict_keywords,
+                )
+
+            # Unrelated chatter while waiting for level -> stay waiting quietly
             return AssistantTurnResult(spoken_reply="", action="none", awake=True, ignored=True)
 
         # In Standby require_wake_word mode (when NOT in strict_keywords universal-trigger mode),
@@ -1773,6 +1867,18 @@ class DeeDeeAssistant:
         bright_cmd = _parse_brightness_command(clean_body)
         if bright_cmd is not None:
             b_mode = bright_cmd.get("mode", "set")
+            if b_mode == "ask":
+                with self._lock:
+                    self.memory.awaiting_level_kind = "brightness"
+                    self.memory.awaiting_level_until = time.monotonic() + 25.0
+                reply = f"Okay{who}, what brightness level from 0 to 100?"
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="await_brightness",
+                    show_live=visual_mod,
+                    awake=True,
+                )
             if b_mode == "set":
                 reply = f"Okay{who}, setting brightness to {bright_cmd['level']} percent now."
             elif b_mode == "up":
@@ -1793,6 +1899,18 @@ class DeeDeeAssistant:
         vol_cmd = _parse_volume_command(clean_body)
         if vol_cmd is not None:
             v_mode = vol_cmd.get("mode", "set")
+            if v_mode == "ask":
+                with self._lock:
+                    self.memory.awaiting_level_kind = "volume"
+                    self.memory.awaiting_level_until = time.monotonic() + 25.0
+                reply = f"Okay{who}, what volume level from 0 to 100?"
+                self._remember(raw, reply)
+                return AssistantTurnResult(
+                    spoken_reply=reply,
+                    action="await_volume",
+                    show_live=visual_mod,
+                    awake=True,
+                )
             if v_mode == "set":
                 reply = f"Okay{who}, setting volume to {vol_cmd['level']} percent now."
             elif v_mode == "up":

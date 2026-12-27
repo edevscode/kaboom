@@ -2414,8 +2414,33 @@ class TestDeeDeeConversationalAssistant(unittest.TestCase):
 
         # "mute mic" MUST remain farewell/stop_conversation (never hijacked by volume mute!)
         self.assertEqual(deedee.respond("mute mic", strict_keywords=True).action, "stop_conversation")
-        # Random background chatter containing "up" + "sound" must NOT falsely trigger volume control
+        # Random background chatter containing "up" + "sound" or "bottom" must NOT falsely trigger volume control
         self.assertTrue(deedee.respond("app, screen up. We are sound the f-", strict_keywords=True).ignored)
+        self.assertTrue(deedee.respond("scroll to the bottom of the page please", strict_keywords=True).ignored)
+
+        # Real Whisper Filipino-English mishearings from live remote.log!
+        t_vol_log = deedee.respond("just in the bottom to pip-t", strict_keywords=True)
+        self.assertEqual(t_vol_log.action, "control_volume")
+        self.assertEqual(t_vol_log.params.get("mode"), "set")
+        self.assertEqual(t_vol_log.params.get("level"), 50)
+
+        t_br_log = deedee.respond("and just the brightness of our team.", strict_keywords=True)
+        self.assertEqual(t_br_log.action, "control_brightness")
+        self.assertEqual(t_br_log.params.get("mode"), "set")
+        self.assertEqual(t_br_log.params.get("level"), 40)
+
+        # 2-turn interactive "adjust brightness" / "adjust volume" when no number was heard yet!
+        t_ask_b = deedee.respond("and just the brightness.", strict_keywords=True)
+        self.assertEqual(t_ask_b.action, "await_brightness")
+        t_ans_b = deedee.respond("pip-t", strict_keywords=True)
+        self.assertEqual(t_ans_b.action, "control_brightness")
+        self.assertEqual(t_ans_b.params.get("level"), 50)
+
+        t_ask_v = deedee.respond("turn body,", strict_keywords=True)
+        self.assertEqual(t_ask_v.action, "await_volume")
+        t_ans_v = deedee.respond("60", strict_keywords=True)
+        self.assertEqual(t_ans_v.action, "control_volume")
+        self.assertEqual(t_ans_v.params.get("level"), 60)
 
         # 3. Take SS parsing (including Whisper phonetic twins of "take ss" + Taglish)
         for ss_phrase in [

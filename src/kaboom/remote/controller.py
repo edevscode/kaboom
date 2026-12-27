@@ -1297,8 +1297,17 @@ class KaboomRemoteController:
                 "status": self.get_hud_status_dict(),
             }
 
-        # Pure conversation / greeting / prompt & folder collection / standby
-        if action in ("none", "stop_conversation", "await_prompt", "await_folder", "prompt_append", "prompt_confirm"):
+        # Pure conversation / greeting / prompt, folder & level collection / standby
+        if action in (
+            "none",
+            "stop_conversation",
+            "await_prompt",
+            "await_folder",
+            "await_brightness",
+            "await_volume",
+            "prompt_append",
+            "prompt_confirm",
+        ):
             return _finish(f"{prefix}{spoken}", spoken_text=spoken)
 
         # Program Assistant Actions (One Task At A Time)

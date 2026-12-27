@@ -302,12 +302,12 @@ class RuleBasedIntentParser:
             f"{self.assistant_name}, Antigravity, Chrome, VS Code, UiPath, Workbench, Notepad, Word, "
             "Settings, YouTube, Spotify, LANY, NIKI, new tab, switch tab, next tab, previous tab, "
             "switch window, incognito, open folder, chat panel, type this prompt, maximize, minimize, "
-            "close, play, pause, liked songs, adjust brightness, adjust volume, mute, unmute, "
-            "take SS, take screenshot, Wake Up, Rest Well, Restart"
+            "close, play, pause, liked songs, adjust brightness to 50, adjust volume to 50, fifty, forty, "
+            "mute, unmute, take SS, take screenshot, Wake Up, Rest Well, Restart"
         )
         if extra_folder_names:
             extras: list[str] = []
-            budget = 430 - len(base)
+            budget = 450 - len(base)
             for name in extra_folder_names:
                 clean = (name or "").strip()
                 if not clean or clean.lower() in ("app", "apps", "open", "new"):
